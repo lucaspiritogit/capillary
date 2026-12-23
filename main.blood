@@ -34,28 +34,51 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let _ = must(try C.prctl(36, 1, 0, 0, 0), "become subreaper")?
     std.sys.Stdio.eprintln("capillary is listening on ${SOCK}")
 
+    let secret = token()?
+    let port = dashboard_port()?
+    let page = if port == 0 { -1 } else { try { std.os.into_raw(std.os.tcp_listen(2130706433, port, 64)?) } catch { std.os.Errno { .. } => -1 } }
+    if page >= 0 {
+        let _ = (try C.fcntl(page, 2, 1)).ok()
+        std.sys.Stdio.eprintln("Dashboard: http://127.0.0.1:${port}/#token=${secret}")
+    } else if port != 0 {
+        std.sys.Stdio.eprintln("The dashboard is off because port ${port} is taken. Pick another with --dashboard PORT.")
+    }
+
     let buf: [u8; 128] = [0; 128]
     while true {
-        let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, -1)).ok()
+        let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(page) }
+        let _ = (try C.poll(mut set, 3, -1)).ok()
         if set.b.revents != 0 {
             let _ = (try C.read(bell, mut buf)).ok()
             reap()
         }
-        if set.a.revents != 0 {
-            let conn = C.accept4(door, 0, 0, O_CLOEXEC) ?? -1
+        if set.a.revents != 0 || set.c.revents != 0 {
+            let local = set.a.revents != 0
+            let conn = C.accept4(if local { door } else { page }, 0, 0, O_CLOEXEC) ?? -1
             if conn < 0 { continue }
             let kid = C.fork() ?? -1
             if kid == 0 {
                 let _ = C.close(door)
                 let _ = C.close(bell)
+                if page >= 0 { let _ = C.close(page) }
                 let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
-                serve(conn)
+                serve(conn, if local { .None } else { .Some(secret.clone()) })
                 C.exit_now(0)
             }
             let _ = C.close(conn)
         }
     }
+}
+
+/// `--dashboard PORT` picks the port and `--dashboard off` turns it off. 0 means off.
+fn dashboard_port() -> u16 needs { C } fails { Fault } {
+    let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
+    if args.len() < 3 { return 7117 }
+    if args[1] != "--dashboard" { fail fault(400, "usage: capillary [--dashboard PORT|off]") }
+    if args[2] == "off" { return 0 }
+    let n = std.num.parse_u64(args[2]) ?? 0
+    if n == 0 || n > 65535 { fail fault(400, "--dashboard needs a port number or off") }
+    n.to_u16()
 }
 
 /// After a crash or reboot, marks containers that are no longer running as stopped.

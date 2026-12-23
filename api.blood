@@ -5,10 +5,12 @@ namespace capillary
 pub struct Exec { id: str, container: str, argv: Vec<str>, env: Vec<str>, cwd: str, user: str, tty: bool, stdin: bool, privileged: bool }
 
 /// Serves requests on one connection until the client leaves.
-pub fn serve(conn: i32) needs { C, std.sys.Fs } {
+/// With a `token`, the connection came over TCP and every call must carry it.
+pub fn serve(conn: i32, token: Option<str>) needs { C, std.sys.Fs } {
     let carry = std.bytes.Bytes.new()
     loop {
         let .Some(r) = read_req(conn, mut carry) else { break }
+        if token is .Some(t) { if !((try admit(conn, r, t)).ok() ?? false) { break } }
         let done = try { route(conn, r, mut carry)? } catch {
             Fault { status, msg } => {
                 let _ = (try send(conn, status, "application/json", "{\"message\":${q(msg)}}")).ok()
@@ -37,16 +39,19 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
     let c = if p.len() > 2 { p[2].clone() } else { "" }
 
     if a == "_ping" {
-        if r.method == "HEAD" { write_all(conn, "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nOstype: linux\r\nContent-Length: 0\r\n\r\n")? }
+        if r.method == "HEAD" { write_all(conn, "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nOstype: linux\r\nBuilder-Version: 1\r\nContent-Length: 0\r\n\r\n")? }
         else { send(conn, 200, "text/plain", "OK")? }
     } else if get && a == "version" {
         let kernel = (slurp("/proc/sys/kernel/osrelease") ?? "").trim()
         send(conn, 200, json, "{\"Version\":\"0.0.1\",\"ApiVersion\":\"1.44\",\"MinAPIVersion\":\"1.24\",\"Os\":\"linux\",\"Arch\":${q(arch())},\"KernelVersion\":${q(kernel)},\"Platform\":{\"Name\":\"capillary (Blood)\"}}")?
+    } else if get && a == "capillary" && b == "stats" {
+        stats(conn)?
     } else if get && a == "info" {
         send(conn, 200, json, "{\"ID\":\"capillary\",\"Name\":\"capillary\",\"ServerVersion\":\"0.0.1\",\"Containers\":${all_specs().len()},\"Images\":${all_images().len()},\"Driver\":\"overlayfs\",\"OSType\":\"linux\",\"Architecture\":${q(arch())}}")?
     } else if post && a == "images" && b == "create" {
         let tag = param(r, "tag")
         let from = param(r, "fromImage")
+        if from.contains("moby/buildkit") { fail fault(501, "capillary has its own builder: run export DOCKER_BUILDKIT=0 first, then docker build again") }
         let name = if tag.is_empty() { from } else if tag.contains(":") { "${from}@${tag}" } else { "${from}:${tag}" }
         begin_chunks(conn, json)?
         progress(conn, "Pulling from ${name}", "")
@@ -57,8 +62,23 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         end_chunks(conn)?
     } else if get && a == "images" && b == "json" {
         let out: Vec<str> = []
-        for i in all_images() { out.push("{\"Id\":${q(i.id)},\"RepoTags\":[${q(i.name)}],\"RepoDigests\":[],\"Created\":0,\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":{}}") }
+        for i in all_images() { out.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":{}}") }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
+    } else if post && a == "build" && b == "prune" {
+        prune(conn)?
+    } else if post && a == "build" {
+        build(conn, r, mut carry)?
+        return true
+    } else if post && a == "images" && b == "prune" {
+        // Untagged images that no container uses. `-a` would need more care, so it is refused.
+        if decode(param(r, "filters")).contains("\"dangling\":{\"false\"") { fail fault(501, "capillary can only prune untagged images: leave out -a") }
+        let gone: Vec<str> = []
+        for i in all_images() {
+            let busy = !i.name.is_empty()
+            for s in all_specs() { if s.image_id == i.id { busy = true } }
+            if !busy { drop_image(i); gone.push("{\"Deleted\":${q(i.id)}}") }
+        }
+        send(conn, 200, json, "{\"ImagesDeleted\":[${std.text.join(gone, ",")}],\"SpaceReclaimed\":0}")?
     } else if a == "images" && p.len() > 1 {
         image_call(conn, r, p, get)?
     } else if get && a == "containers" && b == "json" {
@@ -91,24 +111,60 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
 
 fn image_call(conn: i32, r: Req, p: Vec<str>, get: bool) needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
     let last = p[p.len() - 1].clone()
-    let stop_at = if get { p.len() - 1 } else { p.len() }
+    let stop_at = if get || r.method == "POST" { p.len() - 1 } else { p.len() }
     let parts: Vec<str> = []
     for i in 1..stop_at { parts.push(decode(p[i])) }
     let name = std.text.join(parts, "/")
     let .Some(i) = load_image(name) else { fail fault(404, "No such image: ${name}") }
     if get && last == "json" {
-        send(conn, 200, "application/json", "{\"Id\":${q(i.id)},\"RepoTags\":[${q(i.name)}],\"RepoDigests\":[],\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(arch())},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":[]}}")?
+        send(conn, 200, "application/json", "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(arch())},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":[]}}")?
     } else if r.method == "DELETE" {
         for s in all_specs() { if s.image_id == i.id { fail fault(409, "image is used by container ${s.name}") } }
-        let _ = (try C.unlink(z(image_path(i.name)))).ok()
-        // Layers that no remaining image uses can go too.
-        for l in i.layers {
-            let used = false
-            for o in all_images() { if o.layers.contains(l) { used = true } }
-            if !used { let _ = (try std.sys.Fs.remove_tree("${ROOT}/layers/${l}")).ok() }
-        }
+        drop_image(i)
         send(conn, 200, "application/json", "[{\"Untagged\":${q(i.name)}},{\"Deleted\":${q(i.id)}}]")?
+    } else if r.method == "POST" && last == "tag" {
+        let parts2 = "${param(r, "repo")}:${if param(r, "tag").is_empty() { "latest" } else { param(r, "tag") }}"
+        let _ = parse_ref(parts2)?
+        let copy = i.clone()
+        copy.name = canonical(parts2)
+        spit(image_path(copy.name), std.json.encode<Image>(copy))?
+        send(conn, 201, "application/json", "")?
     } else { fail fault(501, "capillary does not support this image call yet") }
+}
+
+/// Deletes an image, and the layers that nothing else uses.
+fn drop_image(i: Image) needs { C, std.sys.Fs } {
+    let _ = (try C.unlink(z(if i.name.is_empty() { "${ROOT}/images/${sub(i.id, 7, 71)}.json" } else { image_path(i.name) }))).ok()
+    // Layers that nothing else uses can go too.
+    let used = used_layers()
+    for l in i.layers {
+        if !used.contains(l) {
+            let _ = (try std.sys.Fs.remove_tree("${ROOT}/layers/${l}")).ok()
+            let _ = (try C.unlink(z("${ROOT}/layers/${l}.built"))).ok()
+        }
+    }
+}
+
+fn tags(i: Image) -> str { if i.name.is_empty() { "[]" } else { "[${q(i.name)}]" } }
+
+/// Turns a UTC date such as `2026-12-23T02:00:00Z` into seconds since 1970.
+pub fn epoch(t: str) -> i64 {
+    let d = std.bytes.of_str(t)
+    if d.len() < 19 { return 0 }
+    let n: Vec<i64> = []
+    for at in [0u64, 5u64, 8u64, 11u64, 14u64, 17u64] {
+        let v: i64 = 0
+        let width: u64 = if at == 0 { 4 } else { 2 }
+        for i in at..at + width { if !std.text.is_ascii_digit(d[i]) { return 0 }; v = v * 10 + (d[i] - 48).to_i64() }
+        n.push(v)
+    }
+    let y = if n[1] <= 2 { n[0] - 1 } else { n[0] }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if n[1] > 2 { n[1] - 3 } else { n[1] + 9 }) + 2) / 5 + n[2] - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let out = (era * 146097 + doe - 719468) * 86400 + n[3] * 3600 + n[4] * 60 + n[5]
+    if out < 0 { 0 } else { out }
 }
 
 fn list(v: Vec<str>) -> str { std.json.encode<Vec<str>>(v) }
@@ -248,8 +304,10 @@ fn state_of(s: Spec) -> (str, str) needs { C } {
 }
 
 fn ago(s: i64) -> str {
-    if s < 60 { "${s} seconds" } else if s < 3600 { "${s / 60} minutes" } else if s < 86400 { "${s / 3600} hours" } else { "${s / 86400} days" }
+    if s < 60 { some(s, "second") } else if s < 3600 { some(s / 60, "minute") } else if s < 86400 { some(s / 3600, "hour") } else { some(s / 86400, "day") }
 }
+
+fn some(n: i64, unit: str) -> str { if n == 1 { "1 ${unit}" } else { "${n} ${unit}s" } }
 
 fn row(s: Spec) -> str needs { C } {
     let (state, status) = state_of(s)
@@ -290,7 +348,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
     } else if r.method == "GET" && what == "logs" {
         if flag(r, "timestamps") || !(param(r, "since") == "" || param(r, "since") == "0") { fail fault(501, "capillary does not support log timestamps yet") }
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
-        follow(conn, s, true, flag(r, "follow"), true, param(r, "tail"), mut carry)
+        follow(conn, s, true, flag(r, "follow"), CHUNKS, param(r, "tail"), mut carry)
         end_chunks(conn)?
     } else if r.method == "POST" && what == "start" {
         if pid_of(s.id) > 0 { send(conn, 304, json, "")? } else { start(s)?; send(conn, 204, json, "")? }
@@ -314,7 +372,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         end_chunks(conn)?
     } else if r.method == "POST" && what == "attach" {
         hijack(conn, r, s.tty)?
-        follow(conn, s, flag(r, "logs"), true, false, "", mut carry)
+        follow(conn, s, flag(r, "logs"), true, RAW, "", mut carry)
         return true
     } else if r.method == "POST" && what == "resize" {
         resize(pid_of(s.id), r)
@@ -368,13 +426,19 @@ fn tail_from(data: [u8], n: u64) -> u64 {
     0
 }
 
+/// How output is sent: as it is, in HTTP chunks, as the JSON lines of a build, or not at all.
+pub const RAW: u8 = 0
+pub const CHUNKS: u8 = 1
+pub const LINES: u8 = 2
+pub const QUIET: u8 = 3
+
 /// Copies a container's log files to the client, and the client's input to the container.
 /// The kernel reports each change, so waiting costs no CPU.
-fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, chunked: bool, tail: str, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } {
+pub fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, mode: u8, tail: str, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } {
     let dir = cdir(s.id)
     let out = C.open(z("${dir}/stdout.log"), O_RDONLY | O_CLOEXEC, 0) ?? -1
     let err = C.open(z("${dir}/stderr.log"), O_RDONLY | O_CLOEXEC, 0) ?? -1
-    let input: i32 = if s.open_stdin && !chunked { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
+    let input: i32 = if s.open_stdin && mode == RAW { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
     let _ = (try C.inotify_add(ino, z("${dir}/stdout.log"), 2)).ok()
     let _ = (try C.inotify_add(ino, z("${dir}/stderr.log"), 2)).ok()
@@ -396,13 +460,13 @@ fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, chunked: bool, tail:
             if lines is .Some(n) {
                 let all = read_fd(fd)
                 let from = tail_from(all.view_of(), n)
-                if !deliver(conn, chunked, s.tty, which, all.view_of()[from..all.len()]) { over = true }
+                if !deliver(conn, mode, s.tty, which, all.view_of()[from..all.len()]) { over = true }
                 continue
             }
             loop {
                 let n = C.read(fd, mut buf) ?? 0
                 if n <= 0 { break }
-                if !mute && !deliver(conn, chunked, s.tty, which, buf[0..n.to_u64()]) { over = true; break }
+                if !mute && !deliver(conn, mode, s.tty, which, buf[0..n.to_u64()]) { over = true; break }
             }
         }
         mute = false
@@ -419,17 +483,19 @@ fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, chunked: bool, tail:
             } else {
                 client = -1
                 closing = true
-                if chunked || set.b.revents & POLLGONE != 0 { break }
+                if mode != RAW || set.b.revents & POLLGONE != 0 { break }
             }
         }
     }
     for fd in [out, err, input, ino] { if fd >= 0 { let _ = C.close(fd) } }
 }
 
-fn deliver(conn: i32, chunked: bool, tty: bool, stream: u8, data: [u8]) -> bool needs { C } {
+fn deliver(conn: i32, mode: u8, tty: bool, stream: u8, data: [u8]) -> bool needs { C } {
     if data.len() == 0 { return true }
+    if mode == QUIET { return true }
+    if mode == LINES { return (try chunk(conn, "{\"stream\":${q(std.text.from_utf8_lossy(data))}}\r\n")).is_ok() }
     let f = frame(tty, stream, data)
-    if chunked { (try chunk(conn, f.view_of())).is_ok() } else { (try write_all(conn, f.view_of())).is_ok() }
+    if mode == CHUNKS { (try chunk(conn, f.view_of())).is_ok() } else { (try write_all(conn, f.view_of())).is_ok() }
 }
 
 fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) -> bool needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
@@ -519,11 +585,11 @@ fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Byt
         let _ = (try C.poll(mut set, 3, -1)).ok()
         if set.a.revents != 0 {
             let n = C.read(a, mut buf) ?? 0
-            if n <= 0 { a = -1 } else if !deliver(conn, false, e.tty, 1, buf[0..n.to_u64()]) { break }
+            if n <= 0 { a = -1 } else if !deliver(conn, RAW, e.tty, 1, buf[0..n.to_u64()]) { break }
         }
         if set.b.revents != 0 {
             let n = C.read(b, mut buf) ?? 0
-            if n <= 0 { b = -1 } else if !deliver(conn, false, e.tty, 2, buf[0..n.to_u64()]) { break }
+            if n <= 0 { b = -1 } else if !deliver(conn, RAW, e.tty, 2, buf[0..n.to_u64()]) { break }
         }
         if set.c.revents != 0 {
             let n = C.read(client, mut buf) ?? 0

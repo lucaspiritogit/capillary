@@ -1,5 +1,6 @@
 #!/bin/bash
 # End-to-end checks with the real Docker CLI. Needs root and a running capillary daemon.
+cd "$(dirname "$0")/.." || exit 1
 export DOCKER_HOST=unix:///run/capillary.sock
 IMG=${IMG:-mirror.gcr.io/library/alpine:3.20}
 docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
@@ -61,5 +62,91 @@ check "bad digest name refused" "1" "$(t docker pull "mirror.gcr.io/library/alpi
 BIG=${BIG:-mirror.gcr.io/library/python:3.12-slim}
 docker image inspect $BIG >/dev/null 2>&1 || timeout -k 1 120 docker pull -q $BIG >/dev/null
 check "image with large layers" "3.12" "$(run $BIG python -c 'import ssl, sqlite3, sys; print("%d.%d" % sys.version_info[:2])')"
+# Image builds
+export DOCKER_BUILDKIT=0
+d=$(mktemp -d) || exit 1; trap 'rm -rf "${d:?}"' EXIT
+b() { t docker build "$@" 2>&1; }
+file() { printf "FROM $IMG\n$1\n" > "$d/Dockerfile"; }
+mkdir -p "$d/app/sub"; echo hello >"$d/app/a.txt"; echo two >"$d/app/sub/b.txt"; ln -s a.txt "$d/app/link"; chmod 755 "$d/app/sub/b.txt"
+echo one >"$d/1.conf"; echo two >"$d/2.conf"; echo s >"$d/secret"; echo secret >"$d/.dockerignore"; echo k >"$d/.wh.keep"
+cat >"$d/Dockerfile" <<'EOF'
+# a comment
+ARG BASE=none
+FROM $BASE AS first
+ENV GREETING="hi there" \
+    OTHER=${UNSET:-fallback}
+ARG WHO=nobody
+WORKDIR /srv/app
+COPY app .
+RUN echo "$GREETING $WHO $OTHER" > out && \
+    # a comment inside
+    rm -f /etc/motd && adduser -D bob
+COPY --chown=bob:bob --chmod=640 *.conf /cfg/
+FROM scratch AS second
+COPY --from=first /srv/app/out /out
+FROM first
+COPY --from=second /out /final
+COPY .wh.keep /
+USER bob
+LABEL k=v
+ENTRYPOINT ["cat"]
+CMD ["/final"]
+EOF
+B="--build-arg BASE=$IMG --build-arg WHO=me -t capillary-e2e $d"
+out=$(b --no-cache $B); check "build" "Successfully tagged capillary-e2e:latest" "$(echo "$out" | tail -1)"
+b $B >/dev/null
+check "built image runs"     "hi there me fallback" "$(run capillary-e2e)"
+check "build cache"          "6"         "$(b $B | grep -c 'Using cache')"
+echo changed >"$d/app/a.txt"; date +%s%N >"$d/app/unique"
+# Only the copy whose input came out the same may be reused.
+check "changed file rebuilds" "1"        "$(b $B | grep -c 'Using cache')"
+r() { run --entrypoint sh capillary-e2e -c "$1"; }
+check "copied files"         "changed 755 changed" "$(r 'cd /srv/app; echo $(cat a.txt; stat -c %a sub/b.txt; cat link)')"
+check "copy owner and mode"  "bob 640 2" "$(r 'echo $(stat -c "%U %a" /cfg/1.conf; ls /cfg | wc -l)')"
+check "deleted file is gone" "gone"      "$(r 'test -e /etc/motd || echo gone')"
+check "copied odd name"      "k"         "$(r 'cat /.wh.keep')"
+check "build user"           "bob"       "$(r 'id -un')"
+file 'RUN echo no; exit 9'
+check "failed step"          "1 1"       "$(o=$(b "$d"); c=$?; echo $c $(echo "$o" | grep -c 'returned a non-zero code: 9'))"
+file 'RUN echo 127.0.0.9 leak >> /etc/hosts\nRUN grep -c leak /etc/hosts || true'
+check "hosts file not saved" "0"         "$(b --no-cache "$d" | grep -x '[0-9]')"
+file 'COPY ../../../../etc/shadow /x'
+check "no copying from outside" "1"      "$(b "$d" | grep -c 'no such file')"
+ln -s /etc/hostname "$d/evil"; ln -s /etc "$d/evildir"
+file 'COPY evildir/passwd /x\nRUN wc -l < /x'
+check "links cannot reach the host" "$(run $IMG sh -c 'wc -l < /etc/passwd')" "$(b --no-cache "$d" | grep -xE '[0-9]+')"
+file 'COPY secret /';        check "dockerignore" "1" "$(b "$d" | grep -c 'no such file')"
+file 'RUN --mount=type=cache,target=/x true'
+check "unsupported is refused" "1"       "$(b "$d" | grep -c 'does not support RUN --mount')"
+file 'RUN echo aaa\nFROM '"$IMG"'\nRUN echo bbb'
+check "target"               "1 0"       "$(b --no-cache --target 0 "$d" | awk '/^aaa/{a++} /^bbb/{b++} END{print a+0, b+0}')"
+id=$(b -q "$d" | tail -1);            check "untagged image runs" "ok" "$(run "$id" echo ok)"
+t docker rmi "$id" >/dev/null 2>&1; check "remove untagged" "0" $?
+t docker tag capillary-e2e capillary-e2e:two; t docker rmi capillary-e2e >/dev/null
+check "tag"                  "hi there me fallback" "$(run capillary-e2e:two)"
+t docker rmi capillary-e2e:two >/dev/null
+file 'RUN sleep 60';         timeout 2 docker build "$d" >/dev/null 2>&1; sleep .5
+check "cancelled build stops" "0 0"      "$(echo $(docker ps -q | wc -l) $(ls /var/lib/capillary/tmp | wc -l))"
+head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$d/Dockerfile"
+check "large context"        "1"         "$(b -t capillary-e2e:big "$d" | grep -c 'Successfully tagged')"
+check "large file is intact" "$(sha256sum <"$d/big")" "$(sha256sum <"$(ls -t /var/lib/capillary/layers/*/big | head -1)")"
+t docker rmi capillary-e2e:big >/dev/null
+t docker image prune -f >/dev/null 2>&1
+check "clear build cache"    "0 0"       "$(t docker builder prune -af >/dev/null 2>&1; echo $? $(ls /var/lib/capillary/layers/*.built 2>/dev/null | wc -l))"
+
+# Dashboard
+W=http://127.0.0.1:${PORT:-7117}; T="X-Capillary-Token: $(cat /var/lib/capillary/token)"
+w() { curl -s --noproxy '*' -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+check "dashboard page"       "200"       "$(w $W/)"
+check "token needed"         "401"       "$(w $W/containers/json)"
+check "wrong token"          "401"       "$(w -H 'X-Capillary-Token: x' $W/containers/json)"
+check "token works"          "200"       "$(w -H "$T" $W/containers/json)"
+check "other host names refused" "403"   "$(w -H "$T" -H 'Host: evil.example' $W/containers/json)"
+check "token file is private" "600"      "$(stat -c %a /var/lib/capillary/token)"
+t docker run -d --name e2e --network none $IMG sh -c 'x=$(head -c 30000000 /dev/zero | tr "\0" a); while :; do :; done' >/dev/null; sleep 2
+check "memory and CPU shown" "yes"       "$(curl -s --noproxy '*' -H "$T" $W/capillary/stats | grep -qE '"mem":[0-9]{8,9},"cpu":[0-9]{2,3}\}' && echo yes)"
+t docker rm -f e2e >/dev/null
+check "page is up to date"   ""          "$(cp page.blood "$d/p"; web/embed.sh; cmp page.blood "$d/p" 2>&1)"
+
 sleep 0.3; check "nothing left running" "1" "$(pgrep -cx capillary)"
 rm -rf "$d"; echo "$pass passed, $fail failed"; [ $fail == 0 ]

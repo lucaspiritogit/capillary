@@ -69,6 +69,7 @@ pub shareable extern service C {
     fn pivot_root(@ptr root: [u8], @ptr old: [u8]) -> i32 fails { std.os.Errno } = "pivot_root"
     fn chroot(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chroot"
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
     fn setsid() -> i32 fails { std.os.Errno } = "setsid"
     fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
     fn setuid(id: u32) -> i32 fails { std.os.Errno } = "setuid"

@@ -24,7 +24,9 @@ pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C 
     let mark = target.find("?") ?? target.len()
     let query = if mark < target.len() { sub(target, mark + 1, target.len()) } else { "" }
     let body = std.bytes.Bytes.new()
-    if header(head, "transfer-encoding") == "chunked" {
+    if target.contains("/build") && words[0] == "POST" {
+        // A build context can be large, so the build reads it as it arrives.
+    } else if header(head, "transfer-encoding") == "chunked" {
         loop {
             let end: u64 = 0
             loop {
@@ -68,6 +70,41 @@ pub fn header(head: str, name: str) -> str {
         if at > 0 && lower(l[0..at]) == name { return lower(l[at + 1..l.len()].trim()) }
     }
     ""
+}
+
+/// Copies a request body to `out` as it arrives.
+pub fn stream_body(conn: i32, r: Req, mut carry: std.bytes.Bytes, out: i32) -> bool needs { C } {
+    let chunked = header(r.head, "transfer-encoding") == "chunked"
+    let left = std.num.parse_u64(header(r.head, "content-length")) ?? 0
+    loop {
+        if chunked {
+            let end: u64 = 0
+            loop {
+                let d = carry.view_of()
+                end = std.bytes.find(d, 0, d.len(), "\r\n")
+                if end < d.len() { break }
+                if d.len() > 1024 || !more(conn, mut carry) { return false }
+            }
+            left = 0
+            for b in carry.view_of()[0..end] {
+                let .Some(v) = std.enc.hex_nibble(b) else { break }
+                if left > 1073741824 { return false }
+                left = left * 16 + v.to_u64()
+            }
+            carry.consume(end + 2)
+            if left == 0 { return true }
+        }
+        while left > 0 {
+            if carry.len() == 0 && !more(conn, mut carry) { return false }
+            let n = std.num.min<u64>(left, carry.len())
+            if (try write_all(out, carry.view_of()[0..n])) is .Err(_) { return false }
+            carry.consume(n)
+            left = left - n
+        }
+        if !chunked { return true }
+        while carry.len() < 2 { if !more(conn, mut carry) { return false } }
+        carry.consume(2)
+    }
 }
 
 /// A query parameter, percent-decoded, or an empty string.

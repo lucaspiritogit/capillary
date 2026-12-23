@@ -7,7 +7,7 @@ pub const SOCK: str = "/run/capillary.sock"
 @derive(std.Json)
 pub struct Image {
     name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
-    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str,
+    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>,
 }
 
 @derive(std.Json)
@@ -82,6 +82,39 @@ pub fn all_images() -> Vec<Image> needs { C, std.sys.Fs } {
         }
     }
     out
+}
+
+/// Every layer an image or a container still needs.
+pub fn used_layers() -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = ["empty"]
+    for i in all_images() { for l in i.layers { out.push(l.clone()) } }
+    for s in all_specs() { for l in s.layers { out.push(l.clone()) } }
+    out
+}
+
+/// The overlayfs list of read-only layers, topmost first, relative to the layers folder.
+pub fn lower_of(layers: Vec<str>) -> str needs { C } {
+    if layers.is_empty() { mkdirs("${ROOT}/layers/empty"); return "empty" }
+    let out = ""
+    let i = layers.len()
+    while i > 0 {
+        i = i - 1
+        if !out.is_empty() { out.push(":") }
+        out.push(layers[i])
+    }
+    out
+}
+
+/// Total size of the files under a folder.
+pub fn tree_size(path: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    let entries = (try std.sys.Fs.list(path)).ok() ?? []
+    for e in entries {
+        if e.kind is .Dir { sum = sum + tree_size("${path}/${e.name}") } else {
+            if (try std.sys.Fs.lstat("${path}/${e.name}")) is .Ok(st) { sum = sum + st.len }
+        }
+    }
+    sum
 }
 
 /// 32 random bytes as hex, for container IDs.

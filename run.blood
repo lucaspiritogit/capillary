@@ -1,7 +1,7 @@
 /// Starts, supervises and stops containers with namespaces, overlayfs and cgroups.
 namespace capillary
 
-const SYS_OPEN_TREE: i64 = 428
+pub const SYS_OPEN_TREE: i64 = 428
 const SYS_MOVE_MOUNT: i64 = 429
 const NS_NET: i32 = 0x40000000
 /// Docker's default capability set without MKNOD, so a container cannot make device files.
@@ -102,7 +102,7 @@ pub fn drop_groups(id: str) needs { C } {
     }
 }
 
-fn mnt(src: str, dst: str, kind: str, flags: u64, data: str) needs { C } fails { Fault } {
+pub fn mnt(src: str, dst: str, kind: str, flags: u64, data: str) needs { C } fails { Fault } {
     let _ = must(try C.mount(z(src), z(dst), z(kind), flags, z(data)), "mount ${dst}")?
 }
 
@@ -114,7 +114,9 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     let _ = C.umask(18)
     let _ = must(try C.setsid(), "setsid")?
     streams(s, pty)?
-    let dns = slurp("/etc/resolv.conf") ?? ""
+    file("${cdir(s.id)}/resolv.conf", slurp("/etc/resolv.conf") ?? "")?
+    file("${cdir(s.id)}/hostname", "${s.hostname}\n")?
+    file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.0.1\t${s.hostname}\n")?
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
 
     // Take hold of host folders before leaving the host's file system.
@@ -123,16 +125,15 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
         held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
     }
 
-    let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
-    let lower = ""
-    let i = s.layers.len()
-    while i > 0 {
-        i = i - 1
-        if !lower.is_empty() { lower.push(":") }
-        lower.push(s.layers[i])
+    // Name lookup files are attached from outside, so they never become part of the image.
+    let extra: Vec<i64> = []
+    for f in ["resolv.conf", "hostname", "hosts"] {
+        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${cdir(s.id)}/${f}"), 524289), "open ${f}")?)
     }
+
+    let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
     let dir = cdir(s.id)
-    mnt("overlay", "${dir}/merged", "overlay", 4, "lowerdir=${lower},upperdir=${dir}/upper,workdir=${dir}/work")?
+    mnt("overlay", "${dir}/merged", "overlay", 4, "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work")?
     let _ = must(try C.chdir(z("${dir}/merged")), "chdir root")?
     let _ = must(try C.pivot_root(z("."), z(".")), "pivot_root")?
     let _ = must(try C.umount2(z("."), 2), "detach host files")?
@@ -144,9 +145,9 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     mnt("tmpfs", "/dev", "tmpfs", 2, "mode=755,size=65536k")?
     devices(pty)?
     if s.net != "host" { loopback()? }
-    file("/etc/resolv.conf", dns)?
-    file("/etc/hostname", "${s.hostname}\n")?
-    file("/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.0.1\t${s.hostname}\n")?
+    place(extra[0], Bind { src: "", dst: "/etc/resolv.conf", ro: false })?
+    place(extra[1], Bind { src: "", dst: "/etc/hostname", ro: false })?
+    place(extra[2], Bind { src: "", dst: "/etc/hosts", ro: false })?
     let n: u64 = 0
     for b in s.binds {
         place(held[n], b)?
@@ -229,8 +230,13 @@ fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
     let is_dir = exists_in(fd)
     if is_dir { mkdirs(b.dst) } else {
         mkdirs(std.path.parent(b.dst) ?? "/")
-        let f = must(try C.open(z(b.dst), O_WRONLY | O_CREAT | O_CLOEXEC, 420), "create ${b.dst}")?
-        let _ = C.close(f)
+        // Only make the target if it is missing: opening an existing one for writing would copy it.
+        let link = if (try std.sys.Fs.lstat(b.dst)) is .Ok(st) { st.kind is .Symlink } else { false }
+        if link { let _ = (try C.unlink(z(b.dst))).ok() }
+        if link || !exists(b.dst) {
+            let f = must(try C.open(z(b.dst), O_WRONLY | O_CREAT | O_CLOEXEC, 420), "create ${b.dst}")?
+            let _ = C.close(f)
+        }
     }
     let _ = must(try C.move_mount(SYS_MOVE_MOUNT, tree, z(""), -100, z(b.dst), 4), "attach ${b.dst}")?
     if b.ro { mnt("", b.dst, "", 4129, "")? }
@@ -262,7 +268,7 @@ fn mask() needs { C } fails { Fault } {
 }
 
 /// Looks up `name` in a passwd or group file and returns the wanted number.
-fn lookup(path: str, name: str, column: u64) -> Option<u32> needs { C } {
+pub fn lookup(path: str, name: str, column: u64) -> Option<u32> needs { C } {
     let text = slurp(path)?
     for l in text.lines() {
         let f = l.split(":")
@@ -273,7 +279,7 @@ fn lookup(path: str, name: str, column: u64) -> Option<u32> needs { C } {
     .None
 }
 
-fn number(s: str) -> Option<u32> {
+pub fn number(s: str) -> Option<u32> {
     let n = std.num.parse_u64(s) ?? 4294967295
     if n <= 2147483647 { .Some(n.to_u32()) } else { .None }
 }

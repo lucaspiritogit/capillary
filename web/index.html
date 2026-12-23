@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Capillary</title>
+<style>
+:root{color-scheme:light dark;--bg:#faf8f7;--card:#fff;--ink:#221a1b;--dim:#6f6163;--line:#e7dfde;--accent:#a3162e;--on:#fff;--good:#18713b;--log:#1c1516;--logink:#efe6e4}
+@media (prefers-color-scheme:dark){:root{--bg:#171213;--card:#201a1b;--ink:#f2eae9;--dim:#a99b9c;--line:#362c2e;--accent:#f0788a;--on:#25090e;--good:#6fcf92;--log:#0f0b0c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main,header{max-width:1080px;margin:auto;padding:0 20px}
+header{display:flex;align-items:center;gap:12px;padding-top:22px;padding-bottom:18px;flex-wrap:wrap}
+h1{font-size:20px;margin:0;letter-spacing:-.01em;flex:1}
+h2{font-size:16px;margin:0;flex:1}
+button,input{font:inherit;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:6px 12px;min-height:36px}
+button{cursor:pointer}button:hover{border-color:var(--dim)}button:disabled{opacity:.5;cursor:default}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--on);font-weight:600}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.facts{display:flex;flex-wrap:wrap;gap:12px 44px;padding:0 0 26px;margin:0}
+.facts dt{color:var(--dim);font-size:13px}.facts dd{margin:0;font-size:25px;font-weight:600}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:22px;overflow:hidden}
+.top{display:flex;align-items:center;gap:10px;padding:12px 16px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+th{font-weight:500;color:var(--dim);font-size:13px;text-align:left}
+th,td{padding:9px 16px;border-bottom:1px solid var(--line);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td.wide{max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.acts{text-align:right}.acts button{margin-left:6px;padding:3px 10px;min-height:30px;font-size:14px}
+.name{font-weight:600}.dim{color:var(--dim)}
+.up{color:var(--good)}
+.empty{padding:26px 16px;color:var(--dim);margin:0}
+#note{background:var(--card);border:1px solid var(--accent);border-radius:10px;padding:10px 16px;margin-bottom:20px;display:flex;gap:12px;align-items:center}
+#note span{flex:1;overflow-wrap:anywhere}
+#rw{margin:12px 0 0;color:var(--accent);overflow-wrap:anywhere}#rw:empty{display:none}
+[hidden]{display:none!important}
+pre{margin:0;background:var(--log);color:var(--logink);padding:14px 16px;height:340px;overflow:auto;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);width:min(480px,calc(100vw - 32px));padding:20px}
+dialog::backdrop{background:#0008}
+label{display:block;margin:12px 0 0;font-size:14px}label input:not([type=checkbox]){display:block;width:100%;margin-top:3px}
+input[type=checkbox]{min-height:0;margin-right:8px}
+.row{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+code{font-family:ui-monospace,monospace;font-size:.92em}
+</style>
+<header><h1>Capillary</h1><button class="main" id="new">Run a container</button></header>
+<main>
+<div id="note" role="alert" hidden><span></span><button>Dismiss</button></div>
+<dl class="facts">
+<div><dt>Running containers</dt><dd id="f-run">–</dd></div>
+<div><dt>Container memory</dt><dd id="f-mem">–</dd></div>
+<div><dt>Engine memory</dt><dd id="f-eng">–</dd></div>
+</dl>
+<section aria-labelledby="hc"><div class="top"><h2 id="hc">Containers</h2></div>
+<div class="scroll"><table id="ct" hidden><thead><tr><th>Name<th>Image<th>Status<th class="num">CPU<th class="num">Memory<th></thead><tbody></tbody></table></div>
+<p class="empty" id="ce" hidden>No containers yet. Run one to see it here.</p></section>
+<section id="logs" hidden aria-labelledby="hl"><div class="top"><h2 id="hl">Logs</h2><button id="lc">Close</button></div><pre id="lp" tabindex="0"></pre></section>
+<section aria-labelledby="hi"><div class="top"><h2 id="hi">Images</h2><form id="pf" style="display:flex;gap:8px"><input id="pi" placeholder="nginx:alpine" aria-label="Image to pull" required><button>Pull</button></form></div>
+<div class="scroll"><table id="it" hidden><thead><tr><th>Image<th>ID<th>Created<th class="num">Size<th></thead><tbody></tbody></table></div>
+<p class="empty" id="ie" hidden>No images yet. Pull one, or build one with <code>docker build</code>.</p></section>
+</main>
+<dialog id="rd"><form id="rf"><h2>Run a container</h2>
+<label>Image<input id="ri" list="known" placeholder="nginx:alpine" required></label><datalist id="known"></datalist>
+<label>Name <span class="dim">(optional)</span><input id="rn"></label>
+<label>Command <span class="dim">(optional)</span><input id="rc" placeholder="sleep 60"></label>
+<label>Environment <span class="dim">(optional)</span><input id="re" placeholder="KEY=value OTHER=&quot;two words&quot;"></label>
+<label><input type="checkbox" id="rh">Use the host network (needed for internet access)</label>
+<p id="rw" role="alert"></p>
+<div class="row"><button type="button" id="rx">Cancel</button><button class="main" id="rg">Run</button></div></form></dialog>
+<script>
+const $=i=>document.getElementById(i);
+let token=location.hash.startsWith('#token=')?location.hash.slice(7):sessionStorage.getItem('token')||'';
+if(location.hash){sessionStorage.setItem('token',token);history.replaceState(null,'','/')}
+function note(t){$('note').hidden=!t;$('note').firstChild.textContent=t||''}
+$('note').lastChild.onclick=()=>note('');
+async function call(method,path,body,signal){
+  let r;
+  try{r=await fetch(path,{method,signal,headers:{'X-Capillary-Token':token,...(body?{'Content-Type':'application/json'}:{})},body:body&&JSON.stringify(body)})}
+  catch(e){if(e.name=='AbortError')throw e;throw Error('Capillary is not answering. Is it still running?')}
+  if(!r.ok){let m='Request failed';try{m=(await r.json()).message}catch{}const e=Error(m);e.status=r.status;throw e}
+  return r}
+const get=async p=>(await call('GET',p)).json();
+function size(n){if(n<1e3)return n+' B';for(const u of['KB','MB','GB']){n/=1e3;if(n<1e3||u=='GB')return(n<10?n.toFixed(1):Math.round(n))+' '+u}}
+function words(s){return[...s.matchAll(/(?:[^\s"']|"[^"]*"|'[^']*')+/g)].map(m=>m[0].replace(/"([^"]*)"|'([^']*)'/g,(_,a,b)=>a??b))}
+function cell(tr,text,cls,title){const d=tr.insertCell();d.textContent=text;if(cls)d.className=cls;if(title)d.title=title;return d}
+const doing=new Set();
+function act(td,label,what,fn){const b=document.createElement('button');b.textContent=label;b.setAttribute('aria-label',label+' '+what);
+  b.dataset.k=label+what;b.disabled=doing.has(what);
+  b.onclick=async()=>{doing.add(what);for(const x of td.children)x.disabled=true;try{await fn();note('')}catch(e){note(e.message)}doing.delete(what);refresh()};td.append(b)}
+function fill(table,rows,build){
+  const f=document.activeElement?.dataset?.k,body=document.createElement('tbody');
+  for(const r of rows)build(body.insertRow(),r);
+  table.tBodies[0].replaceWith(body);table.hidden=!rows.length;
+  if(f)[...body.querySelectorAll('button')].find(b=>b.dataset.k==f)?.focus()}
+let last=null,timer,busy=false;
+async function refresh(){
+  if(busy)return;busy=true;clearTimeout(timer);
+  try{
+    const[cs,is,st]=await Promise.all([get('/containers/json?all=1'),get('/images/json'),get('/capillary/stats')]);
+    const run=cs.filter(c=>c.State=='running');
+    $('f-run').textContent=run.length;$('f-eng').textContent=size(st.engine);
+    $('f-mem').textContent=size(run.reduce((a,c)=>a+(st.list[c.Id]?.mem||0),0));
+    cs.sort((a,b)=>(b.State=='running')-(a.State=='running')||b.Created-a.Created);
+    fill($('ct'),cs,(tr,c)=>{
+      const name=c.Names[0].slice(1),on=c.State=='running',s=st.list[c.Id],o=last?.list[c.Id],u='/containers/'+c.Id;
+      cell(tr,name,'name');cell(tr,c.Image,'wide',c.Image);cell(tr,doing.has(name)?'Working…':(on?'● ':'○ ')+c.Status,on?'up':'dim');
+      cell(tr,on&&s&&o&&st.now>last.now?Math.max(0,(s.cpu-o.cpu)*1000/(st.now-last.now)).toFixed(1)+'%':'–','num');
+      cell(tr,on&&s?size(s.mem):'–','num');const td=cell(tr,'','acts');
+      act(td,'Logs',name,()=>{logs(c.Id,name)});
+      if(on){act(td,'Restart',name,()=>call('POST',u+'/restart?t=5'));act(td,'Stop',name,()=>call('POST',u+'/stop?t=5'))}
+      else{act(td,'Start',name,()=>call('POST',u+'/start'));act(td,rm(name),name,async()=>{if(!sure(name))return;await call('DELETE',u);if(shown==c.Id)hide()})}});
+    $('ce').hidden=cs.length>0;last=st;
+    fill($('it'),is,(tr,i)=>{
+      const n=i.RepoTags[0]||'Untagged',ref=i.RepoTags[0]||i.Id;
+      cell(tr,n,'name');cell(tr,i.Id.slice(7,19),'dim');cell(tr,i.Created?new Date(i.Created*1000).toLocaleDateString():'–');cell(tr,size(i.Size),'num');
+      const td=cell(tr,'','acts');
+      act(td,'Run',n,()=>{open_run(ref)});act(td,rm(n),n,async()=>{if(sure(n))await call('DELETE','/images/'+ref)})});
+    $('ie').hidden=is.length>0;
+    $('known').replaceChildren(...is.filter(i=>i.RepoTags[0]).map(i=>new Option(i.RepoTags[0])));
+    if(failed){failed=false;note('')}
+  }catch(e){failed=true;note(e.status==401?'This page needs the full link, including the token, that Capillary prints when it starts.':e.message)}
+  busy=false;if(!document.hidden)timer=setTimeout(refresh,failed?5000:2000)}
+let failed=false;
+// The first press turns Remove into Confirm for a few seconds, the second one removes.
+const armed=new Map();
+function sure(name){if(Date.now()-(armed.get(name)||0)<6000){armed.delete(name);return true}
+  armed.set(name,Date.now());setTimeout(refresh,6100);return false}
+const rm=name=>Date.now()-(armed.get(name)||0)<6000?'Confirm':'Remove';
+document.addEventListener('visibilitychange',()=>document.hidden?clearTimeout(timer):refresh());
+
+let shown='',stopper;
+function hide(){stopper?.abort();shown='';$('logs').hidden=true}
+$('lc').onclick=hide;
+async function logs(id,name){
+  hide();shown=id;const me=stopper=new AbortController(),pre=$('lp');
+  $('logs').hidden=false;$('hl').textContent='Logs of '+name;pre.textContent='';$('logs').scrollIntoView({block:'nearest'});
+  try{
+    const tty=(await get('/containers/'+id+'/json')).Config.Tty;
+    const rd=(await call('GET','/containers/'+id+'/logs?stdout=1&stderr=1&follow=1&tail=1000',null,me.signal)).body.getReader();
+    const dec=new TextDecoder();let buf=new Uint8Array(0);
+    for(;;){
+      const{done,value}=await rd.read();if(done||me.signal.aborted)break;
+      let text='';
+      if(tty)text=dec.decode(value,{stream:true});
+      else{const b=new Uint8Array(buf.length+value.length);b.set(buf);b.set(value,buf.length);buf=b;
+        while(buf.length>=8){const n=new DataView(buf.buffer,buf.byteOffset).getUint32(4);if(buf.length<8+n)break;text+=dec.decode(buf.subarray(8,8+n),{stream:true});buf=buf.slice(8+n)}}
+      const end=pre.scrollHeight-pre.scrollTop-pre.clientHeight<30;
+      pre.append(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'').replace(/\r\n/g,'\n'));
+      while(pre.childNodes.length>4000)pre.firstChild.remove();
+      if(end)pre.scrollTop=pre.scrollHeight}
+    if(!me.signal.aborted&&!pre.textContent)pre.textContent='This container has not printed anything.'
+  }catch(e){if(e.name!='AbortError'&&!me.signal.aborted)note(e.message)}}
+
+async function pull(name,say){
+  const rd=(await call('POST','/images/create?fromImage='+encodeURIComponent(name)+(/:[^/]*$|@/.test(name)?'':'&tag=latest'))).body.getReader(),dec=new TextDecoder();
+  let buf='';
+  for(;;){const{done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
+    const ls=buf.split('\n');buf=ls.pop();
+    for(const l of ls){if(!l.trim())continue;const m=JSON.parse(l);if(m.error)throw Error(m.error);say((m.id?m.id+' ':'')+m.status)}}}
+$('pf').onsubmit=async e=>{e.preventDefault();const b=e.target.lastChild,n=$('pi').value.trim();b.disabled=true;
+  try{await pull(n,t=>{note(t)});note('');$('pi').value=''}catch(x){note(x.message)}b.disabled=false;refresh()};
+function open_run(image){$('rf').reset();$('rw').textContent='';$('ri').value=image||'';$('rd').showModal()}
+$('new').onclick=()=>open_run();$('rx').onclick=()=>$('rd').close();
+$('rf').onsubmit=async e=>{e.preventDefault();const g=$('rg'),image=$('ri').value.trim(),cmd=words($('rc').value);
+  const body={Image:image,Env:words($('re').value),HostConfig:{NetworkMode:$('rh').checked?'host':'none'},...(cmd.length?{Cmd:cmd}:{})};
+  const make=()=>call('POST','/containers/create?name='+encodeURIComponent($('rn').value.trim()),body);
+  g.disabled=true;$('rw').textContent='';let r;
+  try{
+    try{r=await make()}catch(x){if(x.status!=404)throw x;await pull(image,t=>{g.textContent=t.slice(0,40)});r=await make()}
+    await call('POST','/containers/'+(await r.json()).Id+'/start');note('');$('rd').close()
+  }catch(x){$('rw').textContent=x.message}
+  g.textContent='Run';g.disabled=false;refresh()};
+refresh();
+</script>
+</html>

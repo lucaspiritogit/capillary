@@ -69,7 +69,7 @@ fn curl(args: Vec<str>) -> (i32, i32) needs { C } fails { Fault } {
     (pid, p.r)
 }
 
-fn finish(pid: i32) -> i32 needs { C } {
+pub fn finish(pid: i32) -> i32 needs { C } {
     let st = Word { v: 0 }
     let _ = (try C.waitpid(pid, mut st, 0)).ok()
     st.v >> 8
@@ -77,7 +77,7 @@ fn finish(pid: i32) -> i32 needs { C } {
 
 struct Reply { status: u64, head: str, body: std.bytes.Bytes }
 
-fn http_get(url: str, token: str, accept: str) -> Reply needs { C } fails { Fault } {
+pub fn http_get(url: str, token: str, accept: str) -> Reply needs { C } fails { Fault } {
     let args: Vec<str> = ["-i", "-H", "Accept: ${accept}"]
     if !token.is_empty() { args.push("-H"); args.push("Authorization: Bearer ${token}") }
     args.push(url.clone())
@@ -97,7 +97,7 @@ fn http_get(url: str, token: str, accept: str) -> Reply needs { C } fails { Faul
     Reply { status, head, body }
 }
 
-fn quoted(text: str, key: str) -> str {
+pub fn quoted(text: str, key: str) -> str {
     let mark = "${key}=\""
     let at = text.find(mark) ?? text.len()
     if at == text.len() { return "" }
@@ -119,7 +119,7 @@ fn login(head: str, repo: str) -> str needs { C } fails { Fault } {
     } catch { std.json.Bad { .. } => fail fault(502, "bad token reply") }
 }
 
-fn sha(data: [u8]) -> str {
+pub fn sha(data: [u8]) -> str {
     let h = std.crypto.Sha256.new()
     h.update(data)
     let out: [u8; 32] = [0; 32]
@@ -138,7 +138,7 @@ const MANIFESTS: str = "application/vnd.oci.image.index.v1+json, application/vnd
 /// Read from the C library's own loader name, which differs per processor.
 pub fn arch() -> str needs { std.sys.Fs } { if exists("/lib64/ld-linux-x86-64.so.2") { "amd64" } else { "arm64" } }
 
-fn strs(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+pub fn strs(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
     match c.opt_field(key)? { .Some(v) => v.decode<Vec<str>>()?, .None => [] }
 }
 
@@ -190,6 +190,7 @@ pub fn pull(name: str, conn: i32) -> Image needs { C, std.sys.Fs } fails { Fault
             name: canonical(name), id: cid, digest, layers: names, size, created: root.str_or("created", "1970-01-01T00:00:00Z")?,
             env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
             cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?,
+            labels: match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }, ports: [],
         }
         fetch_layers(layers, base, token, conn)?
         img
@@ -273,16 +274,19 @@ fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
     let _ = C.umask(0)
     if l.mediaType.ends_with("zstd") { fail fault(500, "zstd layers are not supported yet") }
     let gz = l.mediaType.ends_with("gzip")
+    let first = l.digest.is_empty()
     let h = std.crypto.Sha256.new()
     // The library stops at a small default size. 64 GiB fits real layers and still bounds a hostile one.
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 68719476736 })
-    let w = Untar { tar: tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false }), out: -1, cur: tar.Header.file("", 0) }
+    let w = Untar { tar: tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false }), out: -1, cur: tar.Header.file("", 0), layer: !l.digest.is_empty() }
     let buf: [u8; 65536] = [0; 65536]
     let plain: Vec<u8> = []
     loop {
         let n = must(try C.read(fd, mut buf), "read layer")?
         if n == 0 { break }
         let part = buf[0..n.to_u64()]
+        // A build context has no media type, so its first bytes decide.
+        if first { gz = part.len() > 1 && part[0] == 31 && part[1] == 139; first = false }
         h.update(part)
         if gz {
             let feed = part
@@ -302,17 +306,17 @@ fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
     }
     let out: [u8; 32] = [0; 32]
     h.finish_into_wipe(mut out)
-    if "sha256:${hex(out)}" != l.digest { fail fault(502, "layer digest does not match") }
+    if !l.digest.is_empty() && "sha256:${hex(out)}" != l.digest { fail fault(502, "layer digest does not match") }
 }
 
-struct Untar { tar: tar.Reader, out: i32, cur: tar.Header }
+struct Untar { tar: tar.Reader, out: i32, cur: tar.Header, layer: bool }
 
 fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
     w.tar.push(data)
     loop {
         let step = try { w.tar.next()? } catch { e => fail fault(502, "bad layer archive: ${e}") }
         match move step {
-            .Entry { header } => { w.out = entry(header)?; w.cur = move header },
+            .Entry { header } => { w.out = entry(header, w.layer)?; w.cur = move header },
             .Data { at, len } => {
                 if w.out >= 0 { must(try write_all(w.out, w.tar.buffer()[at..at + len]), "write ${w.cur.path}")? }
             },
@@ -330,17 +334,17 @@ fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
 }
 
 /// Creates one archive entry. Docker's "deleted file" markers become overlayfs ones.
-fn entry(h: tar.Header) -> i32 needs { C } fails { Fault } {
+fn entry(h: tar.Header, layer: bool) -> i32 needs { C } fails { Fault } {
     let path = std.path.normalize("/${h.path}")
     if path == "/" { return -1 }
     let dir = std.path.parent(path) ?? "/"
     let base = sub(path, if dir == "/" { 1 } else { dir.len() + 1 }, path.len())
     mkdirs(dir)
-    if base == ".wh..wh..opq" {
+    if layer && base == ".wh..wh..opq" {
         let _ = must(try C.setxattr(z(dir), z("trusted.overlay.opaque"), "y", 0), "mark ${dir}")?
         return -1
     }
-    if base.starts_with(".wh.") {
+    if layer && base.starts_with(".wh.") {
         let gone = std.path.join(dir, sub(base, 4, base.len()))
         let _ = must(try C.mknod(z(gone), 8192, 0), "whiteout ${gone}")?
         return -1
@@ -365,4 +369,9 @@ pub fn lower(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for b in std.bytes.of_str(s) { out.push_byte(std.text.ascii_lower(b)) }
     out.to_str() ?? ""
+}
+
+/// Unpacks a build context from `fd` into `dir`, locked inside it.
+pub fn unpack_context(fd: i32, dir: str) needs { C } fails { Fault } {
+    unpack_in(fd, Layer { mediaType: "", digest: "", size: 0 }, dir)?
 }
