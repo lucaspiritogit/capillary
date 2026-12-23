@@ -50,7 +50,7 @@ pub fn find_net(key: str) -> Net needs { C, std.sys.Fs } fails { Fault } {
     hits[0].clone()
 }
 
-/// The networks a container joins when it starts. Containers from before there were several have no file.
+/// The networks a container joins when it starts. Without a file, that is only the default one.
 pub fn endpoints(s: Spec) -> Vec<Endpoint> needs { C } {
     if !bridged(s) { return [] }
     if slurp("${cdir(s.id)}/nets.json") is .Some(t) { return std.json.decode<Vec<Endpoint>>(t) ?? [] }

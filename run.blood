@@ -190,7 +190,9 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
         extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${names}/${f}"), 524289), "open ${f}")?)
     }
 
-    enter_root(s)?
+    // What a program leaves in a volume or a host folder does outlast a crash, so its end writes that out.
+    let outside = [b.src.clone() for b in s.binds if b.src != "tmpfs"]
+    enter_root(s, (s.auto_remove || s.image_id.is_empty()) && outside.is_empty())?
     for d in ["/proc", "/sys", "/dev", "/etc"] { mkdirs(d) }
     mnt("proc", "/proc", "proc", 14, "")?
     mnt("sysfs", "/sys", "sysfs", 15, "")?
@@ -229,11 +231,18 @@ pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
 }
 
 /// Makes the container's files the root of this process, which must have its own mount namespace.
-/// Device files in them do not work (flag 4).
-pub fn enter_root(s: Spec) needs { C } fails { Fault } {
+/// Device files in them do not work (flag 4). With `brief`, for files that no crash of the computer has to spare,
+/// nothing waits for the disk: neither the program nor its end, which otherwise writes out the whole disk.
+pub fn enter_root(s: Spec, brief: bool) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
     let dir = cdir(s.id)
-    mnt("overlay", "${dir}/merged", "overlay", 4, "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work")?
+    let parts = "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work"
+    // An earlier run leaves this mark, with which the kernel would refuse the files.
+    let _ = (try std.sys.Fs.remove_tree("${dir}/work/work/incompat")).ok()
+    // Linux before 5.10 cannot do this.
+    if !brief || (try C.mount(z("overlay"), z("${dir}/merged"), z("overlay"), 4, z("${parts},volatile"))).is_err() {
+        mnt("overlay", "${dir}/merged", "overlay", 4, parts)?
+    }
     let _ = must(try C.chdir(z("${dir}/merged")), "chdir root")?
     let _ = must(try C.pivot_root(z("."), z(".")), "pivot_root")?
     let _ = must(try C.umount2(z("."), 2), "detach host files")?
@@ -543,9 +552,11 @@ pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
     let _ = (try spit("${cdir(s.id)}/manual", "1")).ok()
     let _ = (try C.kill(pid, sig)).ok()
     thaw(s.id)
-    if wait_for(s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_some() { return }
+    let ino = C.inotify_init(O_CLOEXEC) ?? -1
+    defer { let _ = C.close(ino) }
+    if wait_for(ino, s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_some() { return }
     let _ = (try C.kill(pid, 9)).ok()
-    let _ = wait_for(s.id, "next-exit", old, 10000, -1)
+    let _ = wait_for(ino, s.id, "next-exit", old, 10000, -1)
 }
 
 /// Tells a process apart from a later one that happens to reuse its number.

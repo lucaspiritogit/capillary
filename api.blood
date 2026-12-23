@@ -334,9 +334,9 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         let fd = must(try C.open(z("${dir}/${l}"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "make log")?
         let _ = C.close(fd)
     }
-    if nets.len() > 0 { spit("${dir}/nets.json", std.json.encode<Vec<Endpoint>>(nets))? }
     // Containers with `--rm` do not outlive a crash, so they need not wait for the disk.
-    if s.auto_remove { spit("${dir}/spec.json", std.json.encode<Spec>(s))? } else { save("${dir}/spec.json", std.json.encode<Spec>(s))? }
+    for e in nets { if custom(e.net) { put_file("${dir}/nets.json", std.json.encode<Vec<Endpoint>>(nets), !s.auto_remove)?; break } }
+    put_file("${dir}/spec.json", std.json.encode<Spec>(s), !s.auto_remove)?
     if (try fill_volumes(s, bare)) is .Err(e) { discard(s, true); fail fault(e.status, e.msg) }
     emit_container(s, "create", [])
     s
@@ -561,7 +561,9 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         // Read before the answer begins, because the client starts the container after that.
         let old = slurp(exit_path(s.id)) ?? ""
         begin_chunks(conn, json)?
-        let .Some(code) = wait_for(s.id, until, old, -1, conn) else { return true }
+        let ino = C.inotify_init(O_CLOEXEC) ?? -1
+        defer { let _ = C.close(ino) }
+        let .Some(code) = wait_for(ino, s.id, until, old, -1, conn) else { return true }
         chunk(conn, "{\"StatusCode\":${code}}")?
         end_chunks(conn)?
     } else if r.method == "POST" && what == "attach" {
@@ -728,6 +730,8 @@ pub fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, mode: u8, tail: 
             }
         }
     }
+    // The client need not wait until the kernel has closed `ino`, which takes some milliseconds.
+    if mode == RAW { let _ = C.shutdown(conn, 1) }
     for fd in [out, err, input, ino] { if fd >= 0 { let _ = C.close(fd) } }
 }
 

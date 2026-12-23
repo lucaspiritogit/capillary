@@ -62,7 +62,7 @@ fn enter(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
         let _ = must(try C.unshare(0x00020000), "unshare")?
         mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
         let held = hold(s.binds)?
-        enter_root(s)?
+        enter_root(s, false)?
         for n in 0..s.binds.len() { place(held[n], s.binds[n])? }
         if s.readonly { mnt("", "/", "", 4133, "")? }
     }
