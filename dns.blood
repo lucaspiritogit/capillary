@@ -112,13 +112,13 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
 }
 
 /// In a process that answers for one container: lets go of the others, whose networks would otherwise stay.
-fn only(all: Vec<Served>, mine: u64) needs { C, std.sys.Fs } {
+fn only(all: Vec<Served>, mine: u64) needs { C } {
     for i in 0..all.len() { if i != mine { for fd in [all[i].life, all[i].udp, all[i].tcp] { let _ = C.close(fd) } } }
     let _ = C.alarm(20)
 }
 
 /// Opens the sockets for one container. A socket stays in the network where it was made.
-fn serve_one(id: str, pid: i32, home: i32) -> Served needs { C, std.sys.Fs } fails { Fault } {
+fn serve_one(id: str, pid: i32, home: i32) -> Served needs { C } fails { Fault } {
     let life = must(try C.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0), "watch the container")?.to_i32()
     let ns = must(try C.open(z("/proc/${pid}/ns/net"), O_RDONLY | O_CLOEXEC, 0), "open network")?
     let _ = must(try C.setns(ns, NEWNET), "enter network")?
@@ -160,7 +160,7 @@ fn with_length(d: [u8]) -> Vec<u8> {
 }
 
 /// Reads one message with its length before it. Empty at the end.
-fn take_message(fd: i32) -> Vec<u8> needs { C, std.sys.Fs } {
+fn take_message(fd: i32) -> Vec<u8> needs { C } {
     let got: Vec<u8> = []
     let want: u64 = 2
     let buf: [u8; 4096] = [0; 4096]
@@ -322,7 +322,7 @@ fn reverse(s: Spec, ip: str) -> Option<str> needs { C, std.sys.Fs } {
 }
 
 /// The name servers for outside names: the container's own choice, or the host's.
-fn servers(s: Spec) -> Vec<str> needs { C, std.sys.Fs } {
+fn servers(s: Spec) -> Vec<str> needs { C } {
     if s.dns.len() > 0 { return s.dns.clone() }
     let out: Vec<str> = []
     for l in (slurp("/etc/resolv.conf") ?? "").lines() {
@@ -333,7 +333,7 @@ fn servers(s: Spec) -> Vec<str> needs { C, std.sys.Fs } {
 }
 
 /// The container's /etc/resolv.conf.
-pub fn resolv_conf(s: Spec) -> str needs { C, std.sys.Fs } {
+pub fn resolv_conf(s: Spec) -> str needs { C } {
     let base = host_resolvers(s)
     let named = false
     for e in endpoints(s) { if custom(e.net) { named = true } }
