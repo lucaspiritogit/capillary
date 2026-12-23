@@ -20,14 +20,14 @@ pub struct Bind { src: str, dst: str, ro: bool, anon: bool = false }
 pub struct Port { ip: str, host: u16, port: u16 }
 
 /// Everything needed to start a container. Only its name and restart policy change after it is created.
-/// `tries` limits the policy `on-failure`, and a negative `stop_timeout` is the usual 10 seconds.
+/// `tries` limits the policy `on-failure`, and a negative `stop_timeout` is no limit. Without one it is 10 seconds.
 @derive(std.Json)
 pub struct Spec {
     id: str, name: str, image: str, image_id: str, created: i64, layers: Vec<str>,
     argv: Vec<str>, env: Vec<str>, cwd: str, user: str, hostname: str, labels: str,
     tty: bool, open_stdin: bool, attach_stdin: bool, auto_remove: bool, privileged: bool, readonly: bool,
     net: str, binds: Vec<Bind>, memory: u64, pids: u64, publish: Vec<Port>,
-    health: Option<Health> = .None, restart: str = "no", tries: u64 = 0, stop_signal: str = "", stop_timeout: i64 = -1,
+    health: Option<Health> = .None, restart: str = "no", tries: u64 = 0, stop_signal: str = "", stop_timeout: Option<i64> = .None,
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }

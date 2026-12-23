@@ -248,7 +248,8 @@ pub fn close_rest(a: i32, b: i32, c: i32) needs { C } {
 /// Puts signals back to normal after a fork from the daemon.
 pub fn reset_signals() needs { C } {
     let _ = (try C.sigprocmask(2, Sigs { words: [0; 16] }, 0)).ok()
-    let _ = C.signal(13, 0)
+    // A shell that starts the engine with `&` has it ignore INT and QUIT, and `nohup` does so with HUP.
+    for sig in 1..65i32 { let _ = C.signal(sig, 0) }
 }
 
 pub fn read_fd(fd: i32) -> std.bytes.Bytes needs { C } {

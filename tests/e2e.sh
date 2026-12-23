@@ -126,6 +126,7 @@ is() { docker inspect -f "$1" "$2"; }
 until_() { for _ in $(seq 100); do [ "$(is "$1" "$2")" == "$3" ] && break; nap .05; done; is "$1" "$2"; } # waits for a value
 docker events -f container=e2e --format '{{.Action}}' >/tmp/e2e-events & ev=$!
 H='--health-interval 100ms --health-timeout 300ms --health-retries 2'; L='while :; do sleep .1; done'
+up_ --name patient --stop-timeout -1 $IMG sh -c "trap 'sleep 11; exit 5' TERM; $L"; nap .2; docker stop patient >/dev/null & patient=$!
 up_ --name e2e --health-cmd 'echo looked; test -f /ok' $H $IMG sh -c "$L"
 check "health is starting"   "starting (health: starting)" "$(is '{{.State.Health.Status}}' e2e) $(docker ps -f name=e2e --format '{{.Status}}' | grep -o '(.*')"
 check "failed checks"        "unhealthy" "$(until_ '{{.State.Health.Status}}' e2e unhealthy)"
@@ -148,6 +149,7 @@ check "restart on failure"   "2 exited 4" "$(up_ --name e2e --restart on-failure
 check "every run is logged"  "3 1"       "$(docker logs e2e | wc -l) $(docker logs --since "$(is '{{.State.StartedAt}}' e2e)" e2e | tail -1 | wc -l)"
 t docker update --restart always e2e >/dev/null; t docker start e2e >/dev/null
 check "update --restart"     "always restarting" "$(is '{{.HostConfig.RestartPolicy.Name}}' e2e) $(until_ '{{.State.Status}}' e2e restarting)"
+for o in --memory --pids-limit; do t docker update $o 0 e2e >/dev/null 2>&1; check "update refuses $o 0" "1 always" "$? $(is '{{.HostConfig.RestartPolicy.Name}}' e2e)"; done
 t docker rm e2e >/dev/null 2>&1; c=$?; t docker stop e2e >/dev/null; nap .5
 check "stop ends the restarts" "1 exited" "$c $(is '{{.State.Status}}' e2e)"; t docker rm e2e >/dev/null
 u() { curl -s -o /dev/null -w '%{http_code}' -m 10 --unix-socket /run/capillary.sock -H 'Content-Type: application/json' "$@"; }
@@ -159,10 +161,18 @@ check "wait sees a quick restart" "9 running" "$(cat /tmp/e2e-wait) $(is '{{.Sta
 t docker stop e2e >/dev/null;  check "stop signal" "9 USR1 1" "$(is '{{.State.ExitCode}} {{.Config.StopSignal}} {{.Config.StopTimeout}}' e2e)"
 t docker start -a e2e & w=$!; nap .4; t docker kill -s USR1 e2e >/dev/null; wait $w; check "start -a" 9 $?
 t docker rm e2e >/dev/null
+check "no signal is ignored" "0000000000000000" "$(run $IMG awk '/^SigIgn/ {print $2}' /proc/self/status)"
+up_ --name e2e --restart always $IMG sh -c "trap 'exit 6' INT; $L"; nap .2; t docker kill -s INT e2e >/dev/null; nap .5
+check "kill ends the restarts" "exited 6 0" "$(is '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' e2e)"; t docker rm -f e2e >/dev/null
+up_ --name e2e --privileged $IMG unshare -pf sh -c 'while :; do echo >>/x; sleep .05; done'; nap .2; t docker pause e2e >/dev/null
+x=/proc/$(is '{{.State.Pid}}' e2e)/root/x; a=$(stat -c %s $x); nap .4; check "pause reaches nested namespaces" "$a" "$(stat -c %s $x)"; t docker rm -f e2e >/dev/null
+t docker run -d --rm --name e2e --network none $IMG sh -c "$L" >/dev/null; t docker restart -s BOGUS e2e >/dev/null 2>&1; t docker kill e2e >/dev/null; nap .5
+check "failed restart keeps --rm" "0"    "$(docker ps -aq -f name=e2e | wc -l)"; t docker rm -f e2e >/dev/null 2>&1
 t docker run -d --rm --name e2e --network none $IMG sh -c "$L" >/dev/null; t docker restart -t 0 e2e >/dev/null
 check "restart keeps a --rm container" "running" "$(is '{{.State.Status}}' e2e)"
 check "wait for removal"     "137"       "$(curl -s -m $((10*SLOW)) --unix-socket /run/capillary.sock -X POST 'http://x/containers/e2e/wait?condition=removed' | grep -o '[0-9]*' & nap .2; docker kill e2e >/dev/null; wait)"
 check "removed after its end" "0"        "$(docker ps -aq -f name=e2e | wc -l)"
+wait $patient; check "stop without a time limit" "5 -1" "$(is '{{.State.ExitCode}} {{.Config.StopTimeout}}' patient)"; t docker rm patient >/dev/null
 check "past events"          "start"     "$(docker events --since $((SLOW*10))s --until 0s -f event=start -f container=e2e --format '{{.Action}}' | head -1)"
 check "nothing is left planned" "0"      "$(nap .3; ls /var/lib/capillary/due | wc -l)"
 

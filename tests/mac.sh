@@ -75,6 +75,7 @@ until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"
 
 check "stdout"              "hi"         "$(run "$IMG" echo hi)" &
 check "stderr"              "oops"       "$(run "$IMG" sh -c 'echo oops >&2' 2>&1 >/dev/null)" &
+check "no signal is ignored" "0000000000000000" "$(run "$IMG" awk '/^SigIgn/ {print $2}' /proc/self/status)" &
 check "exit code"           "7"          "$(run "$IMG" sh -c 'exit 7'; echo $?)" &
 check "stdin"               "piped"      "$(echo piped | run -i "$IMG" cat)" &
 check "large stdin"         "30000000"   "$(head -c 30000000 /dev/zero | run -i "$IMG" wc -c)" &

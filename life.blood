@@ -62,6 +62,10 @@ pub fn ended(s: Spec, again: Option<i64>) needs { C, std.sys.Fs } {
         // The last output of a terminal may still be on its way to the log.
         for _ in 0..1000u32 { if !s.tty || exists("${dir}/drained") { break }; let _ = C.usleep(1000) }
         if (try lock_container(s)) is .Ok(_) { if pid_of(s.id) <= 0 { discard(s, true); emit_container(s, "destroy", []) } }
+        // Whoever waits for an exit code may read it a little after the container is gone, so it stays for a minute.
+        for e in (try std.sys.Fs.list("${ROOT}/exits")).ok() ?? [] {
+            if (try std.sys.Fs.lstat(exit_path(e.name))) is .Ok(st) { if now_ns() - st.modified.ns > 60000000000 && !exists(cdir(e.name)) { let _ = (try C.unlink(z(exit_path(e.name)))).ok() } }
+        }
         C.exit_now(0)
     }
 }
@@ -147,19 +151,18 @@ fn hold_down(s: Spec) -> bool needs { C, std.sys.Fs } fails { Fault } {
 /// `docker stop`. Returns false if the container was not running.
 pub fn halt(s: Spec, sig: str, wait: str) -> bool needs { C, std.sys.Fs } fails { Fault } {
     let by = signal_number(if !sig.is_empty() { sig } else if !s.stop_signal.is_empty() { s.stop_signal } else { "TERM" })?
-    let usual: i64 = if s.stop_timeout < 0 { 10 } else { s.stop_timeout }
     let was = hold_down(s)?
     if pid_of(s.id) <= 0 { return was }
     emit_container(s, "kill", [("signal", "${by}")])
-    stop(s, by, std.num.parse_i64(wait) ?? usual)
+    stop(s, by, std.num.parse_i64(wait) ?? s.stop_timeout ?? 10)
     emit_container(s, "stop", [])
     true
 }
 
-/// `docker kill`. Only a signal that means stopping also ends the restarts.
+/// `docker kill`. As in Docker, any signal also ends the restarts, unless the container has a stop signal of its own.
 pub fn send_signal(s: Spec, name: str) needs { C, std.sys.Fs } fails { Fault } {
     let sig = signal_number(if name.is_empty() { "KILL" } else { name })?
-    let ends = sig == 9 || sig == signal_number(if s.stop_signal.is_empty() { "TERM" } else { s.stop_signal })?
+    let ends = sig == 9 || s.stop_signal.is_empty() || sig == signal_number(s.stop_signal)?
     if pid_of(s.id) <= 0 && !restarting(s.id) { fail fault(409, "container ${s.name} is not running") }
     if ends { let _ = hold_down(s)? }
     let pid = pid_of(s.id)
@@ -192,6 +195,9 @@ pub fn update(old: Spec, body: [u8]) needs { C, std.sys.Fs } fails { Fault, std.
         let key = f.key_str()?
         if key != "RestartPolicy" && !" 0 null \"\" false [] {} ".contains(" ${std.text.from_utf8_lossy(f.value.raw()?).trim()} ") { fail fault(501, "capillary does not support changing ${key} yet") }
     }
+    // Without this option the name is empty. A limit of 0 then looks the same as one that was not given.
+    let policy = if std.json.Cursor.new(body).opt_field("RestartPolicy")? is .Some(p) { p.str_or("Name", "")? } else { "" }
+    if policy.is_empty() { fail fault(501, "capillary can only change the restart policy with docker update, and not remove limits") }
     let lock = lock_container(old)?
     defer { let _ = C.close(lock) }
     let .Some(s) = load_spec(old.id) else { fail fault(404, "No such container: ${old.name}") }
@@ -227,6 +233,20 @@ pub fn paused(id: str) -> bool needs { C } { (slurp(freezer(id)) ?? "").starts_w
 
 pub fn thaw(id: str) needs { C } { if paused(id) { let _ = (try put(freezer(id), "0")).ok() } }
 
+/// True if a process is in this PID namespace or in one made inside it.
+fn within(pid: str, space: str) -> bool needs { C, std.sys.Fs } {
+    let ns = C.open(z("/proc/${pid}/ns/pid"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    while ns >= 0 {
+        let hit = (std.sys.Fs.read_link("/proc/self/fd/${ns}") ?? "") == space
+        // The namespace around this one. There is none that this process may see around its own.
+        let up = if hit { -1 } else { C.ioctl(ns, 0xb702, 0) ?? -1 }
+        let _ = C.close(ns)
+        if hit { return true }
+        ns = up
+    }
+    false
+}
+
 /// Freezes every process of a container. Only cgroup v2 has one freezer for all.
 pub fn pause(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let pid = pid_of(s.id)
@@ -242,7 +262,7 @@ pub fn pause(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
         let inside = (slurp("${dir}/cgroup.procs") ?? "").lines()
         let moved = false
         for e in (try std.sys.Fs.list("/proc")).ok() ?? [] {
-            if !std.text.is_ascii_digit(e.name.byte(0)) || inside.contains(e.name) || (std.sys.Fs.read_link("/proc/${e.name}/ns/pid") ?? "") != space { continue }
+            if !std.text.is_ascii_digit(e.name.byte(0)) || inside.contains(e.name) || !within(e.name, space) { continue }
             if (try put("${dir}/cgroup.procs", e.name)).is_ok() { moved = true }
         }
         if !moved { break }
