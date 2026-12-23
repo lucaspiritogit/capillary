@@ -39,6 +39,11 @@ cp ./*.blood out/src/guest
 (cd out/src/engine && blood pkg fetch && blood build capillary.main --target aarch64-unknown-linux-musl -o "$bin/capillary")
 (cd out/src/guest && blood build guest.main --target aarch64-unknown-linux-musl -o "$bin/guest")
 
+# What is inside, for the app.
+for f in $(sed "s|.* \(.*\)|out/apk/\1.apk|" packages.txt); do
+    tar -xOf "$f" .PKGINFO | awk -F' = ' '{ v[$1] = $2 } END { print v["pkgname"], v["pkgver"] ": " v["license"] ", " v["url"] }'
+done >out/packages
+
 # Only the files the guest needs.
 (cd out/alpine && tar -cf - bin/busybox lib/ld-musl-* sbin/ip sbin/mke2fs etc/mke2fs.conf etc/ssl \
     usr/share/udhcpc usr/bin/curl usr/sbin/iptables usr/sbin/xtables-nft-multi \

@@ -2,8 +2,8 @@
 /// Everything happens on the main thread: the VM belongs to the main queue, and so do all callbacks.
 namespace vm
 
-const CPUS: u64 = 2
-const MEMORY: u64 = 1_073_741_824
+const CPUS: u64 = 4
+const MEMORY: u64 = 2_147_483_648
 const DISK: i64 = 68_719_476_736
 /// The guest's ports, which `guest/main.blood` explains.
 const PORT: u32 = 1024
