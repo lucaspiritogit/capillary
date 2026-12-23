@@ -119,6 +119,7 @@ for d in bin sbin lib; do ln -s "usr/$d" "$root/$d"; done
 for d in dev proc sys run tmp var/lib/capillary etc/ssl/certs; do mkdir -p "$root/$d"; done
 for f in $PROGRAMS $PLUGINS; do take "$f"; done
 ln -s xtables-nft-multi "$root/usr/sbin/iptables"
+ln -s xtables-nft-multi "$root/usr/sbin/iptables-restore"
 ln -s dash "$root/usr/bin/sh"
 cp "$work/initrd/bin/busybox" "$root/usr/bin/"
 for a in $APPLETS; do ln -s busybox "$root/usr/bin/$a"; done

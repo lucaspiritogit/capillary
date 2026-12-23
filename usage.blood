@@ -24,11 +24,13 @@ fn total_memory() -> u64 needs { C } {
 /// Bytes received and sent, as seen from inside the container.
 fn traffic(s: Spec) -> str needs { C } {
     if bridged(s) {
+        let out: Vec<str> = []
         for l in (slurp("/proc/${pid_of(s.id)}/net/dev") ?? "").lines() {
-            if !l.trim().starts_with("eth0:") { continue }
+            if !l.trim().starts_with("eth") { continue }
             let f = [w.clone() for w in l.split(" ") if !w.is_empty()]
-            if f.len() > 9 { return "\"eth0\":{\"rx_bytes\":${f[1]},\"tx_bytes\":${f[9]}}" }
+            if f.len() > 9 { out.push("${q(f[0].replace(":", ""))}:{\"rx_bytes\":${f[1]},\"tx_bytes\":${f[9]}}") }
         }
+        return std.text.join(out, ",")
     }
     ""
 }

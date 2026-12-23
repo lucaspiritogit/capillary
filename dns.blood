@@ -1,0 +1,405 @@
+/// Names. On networks that users make, containers find each other by name through a small DNS server at
+/// 127.0.0.11, the address Docker uses. It is one process for all containers: it opens its sockets inside the
+/// network of each one, so it knows who asks and works without a route or a firewall rule. It starts with the first such
+/// container, ends after the last one, and reads every answer from the files on disk, so it is never out of date.
+namespace capillary
+
+const NAMES: str = "/var/lib/capillary/dns.sock"
+
+/// A container that is served: its ID, a descriptor that reports its end, and its two sockets.
+struct Served { id: str, life: i32, udp: i32, tcp: i32 }
+
+/// Answers for the container that process `pid` belongs to. Returns once it does. Runs under the network lock.
+pub fn serve_names(pid: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let at = UnixAddr { family: 1, path: [0; 108] }
+    for i in 0..NAMES.len() { at.path[i] = NAMES.byte(i) }
+    for _ in 0..3 {
+        let line = must(try C.socket(1, 1 | O_CLOEXEC, 0), "socket")?
+        if (try C.connect_unix(line, at, 110)).is_ok() {
+            let _ = (try write_all(line, "${pid}")).ok()
+            let _ = C.shutdown(line, 1)
+            let said = read_fd(line).to_str() ?? ""
+            let _ = C.close(line)
+            if said == "1" { return }
+            // Without an answer, it was about to end.
+            if !said.is_empty() { fail fault(500, "could not serve container names: ${said}") }
+        } else { let _ = C.close(line) }
+        // It listens before it starts, so the next try only has to wait for the answer.
+        let _ = (try C.unlink(z(NAMES))).ok()
+        let door = must(try C.socket(1, 1 | O_CLOEXEC, 0), "socket")?
+        let _ = must(try C.bind_unix(door, at, 110), "open ${NAMES}")?
+        let _ = must(try C.listen(door, 64), "listen on ${NAMES}")?
+        if must(try C.fork(), "fork")? == 0 {
+            close_rest(door, -1, -1)
+            let _ = (try C.setsid()).ok()
+            reset_signals()
+            let _ = C.signal(13, 1)
+            serve_all(door)
+            C.exit_now(0)
+        }
+        let _ = C.close(door)
+    }
+    fail fault(500, "could not serve container names")
+}
+
+fn serve_all(door: i32) needs { C, std.sys.Fs } {
+    let home = C.open(z("/proc/self/ns/net"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    let all: Vec<Served> = []
+    // Usually nobody is there yet. If an earlier server was killed, this one takes over.
+    for id in running() {
+        let .Some(s) = load_spec(id) else { continue }
+        for e in endpoints(s) {
+            if custom(e.net) { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) }; break }
+        }
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let busy: u64 = 0
+    loop {
+        let set: Vec<PollFd> = [pollfd(door)]
+        for c in all { for fd in [c.life, c.udp, c.tcp] { set.push(pollfd(fd)) } }
+        let _ = (try C.poll_all(mut set, -1)).ok()
+        let st = Word { v: 0 }
+        while busy > 0 && (C.waitpid(-1, mut st, 1) ?? 0) > 0 { busy = busy - 1 }
+        let i = all.len()
+        while i > 0 {
+            i = i - 1
+            if set[i * 3 + 1].revents != 0 {
+                for fd in [all[i].life, all[i].udp, all[i].tcp] { let _ = C.close(fd) }
+                let _ = (try all.remove(i)).ok()
+                continue
+            }
+            // Each question gets its own process, as API requests do. One that takes long, or crashes, holds up nobody.
+            if set[i * 3 + 2].revents != 0 {
+                let from = address("0.0.0.0", 0)
+                let len = Word { v: 16 }
+                let n = C.recvfrom(all[i].udp, mut buf, 64, mut from, mut len) ?? 0
+                if n > 0 && busy < 256 {
+                    let kid = C.fork() ?? -1
+                    if kid == 0 {
+                        only(all, i)
+                        let said = answer(all[i], buf[0..n.to_u64()], false)
+                        if said.len() > 0 { let _ = (try C.sendto(all[i].udp, said, 0, from, 16)).ok() }
+                        C.exit_now(0)
+                    }
+                    if kid > 0 { busy = busy + 1 }
+                }
+            }
+            if set[i * 3 + 3].revents != 0 {
+                let conn = C.accept4(all[i].tcp, 0, 0, O_CLOEXEC) ?? -1
+                if conn >= 0 && busy < 256 {
+                    let kid = C.fork() ?? -1
+                    if kid == 0 { only(all, i); talk(all[i], conn); C.exit_now(0) }
+                    if kid > 0 { busy = busy + 1 }
+                }
+                if conn >= 0 { let _ = C.close(conn) }
+            }
+        }
+        if set[0].revents != 0 {
+            let conn = C.accept4(door, 0, 0, O_CLOEXEC) ?? -1
+            let pid = (std.num.parse_u64(read_fd(conn).to_str() ?? "") ?? 0).to_i32()
+            let id = slurp("${ROOT}/pids/${pid}") ?? ""
+            let why = "1"
+            let have = false
+            for c in all { if c.id == id { have = true } }
+            if !have {
+                match (try serve_one(id, pid, home)) { .Ok(c) => all.push(move c), .Err(e) => { why = e.msg.clone() } }
+            }
+            let _ = (try write_all(conn, why)).ok()
+            let _ = C.close(conn)
+        }
+        if all.is_empty() { return }
+    }
+}
+
+/// In a process that answers for one container: lets go of the others, whose networks would otherwise stay.
+fn only(all: Vec<Served>, mine: u64) needs { C, std.sys.Fs } {
+    for i in 0..all.len() { if i != mine { for fd in [all[i].life, all[i].udp, all[i].tcp] { let _ = C.close(fd) } } }
+    let _ = C.alarm(20)
+}
+
+/// Opens the sockets for one container. A socket stays in the network where it was made.
+fn serve_one(id: str, pid: i32, home: i32) -> Served needs { C, std.sys.Fs } fails { Fault } {
+    let life = must(try C.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0), "watch the container")?.to_i32()
+    let ns = must(try C.open(z("/proc/${pid}/ns/net"), O_RDONLY | O_CLOEXEC, 0), "open network")?
+    let _ = must(try C.setns(ns, NEWNET), "enter network")?
+    let _ = C.close(ns)
+    let c = Served { id: id.clone(), life, udp: C.socket(2, 2 | O_CLOEXEC, 0) ?? -1, tcp: C.socket(2, 1 | O_CLOEXEC, 0) ?? -1 }
+    // Staying in the container's network would send everybody's questions through it.
+    if (try C.setns(home, NEWNET)) is .Err(_) { C.exit_now(1) }
+    let at = address("127.0.0.11", 53)
+    let done = try {
+        for fd in [c.udp, c.tcp] {
+            // The address only exists once the container brings up its loopback device (IP_FREEBIND).
+            let _ = C.sockopt(fd, 0, 15, Word { v: 1 }, 4)?
+            let _ = C.bind(fd, at, 16)?
+        }
+        let _ = C.listen(c.tcp, 64)?
+        0
+    } catch { std.os.Errno { code } => code }
+    if done != 0 {
+        for fd in [c.life, c.udp, c.tcp] { let _ = C.close(fd) }
+        fail fault(500, "open port 53: errno ${done}")
+    }
+    c
+}
+
+/// Answers questions that come over TCP, each after its length.
+fn talk(c: Served, conn: i32) needs { C, std.sys.Fs } {
+    loop {
+        let ask = take_message(conn)
+        if ask.is_empty() { return }
+        let said = answer(c, ask, true)
+        if said.is_empty() || (try write_all(conn, with_length(said))) is .Err(_) { return }
+    }
+}
+
+fn with_length(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [(d.len() / 256).to_u8(), (d.len() % 256).to_u8()]
+    for b in d { out.push(b) }
+    out
+}
+
+/// Reads one message with its length before it. Empty at the end.
+fn take_message(fd: i32) -> Vec<u8> needs { C, std.sys.Fs } {
+    let got: Vec<u8> = []
+    let want: u64 = 2
+    let buf: [u8; 4096] = [0; 4096]
+    while got.len() < want {
+        let n = C.read(fd, mut buf[0..std.num.min<u64>(4096, want - got.len())]) ?? 0
+        if n <= 0 { return [] }
+        for b in buf[0..n.to_u64()] { got.push(b) }
+        if want == 2 && got.len() == 2 { want = 2 + got[0].to_u64() * 256 + got[1].to_u64() }
+    }
+    let out: Vec<u8> = []
+    for b in got[2..got.len()] { out.push(b) }
+    out
+}
+
+/// The answer to one DNS message, or nothing if it makes no sense.
+fn answer(c: Served, ask: [u8], tcp: bool) -> Vec<u8> needs { C, std.sys.Fs } {
+    // One question, and not itself an answer or some other operation.
+    if ask.len() < 17 || ask[2] & 0xf8 != 0 || ask[4] != 0 || ask[5] != 1 { return [] }
+    let labels: Vec<str> = []
+    let at: u64 = 12
+    loop {
+        if at >= ask.len() { return [] }
+        let n = ask[at].to_u64()
+        if n == 0 { break }
+        if n > 63 || at + 1 + n >= ask.len() { return [] }
+        labels.push(lower(std.text.from_utf8_lossy(ask[at + 1..at + 1 + n])))
+        at = at + 1 + n
+    }
+    let end = at + 5
+    if end > ask.len() { return [] }
+    let kind = ask[at + 1].to_u64() * 256 + ask[at + 2].to_u64()
+    let name = std.text.join(labels, ".")
+    let question = ask[0..end]
+    let .Some(s) = load_spec(c.id) else { return [] }
+    if name.ends_with(".in-addr.arpa") && labels.len() == 6 {
+        let ip = "${labels[3]}.${labels[2]}.${labels[1]}.${labels[0]}"
+        if reverse(s, ip) is .Some(known) {
+            if known.is_empty() || kind != 12 { return reply(question, if known.is_empty() { 3 } else { 0 }, 12, []) }
+            let data: Vec<u8> = []
+            for l in known.split(".") { data.push(l.len().to_u8()); for b in std.bytes.of_str(l) { data.push(b) } }
+            data.push(0)
+            return reply(question, 0, 12, [data])
+        }
+    } else if addresses_of(s, name) is .Some(ips) {
+        // Only IPv4 addresses (type A) exist. For any other type the name is known, but has nothing.
+        let found: Vec<Vec<u8>> = []
+        if kind == 1 {
+            // Several containers behind one name take turns at being the first. More than this may not fit.
+            for i in 0..std.num.min<u64>(ips.len(), 24) {
+                let n = parse_ip(ips[(i + ask[1].to_u64()) % ips.len()]) ?? 0
+                found.push([(n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()])
+            }
+        }
+        return reply(question, 0, 1, found)
+    }
+    // A container that has no way out must not get one through name servers either.
+    let out = false
+    for e in endpoints(s) { if (try find_net(e.id)) is .Ok(n) { if !n.internal { out = true } } }
+    // "No such name" ends the search at once, where a failure (2) makes some programs wait and try again.
+    if !out { return reply(question, 3, 1, []) }
+    for server in servers(s) {
+        let said = forward_query(ask, server, tcp, c.life)
+        if said.len() > 0 { return said }
+    }
+    reply(question, 2, 1, [])
+}
+
+/// A DNS answer: result `code`, and one record of type `kind` for each piece of data.
+fn reply(question: [u8], code: u8, kind: u8, records: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in question { out.push(b) }
+    out[2] = 0x84 | (question[2] & 1)
+    out[3] = 0x80 | code
+    for i in 6..12u64 { out[i] = 0 }
+    out[7] = records.len().to_u8()
+    for r in records {
+        // The name of the question, the type, class IN, and one second to keep it.
+        for b in [0xc0u8, 12u8, 0u8, kind, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, (r.len() / 256).to_u8(), (r.len() % 256).to_u8()] { out.push(b) }
+        for b in r { out.push(b) }
+    }
+    out
+}
+
+/// Passes a question on, from the host's network. Empty without an answer.
+fn forward_query(ask: [u8], server: str, tcp: bool, life: i32) -> Vec<u8> needs { C, std.sys.Fs } {
+    let fd = C.socket(2, (if tcp { 1i32 } else { 2i32 }) | O_CLOEXEC, 0) ?? -1
+    defer { let _ = C.close(fd) }
+    if (try C.connect(fd, address(server, 53), 16)) is .Err(_) { return [] }
+    if (try write_all(fd, if tcp { with_length(ask) } else { bytes_of(ask) })) is .Err(_) { return [] }
+    let set = PollSet { a: pollfd(fd), b: pollfd(life), c: pollfd(-1) }
+    let _ = (try C.poll(mut set, 2, 2000)).ok()
+    // The container's network goes when nobody holds it any more.
+    if set.b.revents != 0 { C.exit_now(0) }
+    if set.a.revents == 0 { return [] }
+    if tcp { return take_message(fd) }
+    let buf: [u8; 65536] = [0; 65536]
+    let n = C.read(fd, mut buf) ?? 0
+    if n < 12 || buf[0] != ask[0] || buf[1] != ask[1] { return [] }
+    bytes_of(buf[0..n.to_u64()])
+}
+
+fn bytes_of(d: [u8]) -> Vec<u8> { let out: Vec<u8> = Vec.with_capacity(d.len()); for b in d { out.push(b) }; out }
+
+/// The running containers, by ID.
+fn running() -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list("${ROOT}/pids")).ok() ?? [] { if slurp("${ROOT}/pids/${e.name}") is .Some(id) { out.push(id.clone()) } }
+    out.sort()
+    out
+}
+
+/// Where a name leads for one container: the first of its networks that knows the name. `None` if none does.
+fn addresses_of(s: Spec, full: str) -> Option<Vec<str>> needs { C, std.sys.Fs } {
+    let mine = endpoints(s)
+    let all: Vec<Spec> = []
+    for id in running() { if load_spec(id) is .Some(o) { all.push(o.clone()) } }
+    for e in mine {
+        if !custom(e.net) { continue }
+        // `web.NETWORK` works too.
+        let tail = ".${lower(e.net)}"
+        let name = if full.ends_with(tail) { sub(full, 0, full.len() - tail.len()) } else { full.clone() }
+        for l in e.links {
+            let f = l.split(":")
+            if f.len() == 2 && lower(f[1]) == name { name = lower(f[0]); break }
+        }
+        let out: Vec<str> = []
+        for o in all {
+            let ip = address_on(o.id, e.id)
+            if ip.is_empty() { continue }
+            for oe in endpoints(o) {
+                if oe.id != e.id { continue }
+                for n in names_of(o, oe) { if lower(n) == name { out.push(ip.clone()); break } }
+            }
+        }
+        if out.len() > 0 { return .Some(out) }
+    }
+    .None
+}
+
+/// The name of an address on one of the container's networks, or an empty text if nobody has it.
+/// `None` for addresses elsewhere. Without this, servers that look up their clients would wait for the outside.
+fn reverse(s: Spec, ip: str) -> Option<str> needs { C, std.sys.Fs } {
+    let n = parse_ip(ip)?
+    for e in endpoints(s) {
+        let .Ok(net) = (try find_net(e.id)) else { continue }
+        let .Ok(r) = (try range_of(net.subnet)) else { continue }
+        if n < r.0 || n - r.0 >= r.1 { continue }
+        for id in running() {
+            if address_on(id, e.id) != ip { continue }
+            if load_spec(id) is .Some(o) {
+                let name = "${o.name}.${net.name}"
+                for l in name.split(".") { if l.is_empty() || l.len() > 63 { return .Some("") } }
+                return .Some(name)
+            }
+        }
+        return .Some("")
+    }
+    .None
+}
+
+/// The name servers for outside names: the container's own choice, or the host's.
+fn servers(s: Spec) -> Vec<str> needs { C, std.sys.Fs } {
+    if s.dns.len() > 0 { return s.dns.clone() }
+    let out: Vec<str> = []
+    for l in (slurp("/etc/resolv.conf") ?? "").lines() {
+        let f = [w.clone() for w in l.replace("\t", " ").split(" ") if !w.is_empty()]
+        if f.len() > 1 && f[0] == "nameserver" && parse_ip(f[1]).is_some() { out.push(f[1].clone()) }
+    }
+    if out.is_empty() { ["8.8.8.8", "1.1.1.1"] } else { out }
+}
+
+/// The container's /etc/resolv.conf.
+pub fn resolv_conf(s: Spec) -> str needs { C, std.sys.Fs } {
+    let base = host_resolvers(s)
+    let named = false
+    for e in endpoints(s) { if custom(e.net) { named = true } }
+    if !named && s.dns.len() + s.dns_search.len() + s.dns_options.len() == 0 { return base }
+    let out = ""
+    if named { out.push("nameserver 127.0.0.11\n") } else { for ip in s.dns { out.push("nameserver ${ip}\n") } }
+    if s.dns_search.len() > 0 { out.push("search ${std.text.join(s.dns_search, " ")}\n") }
+    let options = s.dns_options.clone()
+    for l in base.lines() {
+        let t = l.trim()
+        if !named && s.dns.is_empty() && t.starts_with("nameserver") { out.push("${t}\n") }
+        if s.dns_search.is_empty() && (t.starts_with("search") || t.starts_with("domain")) { out.push("${t}\n") }
+        if s.dns_options.is_empty() && t.starts_with("options") { options.push(sub(t, 7, t.len()).trim()) }
+    }
+    // Names without a dot are tried as they are first, not with the host's search domains.
+    if named && !std.text.join(options, " ").contains("ndots:") { options.push("ndots:0") }
+    if options.len() > 0 { out.push("options ${std.text.join(options, " ")}\n") }
+    out
+}
+
+/// The container's /etc/hosts.
+pub fn hosts_file(s: Spec) -> str needs { C, std.sys.Fs } {
+    let out = "127.0.0.1\tlocalhost\n::1\tlocalhost\n"
+    let at = addresses(s.id)
+    for a in at { out.push("${a.ip}\t${s.hostname}\n") }
+    if at.is_empty() { out.push("127.0.0.1\t${s.hostname}\n") }
+    for h in s.hosts {
+        let cut = h.find(":") ?? 0
+        let ip = sub(h, cut + 1, h.len())
+        out.push("${if ip == "host-gateway" { host_gateway(s, at) } else { ip }}\t${h[0..cut]}\n")
+    }
+    out
+}
+
+/// Where a container reaches the computer it runs on. On a Mac that is the gateway of the VM.
+fn host_gateway(s: Spec, at: Vec<At>) -> str needs { C, std.sys.Fs } {
+    if slurp("/run/on-mac").is_some() {
+        for l in (slurp("/proc/1/net/route") ?? "").lines() {
+            let f = l.split("\t")
+            if f.len() > 2 && f[1] == "00000000" && f[2].len() == 8 {
+                let n: Vec<str> = []
+                for i in [6u64, 4u64, 2u64, 0u64] { n.push("${std.num.parse_u64_radix(f[2][i..i + 2], 16) ?? 0}") }
+                return std.text.join(n, ".")
+            }
+        }
+    }
+    if s.net == "host" { return "127.0.0.1" }
+    if at.len() > 0 { if (try find_net(at[0].id)) is .Ok(n) { return n.gateway.clone() } }
+    builtin("bridge").gateway
+}
+
+/// Refuses name settings that make no sense.
+fn check_names(s: Spec) fails { Fault } {
+    for ip in s.dns { if parse_ip(ip).is_none() { fail fault(501, "capillary only supports IPv4 name servers, not ${ip}") } }
+    for h in s.hosts {
+        let cut = h.find(":") ?? 0
+        let ip = sub(h, cut + 1, h.len())
+        if cut == 0 || h.contains(" ") || h.contains("\n") || h.contains("\t") || !(ip == "host-gateway" || parse_ip(ip).is_some() || ip.contains(":")) { fail fault(400, "invalid extra host: ${h}") }
+    }
+    for v in [s.dns_search.clone(), s.dns_options.clone()] { for t in v { if t.contains("\n") { fail fault(400, "invalid DNS option: ${t}") } } }
+}
+
+/// Writes the name files of a running container again, in place, after its networks changed.
+pub fn refresh(s: Spec) needs { C, std.sys.Fs } {
+    for f in [("resolv.conf", resolv_conf(s)), ("hosts", hosts_file(s))] {
+        let fd = C.open(z("${cdir(s.id)}/${f.0}"), O_WRONLY | O_TRUNC | O_CLOEXEC, 0) ?? -1
+        if fd >= 0 { let _ = (try write_all(fd, f.1)).ok(); let _ = C.close(fd) }
+    }
+}

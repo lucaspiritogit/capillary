@@ -25,7 +25,7 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     if pid_of(s.id) > 0 { return }
     let _ = (try C.unlink(z(exit_path(s.id)))).ok()
     let dir = cdir(s.id)
-    for f in ["ready", "drained"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
+    for f in ["ready", "drained", "ip"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
     for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
     let go = Pair { r: 0, w: 0 }
     let up = Pair { r: 0, w: 0 }
@@ -33,6 +33,12 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.pipe2(mut go, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut bad, O_CLOEXEC), "pipe")?
+    let shared = net_owner(s)
+    let joined: i32 = -1
+    if shared != s.id {
+        if pid_of(shared) <= 0 { fail fault(409, "cannot use the network of container ${sub(shared, 0, 12)}: it is not running") }
+        joined = must(try C.open(z("/proc/${pid_of(shared)}/ns/net"), O_RDONLY | O_CLOEXEC, 0), "open the other container's network")?
+    }
     let pty: i32 = -1
     if s.tty {
         pty = must(try C.openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), "open terminal")?
@@ -43,7 +49,8 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     // When the helper exits, the daemon adopts that process, so no helper stays in memory.
     let helper = must(try C.fork(), "fork")?
     if helper == 0 {
-        let flags = 0x00020000i32 | 0x20000000i32 | 0x04000000i32 | 0x08000000i32 | 0x02000000i32 | (if s.net == "host" { 0i32 } else { NS_NET })
+        let flags = 0x00020000i32 | 0x20000000i32 | 0x04000000i32 | 0x08000000i32 | 0x02000000i32 | (if own_net(s) { NS_NET } else { 0i32 })
+        if joined >= 0 { if (try C.setns(joined, NS_NET)) is .Err(_) { let _ = (try write_all(bad.w, "could not join the network of the other container")).ok(); C.exit_now(1) } }
         let r = try C.unshare(flags)
         if r is .Err(e) { let _ = (try write_all(bad.w, "could not create namespaces: errno ${e.code}")).ok(); C.exit_now(1) }
         let kid = C.fork() ?? -1
@@ -62,6 +69,7 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = C.close(up.w)
     let _ = C.close(bad.w)
     let _ = C.close(go.r)
+    if joined >= 0 { let _ = C.close(joined) }
     let _ = finish(helper)
     let pid = (std.num.parse_i64(read_fd(up.r).to_str() ?? "0") ?? 0).to_i32()
     let _ = C.close(up.r)
@@ -74,7 +82,7 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
         spit("${dir}/ident", identity(pid))?
         spit("${dir}/started", "${C.time(0)}")?
         if bridged(s) {
-            blocked = try { doors = open_ports(s)?; connect(s, pid)?; "" } catch { Fault { msg, .. } => msg }
+            blocked = try { doors = open_ports(s)?; connect(s, endpoints(s), pid)?; "" } catch { Fault { msg, .. } => msg }
         }
         if s.tty {
             if must(try C.fork(), "fork")? == 0 { pump(s, pty) }
@@ -138,9 +146,13 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     let _ = C.umask(18)
     let _ = must(try C.setsid(), "setsid")?
     streams(s, pty)?
-    file("${cdir(s.id)}/resolv.conf", resolvers(s))?
-    file("${cdir(s.id)}/hostname", "${s.hostname}\n")?
-    file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n${if bridged(s) { ip_of(s.id) } else { "127.0.0.1" }}\t${s.hostname}\n")?
+    // Containers that share a network also share these files.
+    let names = cdir(net_owner(s))
+    if net_owner(s) == s.id {
+        file("${names}/resolv.conf", resolv_conf(s))?
+        file("${names}/hostname", "${s.hostname}\n")?
+        file("${names}/hosts", hosts_file(s))?
+    }
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
 
     let held = hold(s.binds)?
@@ -148,7 +160,7 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     // Name lookup files are attached from outside, so they never become part of the image.
     let extra: Vec<i64> = []
     for f in ["resolv.conf", "hostname", "hosts"] {
-        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${cdir(s.id)}/${f}"), 524289), "open ${f}")?)
+        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${names}/${f}"), 524289), "open ${f}")?)
     }
 
     enter_root(s)?
@@ -157,7 +169,7 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     mnt("sysfs", "/sys", "sysfs", 15, "")?
     mnt("tmpfs", "/dev", "tmpfs", 2, "mode=755,size=65536k")?
     devices(pty)?
-    if s.net != "host" { loopback()? }
+    if own_net(s) { loopback()? }
     place(extra[0], Bind { src: "", dst: "/etc/resolv.conf", ro: false })?
     place(extra[1], Bind { src: "", dst: "/etc/hostname", ro: false })?
     place(extra[2], Bind { src: "", dst: "/etc/hosts", ro: false })?
@@ -250,6 +262,9 @@ fn loopback() needs { C } fails { Fault } {
     let _ = must(try C.ifreq(fd, 0x8914, req), "bring up loopback")?
     let _ = C.close(fd)
 }
+
+/// The container whose network this one uses, usually itself.
+fn net_owner(s: Spec) -> str { if s.net.starts_with("container:") { sub(s.net, 10, s.net.len()) } else { s.id.clone() } }
 
 fn file(path: str, text: str) needs { C } fails { Fault } {
     let _ = (try C.unlink(z(path))).ok()

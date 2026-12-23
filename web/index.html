@@ -985,7 +985,7 @@ function paint_panel(){
     set('Image',g.Image);set('ID',i.Id.slice(0,12));set('Command',[i.Path,...i.Args].map(quote).join(' '));
     set('Created',when(i.Created));set('Started',never?'Never':when(t.StartedAt));set('Finished',never?'':t.Running?gone?'':'Still running':when(t.FinishedAt));
     set('Exit code',never||t.Running?'':t.ExitCode+(EXITS[t.ExitCode]?' ('+EXITS[t.ExitCode]+')':''));
-    set('IP address',i.NetworkSettings.IPAddress);set('Network',n);set('Working directory',g.WorkingDir||'/');set('User',g.User||'root (default)');
+    set('IP address',Object.values(i.NetworkSettings.Networks).map(x=>x.IPAddress).filter(Boolean).join(', '));set('Network',Object.keys(i.NetworkSettings.Networks).join(', ')||i.HostConfig.NetworkMode);set('Working directory',g.WorkingDir||'/');set('User',g.User||'root (default)');
     // A stopped container has no ports. Say which ones it asks for when it starts.
     const want=n=='host'||n=='none'?[]:Object.entries(i.HostConfig.PortBindings).flatMap(([k,l])=>l.map(b=>(b.HostPort||'any')+' → '+k.split('/')[0]));
     if(t.Running||!want.length)ports(facts.Ports,s.Ports);else{facts.Ports.dataset.k='-';facts.Ports.textContent=want.join(', ')+' while it runs'}
