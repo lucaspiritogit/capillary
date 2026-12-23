@@ -218,7 +218,7 @@ Measured on one Linux machine on 23 December 2026 with `alpine true` and network
 | Engine memory, 10 containers | 1.6 MB | 204 MB |
 | `docker run --rm`, median of 20 | 44 ms | 175 ms |
 
-With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. On a Mac with an M-series processor, `docker run --rm` takes about 27 ms with networking, of which the `docker` command itself is about 19 ms. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
+With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. On a Mac with an M-series processor, `docker run --rm` takes about 27 ms with networking, of which the `docker` command itself is about 19 ms. With a volume it takes about 53 ms. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
 
 ## How it works
 
