@@ -22,6 +22,7 @@ until_ok() { for _ in $(seq 100); do "$@" >/dev/null 2>&1 && return; sleep 0.1; 
 start() { "$BIN" --dashboard off 2>>"$d/log" & pid=$!; disown; until_ok t version; }
 stop() { kill "$pid"; for _ in $(seq 250); do kill -0 "$pid" 2>/dev/null || { pid=; return; }; sleep 0.1; done; }
 listens() { nc -z 127.0.0.1 "$1" 2>/dev/null; }
+ended() { ! kill -0 "$1" 2>/dev/null; }
 closed() { ! listens "$1"; }
 trap '[ -z "$pid" ] || stop; rm -rf "${d:?}"' EXIT
 trap 'exit 1' INT TERM
@@ -94,6 +95,14 @@ check "20 at once"          "210"        "$(for i in $(seq 20); do run "$IMG" ec
 ip=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
 [ -z "$ip" ] || check "not on the network" "" "$(for p in $PORT $LOW; do curl -s -m 2 "http://$ip:$p/"; done)"
 
+# Folders that the VM does not have
+mkdir "$d/new"; run -v "$d/new:/m" "$IMG" touch /m/out; check "bind mount is written to" "out" "$(ls "$d/new")"
+other=$(mktemp -d /private/tmp/capmac.XXXXXX); echo from-host >"$other/f"
+for p in "$other" "$other/none" /tmp /Volumes /opt/capmac; do
+  o=$(run -v "$p:/m" "$IMG" echo ran 2>&1); check "refuses -v $p" "failed, named" "$([ $? = 0 ] || printf 'failed, '; [[ $o == *"$p"* && $o != ran* ]] && echo named)"
+done
+rm -r "$other"
+
 # A port that another program has
 python3 -m http.server $((PORT + 1)) >/dev/null 2>&1 & other=$!; disown
 until_ok listens $((PORT + 1))
@@ -111,7 +120,25 @@ start; check "starts again" 0 $?
 check "containers are kept" "tidy Exited (3) web Exited" "$(t ps -a --format '{{.Names}} {{.Status}}' | sort | sed 's/ [0-9a-zA-Z ]* ago//; s/^\(web Exited\).*/\1/' | xargs)"
 check "containers could finish" "bye" "$(t logs tidy)"
 t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "page after a restart" "page" "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
-stop
+
+# The VM ends without a warning, right after a pull and a new container
+crash() { kill -9 "$pid"; until_ok ended "$pid"; pid=; sleep 1; } # macOS lets go of the files a little later.
+t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "" "$(t images -q)"
+limit 200 docker --context capillary pull -q "$IMG" >/dev/null
+t run -d --name fresh "$IMG" sleep 1000 >/dev/null; sleep 4
+crash; start; check "starts after a crash" 0 $?
+check "container is kept after a crash" "fresh Exited (137)" "$(t ps -a --format '{{.Names}} {{.Status}}' | sed 's/) .*/)/')"
+check "image is whole after a crash" "42" "$(run "$IMG" python3 -c 'import json, ssl, sqlite3; print(42)')"
+
+# The window's engine waits for the VM before it. If the window goes in the meantime, or later, the engine goes too
+app() { sh -c '"$1" --app >/dev/null 2>&1 & echo $!; sleep '"$1" sh "$BIN"; }
+late=$(app 0.5); ended "$late"; check "the next engine waits" 1 $?
+stop; until_ok ended "$late"; check "it ends if its window has gone" 0 $?
+ended "$late" || kill "$late"
+now=$(app 0.3); until_ok ended "$now"; check "it ends if its window goes while it starts" 0 $?
+ended "$now" || kill "$now"
+now=$(app 4); until_ok ended "$now"; check "it ends with its window" "0 capillary: ready capillary: stopping" "$? $(xargs <"$HOME/.capillary/vm/capillary.log")"
+ended "$now" || kill "$now"
 
 pass=$(grep -c '^ok ' "$d/results"); fail=$(grep -c '^FAIL ' "$d/results")
 echo "$pass passed, $fail failed"; [ "$fail" == 0 ]
