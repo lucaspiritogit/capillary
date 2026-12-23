@@ -26,6 +26,17 @@ pub extern service C {
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn signal(sig: i32, handler: u64) -> u64 = "signal"
     fn poll(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn execv(@ptr path: [u8], @ptr argv: [u64]) -> i32 = "execv"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn getppid() -> i32 = "getppid"
+    fn getsockname(fd: i32, @ptr mut at: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockname"
+    fn sendmsg(fd: i32, msg: Obj, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, msg: Obj, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn calloc(n: u64, size: u64) -> Obj = "calloc"
+    fn load(@ptr mut to: [u64], from: Obj, n: u64) = "memmove"
+    fn store(to: Obj, @ptr from: [u64], n: u64) = "memmove"
 }
 
 pub extern service Mac {
@@ -37,8 +48,6 @@ pub extern service Mac {
     fn register(cls: Obj) = "objc_registerClassPair"
     fn instance(cls: Obj, extra: u64) -> Obj = "class_createInstance"
     fn state(me: Obj) -> Obj = "object_getIndexedIvars"
-    fn load(@ptr mut to: [u64], from: Obj, n: u64) = "memmove"
-    fn store(to: Obj, @ptr from: [u64], n: u64) = "memmove"
 
     @objc("alloc") fn alloc(cls: Obj) -> Obj
     @objc("new") fn new(cls: Obj) -> Obj
@@ -90,6 +99,7 @@ pub extern service Mac {
 
     @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
     @c_symbol("_dispatch_source_type_read") fn readable() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_proc") fn process() -> std.ffi.Ptr<u8>
     @c_symbol("_dispatch_source_type_signal") fn signalled() -> std.ffi.Ptr<u8>
     fn source(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, queue: std.ffi.Ptr<u8>) -> Obj = "dispatch_source_create"
     fn set_context(source: Obj, me: Obj) = "dispatch_set_context"
@@ -102,6 +112,7 @@ pub extern service Mac {
     @c_symbol("capillary_vm_probe") fn probe_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_late") fn late_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_accept") fn accept_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_port") fn port_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_signal") fn signal_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_force") fn force_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_stopped") fn stopped_cb() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
@@ -115,7 +126,7 @@ pub fn z(s: str) -> Vec<u8> {
     out
 }
 
-pub fn say(text: str) needs { C } { let _ = (try C.write(2, "capillary-vm: ${text}\n")).ok() }
+pub fn say(text: str) needs { C } { let _ = (try C.write(2, "capillary: ${text}\n")).ok() }
 
 /// Prints why the program cannot go on, and ends it. The VM ends with it.
 pub fn die(text: str) needs { C } {
@@ -123,9 +134,30 @@ pub fn die(text: str) needs { C } {
     C.exit_now(1)
 }
 
-fn pollfd(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
+pub fn write_file(path: str, text: str) needs { C } {
+    let fd = C.open(z(path), 0x0100_0601, 384) ?? -1 // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+    let _ = (try C.write(fd, std.bytes.of_str(text))).ok()
+    let _ = C.close(fd)
+}
 
-/// Copies bytes until both sides have finished, the same way as `relay` in ../mac.blood.
+/// Starts another program, which goes on by itself.
+pub fn run(argv: Vec<str>) needs { C } {
+    if (C.fork() ?? -1) != 0 { return }
+    for sig in [2i32, 13, 15, std.os.SIGCHLD] { let _ = C.signal(sig, 0) }
+    provide { std.mem.Arena } {
+        let a: Vec<u64> = []
+        for s in argv { if (try std.ffi.CStr.from_str(s)) is .Ok(c) { a.push(c.as_ptr()) } }
+        a.push(0)
+        let _ = C.execv(z(argv[0]), a)
+    }
+    say("could not start ${argv[0]}")
+    C.exit_now(1)
+}
+
+pub fn pollfd(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
+
+/// Copies bytes until both sides have finished. Each direction waits either for data or for room to
+/// write what it holds, so a full one never blocks the other. A quiet connection may stay for ever.
 pub fn relay(conn: i32, up: i32) needs { C, std.os.Libc } {
     let ends: [i32; 2] = [conn, up]
     let wait: [PollFd; 2] = [pollfd(conn), pollfd(up)]

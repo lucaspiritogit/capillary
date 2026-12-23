@@ -1,17 +1,27 @@
-/// Boots the Linux VM that runs the engine, and passes a unix socket on to it.
+/// Boots the Linux VM that runs the engine, and passes a unix socket and the published ports on to it.
 /// Everything happens on the main thread: the VM belongs to the main queue, and so do all callbacks.
 namespace vm
 
 const CPUS: u64 = 2
 const MEMORY: u64 = 1_073_741_824
 const DISK: i64 = 68_719_476_736
+/// The guest's ports, which `guest/main.blood` explains.
 const PORT: u32 = 1024
+const PORTS: u32 = 1025
 const SECOND: i64 = 1_000_000_000
 /// The guest is asked this often whether it listens yet.
 const PROBE: i64 = 50_000_000
 
-/// Kept inside the VM's delegate object, which every callback gets.
-@derive(Copy) struct State { vm: Obj, door: i32, ready: bool = false, stopping: bool = false }
+/// Creates the Docker context, or updates it. The user's current context stays as it is.
+const CONTEXT: str = "PATH=$$PATH:/usr/local/bin:/opt/homebrew/bin:$$HOME/.orbstack/bin
+command -v docker >/dev/null || exit 0
+verb=create
+docker context inspect capillary >/dev/null 2>&1 && verb=update
+why=$$(docker context $$verb capillary --description Capillary --docker \"host=unix://$$1\" 2>&1) || echo \"capillary: no docker context: $$why\" >&2"
+
+/// Kept inside the VM's delegate object, which every callback gets. `ports` leads to `keep_ports`, and
+/// `block` is memory for its messages.
+@derive(Copy) struct State { vm: Obj, door: i32, ports: i32, block: Obj, ready: bool = false, stopping: bool = false }
 
 pub fn main() -> u8 needs { std.sys.Env } {
     provide { C, Mac, objc.BlockSys, std.os.Libc } { boot(std.os.args()) }
@@ -19,26 +29,43 @@ pub fn main() -> u8 needs { std.sys.Env } {
 }
 
 fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env } {
-    if args.is_empty() || args.len() > 2 || args[0].starts_with("-") { die("usage: capillary-vm SOCKET [DIRECTORY]") }
-    let dir = if args.len() == 2 { args[1].clone() } else { "${std.os.env("HOME") ?? ""}/.capillary/vm" }
+    // The window starts this program with --app, and it then ends together with the window.
+    let app = args.len() == 1 && args[0] == "--app"
+    if !(args.is_empty() || app || args.len() == 2 && args[0] == "--dashboard" && args[1] == "off") { die("usage: capillary [--dashboard off]") }
+    let home = std.os.env("HOME") ?? ""
+    if home == "" { die("HOME is not set") }
+    let me = std.os.self_path() ?? ""
+    let here = me[0..me.rfind("/") ?? 0].clone()
+    let guest = "$here/../Resources"
     for name in ["Image", "initrd"] {
-        if (try C.access(z("$dir/$name"), 4)) is .Err(e) { die("cannot read $dir/$name, errno ${e.code}") }
+        if (try C.access(z("$guest/$name"), 4)) is .Err(e) { die("cannot read $guest/$name, errno ${e.code}") }
     }
-    let log = open_log("$dir/console.log")
+    let root = "$home/.capillary"
+    let dir = "$root/vm"
+    for d in [root.clone(), dir.clone()] { let _ = (try std.os.mkdir(d, 448)).ok() }
+    if (try C.chmod(z(root), 448)) is .Err(e) { die("cannot protect $root, errno ${e.code}") }
+    if (try C.chdir(z(dir))) is .Err(e) { die("cannot use $dir, errno ${e.code}") }
+    let log = open_log("$dir/console.log", app)
+    if app { log_to("$dir/capillary.log") }
     make_disk("$dir/disk.img")
-    let door = listen(args[0])
+    let sock = "$root/capillary.sock"
+    let door = listen(sock)
     let _ = C.signal(13, 1)
     // With SIGCHLD ignored, the system reaps finished children by itself.
     let _ = C.signal(std.os.SIGCHLD, 1)
+    run(["/bin/sh", "-c", CONTEXT, "sh", sock.clone()])
+    // Clients wait in the socket's queue until the engine is up, and so does the window.
+    if args.is_empty() { run(["$here/capillary-dashboard"]) }
 
-    let vm = Mac.init_vm(Mac.alloc(class("VZVirtualMachine")), configure(dir, log))
+    let vm = Mac.init_vm(Mac.alloc(class("VZVirtualMachine")), configure(guest, dir, log))
     let me = delegate()
-    save(me, State { vm, door })
+    save(me, State { vm, door, ports: -1, block: C.calloc(1, 128) })
     Mac.set_delegate(vm, me)
     for sig in [2u64, 15] {
         let _ = C.signal(sig.to_i32(), 1)
-        watch(Mac.signalled(), sig, me, Mac.signal_cb())
+        watch(Mac.signalled(), sig, 0, me, Mac.signal_cb())
     }
+    if app { watch(Mac.process(), C.getppid().to_u64(), 0x8000_0000, me, Mac.signal_cb()) } // DISPATCH_PROC_EXIT
     let started = Mac.on_done({ error => if error is .Some(e) { die("the VM did not start: ${explain(e)}") } })
     Mac.start(vm, started)
     drop_block(move started)
@@ -47,11 +74,18 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     Mac.run()
 }
 
-/// Opens the console log and locks it, so that one directory never runs two VMs.
-fn open_log(path: str) -> i32 needs { C } {
+/// Sends what this program says to a file, which the window reads.
+fn log_to(path: str) needs { C } {
+    let fd = C.open(z(path), 0x0100_0609, 384) ?? -1 // O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC
+    let _ = (try C.dup2(fd, 2)).ok()
+}
+
+/// Opens the console log and locks it, so that one directory never runs two VMs. With `wait`, a VM
+/// that is still stopping gets the time to do so.
+fn open_log(path: str, wait: bool) -> i32 needs { C } {
     try {
         let fd = C.open(z(path), 0x0100_020A, 384)? // O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC
-        if (try C.flock(fd, 6)) is .Err(_) { die("another VM is running from this directory: it holds $path") }
+        if (try C.flock(fd, if wait { 2 } else { 6 })) is .Err(_) { die("already running. Open its window with: capillary-dashboard") }
         let _ = C.fchmod(fd, 384)?
         let _ = C.ftruncate(fd, 0)?
         fd
@@ -95,13 +129,13 @@ fn list(item: Obj) -> Obj needs { C, Mac } { Mac.array(class("NSArray"), item) }
 
 fn explain(error: Obj) -> str needs { Mac } { if Mac.description(error) is .Some(s) { Mac.utf8(s) ?? "" } else { "" } }
 
-fn configure(dir: str, log: i32) -> Obj needs { C, Mac } {
+fn configure(guest: str, dir: str, log: i32) -> Obj needs { C, Mac } {
     let c = new("VZVirtualMachineConfiguration")
     Mac.set_cpus(c, CPUS)
     Mac.set_memory(c, MEMORY)
 
-    let boot = Mac.init_kernel(Mac.alloc(class("VZLinuxBootLoader")), url("$dir/Image"))
-    Mac.set_initrd(boot, url("$dir/initrd"))
+    let boot = Mac.init_kernel(Mac.alloc(class("VZLinuxBootLoader")), url("$guest/Image"))
+    Mac.set_initrd(boot, url("$guest/initrd"))
     Mac.set_command_line(boot, text("console=hvc0"))
     Mac.set_boot(c, boot)
 
@@ -144,20 +178,20 @@ fn delegate() -> Obj needs { C, Mac } {
     Mac.instance(c, 32)
 }
 
-fn state(me: Obj) -> State needs { Mac } {
+fn state(me: Obj) -> State needs { C, Mac } {
     let w: [u64; 4] = [0; 4]
-    Mac.load(mut w, Mac.state(me), 32)
-    State { vm: Obj { raw: w[0] }, door: w[1].to_i32(), ready: w[2] != 0, stopping: w[3] != 0 }
+    C.load(mut w, Mac.state(me), 32)
+    State { vm: Obj { raw: w[0] }, block: Obj { raw: w[1] }, door: (w[2] >> 32).to_i32(), ports: (w[2] & 0xffff_ffff).to_i32() - 1, ready: w[3] & 1 != 0, stopping: w[3] & 2 != 0 }
 }
 
-fn save(me: Obj, s: State) needs { Mac } {
-    let w: [u64; 4] = [s.vm.raw, s.door.to_u64(), if s.ready { 1 } else { 0 }, if s.stopping { 1 } else { 0 }]
-    Mac.store(Mac.state(me), w, 32)
+fn save(me: Obj, s: State) needs { C, Mac } {
+    let w: [u64; 4] = [s.vm.raw, s.block.raw, (s.door.to_u64() << 32) + (s.ports + 1).to_u64(), (if s.ready { 1 } else { 0 }) + (if s.stopping { 2 } else { 0 })]
+    C.store(Mac.state(me), w, 32)
 }
 
-/// Calls `f` on the main queue whenever `handle`, a descriptor or signal, has something new.
-fn watch(kind: std.ffi.Ptr<u8>, handle: u64, me: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) needs { Mac } {
-    let s = Mac.source(kind, handle, 0, Mac.main_queue())
+/// Calls `f` on the main queue whenever `handle`, a descriptor, signal or process, has something new.
+fn watch(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, me: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) needs { Mac } {
+    let s = Mac.source(kind, handle, mask, Mac.main_queue())
     Mac.set_context(s, me)
     Mac.set_handler(s, f)
     Mac.resume(s)
@@ -168,48 +202,79 @@ fn drop_block<F>(move b: objc.OnceBlock<F>) needs { objc.BlockSys } {
     provide { objc.DarwinBlockRuntime } { objc.once_block_release(move b) }
 }
 
-/// Connects to the engine in the guest.
-fn dial(vm: Obj, move answer: objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>) needs { Mac, objc.BlockSys } {
-    Mac.connect(Mac.first(Mac.sockets(vm)), PORT, answer)
+fn dial(vm: Obj, port: u32, move answer: objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>) needs { Mac, objc.BlockSys } {
+    Mac.connect(Mac.first(Mac.sockets(vm)), port, answer)
     drop_block(move answer)
 }
 
 /// Clients wait in the socket's queue until the guest has answered here once.
 @c_fn("capillary_vm_probe")
-pub fn probe(me: Obj) needs { C, Mac, objc.BlockSys } {
+pub fn probe(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
     let s = state(me)
     if s.stopping { return }
     let answer = Mac.on_connect({ conn, error =>
         if conn is .Some(c) {
-            Mac.close(c)
             say("ready")
             let s = state(me)
-            save(me, State { ready: true, ..s })
-            watch(Mac.readable(), s.door.to_u64(), me, Mac.accept_cb())
+            save(me, State { ready: true, ports: start_ports(c), ..s })
+            watch(Mac.readable(), s.door.to_u64(), 0, me, Mac.accept_cb())
+            watch(Mac.readable(), state(me).ports.to_u64(), 0, me, Mac.port_cb())
         } else { Mac.after(Mac.time(0, PROBE), Mac.main_queue(), me, Mac.probe_cb()) }
     })
-    dial(s.vm, move answer)
+    dial(s.vm, PORTS, move answer)
+}
+
+/// Starts the process that looks after the published ports, with `c` for its list of them. Returns
+/// where it hands over new connections.
+fn start_ports(c: Obj) -> i32 needs { C, Mac, std.os.Libc } {
+    let list = Mac.descriptor(c)
+    let _ = (try C.write(list, [0u8, 0u8])).ok()
+    let .Ok(pair) = (try std.os.unix_pair()) else { die("cannot create a pair of sockets"); return -1 }
+    let (a, b) = move pair
+    let (mine, its) = (std.os.into_raw(move a), std.os.into_raw(move b))
+    if (C.fork() ?? -1) == 0 {
+        close_rest(list, its)
+        keep_ports(list, its, "problems")
+        C.exit_now(0)
+    }
+    let _ = C.close(its)
+    Mac.close(c)
+    mine
 }
 
 /// Attempts take a varying time to fail, so the limit is a time and not a number of attempts.
 @c_fn("capillary_vm_late")
 pub fn late(me: Obj) needs { C, Mac } {
     let s = state(me)
-    if !s.ready && !s.stopping { die("the guest does not answer on vsock port $PORT: see console.log") }
+    if !s.ready && !s.stopping { die("the guest does not answer on vsock port $PORTS: see console.log") }
 }
 
-/// Gives each client its own connection to the guest, and a process that copies the bytes.
 @c_fn("capillary_vm_accept")
 pub fn accept(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
     let s = state(me)
     let client = C.accept(s.door, 0, 0) ?? -1
-    if client < 0 { return }
+    if client >= 0 && !s.stopping { connect(s.vm, client, 0) }
+}
+
+/// A new connection to a published port.
+@c_fn("capillary_vm_port")
+pub fn port(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
+    let s = state(me)
+    if s.stopping { return }
+    let .Some(got) = take(s.block, s.ports) else { die("the process for published ports has ended"); return }
+    connect(s.vm, got.0, got.1)
+}
+
+/// Gives `client` its own connection to a published port in the guest, or to the engine if `port` is 0,
+/// and a process that copies the bytes.
+fn connect(vm: Obj, client: i32, port: u16) needs { C, Mac, objc.BlockSys, std.os.Libc } {
     let answer = Mac.on_connect({ conn, error =>
         if conn is .Some(c) {
             let up = Mac.descriptor(c)
             // The child may use plain C calls only: frameworks do not work after a fork.
             if (C.fork() ?? -1) == 0 {
-                for fd in 3..256i32 { if fd != client && fd != up { let _ = C.close(fd) } }
+                close_rest(client, up)
+                if port != 0 { let _ = (try C.write(up, [(port / 256).to_u8(), (port % 256).to_u8()])).ok() }
                 relay(client, up)
                 C.exit_now(0)
             }
@@ -217,17 +282,22 @@ pub fn accept(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
         } else { say("the guest refused a connection") }
         let _ = C.close(client)
     })
-    dial(s.vm, move answer)
+    dial(vm, if port == 0 { PORT } else { PORTS }, move answer)
 }
 
+/// Runs in a forked child: closes every descriptor above 2 except the two named.
+fn close_rest(a: i32, b: i32) needs { C } { for fd in 3..256i32 { if fd != a && fd != b { let _ = C.close(fd) } } }
+
 @c_fn("capillary_vm_signal")
-pub fn on_signal(me: Obj) needs { C, Mac } {
+pub fn on_signal(me: Obj) needs { C, Mac, objc.BlockSys } {
     let s = state(me)
     if s.stopping { return }
     save(me, State { stopping: true, ..s })
     say("stopping")
+    // From now on nobody can connect, and the next start takes the place of this socket.
+    let _ = C.close(s.door)
     let error: Option<Obj> = .None
-    let wait = if Mac.request_stop(s.vm, mut error) { 10 * SECOND } else { 0 }
+    let wait = if Mac.request_stop(s.vm, mut error) { 20 * SECOND } else { 0 }
     Mac.after(Mac.time(0, wait), Mac.main_queue(), me, Mac.force_cb())
 }
 
