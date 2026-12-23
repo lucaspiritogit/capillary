@@ -25,10 +25,10 @@ while read -r m; do insmod "/modules/$m" || echo "capillary guest: could not loa
 rm -r /modules
 
 # The VM can end at any moment, together with its program on the Mac. So changes reach the disk
-# within about two seconds, and a file's contents (nodelalloc) before its name: a layer that is there is
-# complete. This makes writing large new files about five times slower, and is not needed once the engine
-# itself syncs a layer before it renames it.
-opts=discard,nodelalloc,commit=1
+# within about two seconds. The engine itself waits for the disk before it names a new layer.
+opts=discard,commit=1
+echo 100 >/proc/sys/vm/dirty_expire_centisecs
+echo 100 >/proc/sys/vm/dirty_writeback_centisecs
 
 # Only a disk that starts with zeros is new. Anything else that does not mount is left alone.
 if ! mount -t ext4 -o $opts /dev/vda $data 2>/dev/null; then
@@ -59,7 +59,8 @@ trap : TERM INT
 wait -n
 kill -0 $engine 2>/dev/null || echo "capillary guest: the engine stopped"
 
-# Containers get five seconds to finish while the engine can still record how they ended.
+# Containers get five seconds to finish, and the engine starts none again, while it the engine can still record how they ended.
+: >/run/capillary.stopping
 for sig in TERM KILL; do
     for p in $data/pids/*; do kill -$sig "${p##*/}" 2>/dev/null; done
     n=0
