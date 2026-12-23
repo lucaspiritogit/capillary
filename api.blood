@@ -13,8 +13,9 @@ pub fn serve(conn: i32, token: Option<str>) needs { C, std.sys.Fs } {
         if token is .Some(t) { if !((try admit(conn, r, t)).ok() ?? false) { break } }
         let done = try { route(conn, r, mut carry)? } catch {
             Fault { status, msg } => {
-                let _ = (try send(conn, status, "application/json", "{\"message\":${q(msg)}}")).ok()
-                false
+                let _ = (try send_fault(conn, r, status, msg)).ok()
+                // The body of a refused upload may still be on its way.
+                r.method == "PUT"
             },
             std.json.Bad { .. } => {
                 let _ = (try send(conn, 400, "application/json", "{\"message\":\"could not read the request body\"}")).ok()
@@ -467,6 +468,7 @@ fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
 fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.Bytes) -> bool needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
     let json = "application/json"
+    if what == "archive" && (r.method == "HEAD" || r.method == "GET" || r.method == "PUT") { return archive(conn, r, s, mut carry)? }
     if r.method == "GET" && what == "json" {
         let (state, _) = state_of(s)
         let path = if s.argv.is_empty() { "" } else { s.argv[0].clone() }

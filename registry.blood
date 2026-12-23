@@ -272,13 +272,18 @@ fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
     let _ = must(try C.chroot(z(dir)), "chroot")?
     let _ = must(try C.chdir(z("/")), "chdir")?
     let _ = C.umask(0)
+    unpack_from(fd, l, "/", false)?
+}
+
+/// Unpacks an archive below `into`. With `keep_kind`, a folder and a file never replace each other.
+pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool) needs { C } fails { Fault } {
     if l.mediaType.ends_with("zstd") { fail fault(500, "zstd layers are not supported yet") }
     let gz = l.mediaType.ends_with("gzip")
     let first = l.digest.is_empty()
     let h = std.crypto.Sha256.new()
     // The library stops at a small default size. 64 GiB fits real layers and still bounds a hostile one.
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 68719476736 })
-    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer: !l.digest.is_empty() }
+    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer: !l.digest.is_empty(), into: into.clone(), keep_kind }
     let buf: [u8; 65536] = [0; 65536]
     let plain: Vec<u8> = []
     loop {
@@ -310,7 +315,7 @@ fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
 }
 
 /// `fed` counts the bytes given to the current reader.
-struct Untar { tar: tar.Reader, fed: u64, out: i32, cur: tar.Header, layer: bool }
+struct Untar { tar: tar.Reader, fed: u64, out: i32, cur: tar.Header, layer: bool, into: str, keep_kind: bool }
 
 fn reader() -> tar.Reader { tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false }) }
 
@@ -328,10 +333,10 @@ fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
                 w.fed = rest.len()
                 continue
             },
-            e => fail fault(502, "bad layer archive: ${e}"),
+            e => fail fault(502, "bad archive: ${e}"),
         }
         match move step {
-            .Entry { header } => { w.out = entry(header, w.layer)?; w.cur = move header },
+            .Entry { header } => { header.path = std.path.normalize("${w.into}/${std.path.normalize("/${header.path}")}"); w.out = entry(header, w.layer, w.into, w.keep_kind)?; w.cur = move header },
             .Data { at, len } => {
                 if w.out >= 0 { must(try write_all(w.out, w.tar.buffer()[at..at + len]), "write ${w.cur.path}")? }
             },
@@ -340,7 +345,7 @@ fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
                     let _ = C.close(w.out)
                     w.out = -1
                     let t = Times { a_s: w.cur.mtime, a_ns: 0, m_s: w.cur.mtime, m_ns: 0 }
-                    let _ = (try C.utimens(-100, z("/${w.cur.path}"), t, 256)).ok()
+                    let _ = (try C.utimens(-100, z(w.cur.path), t, 256)).ok()
                 }
             },
             .NeedMore | .End => break,
@@ -349,9 +354,9 @@ fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
 }
 
 /// Creates one archive entry. Docker's "deleted file" markers become overlayfs ones.
-fn entry(h: tar.Header, layer: bool) -> i32 needs { C } fails { Fault } {
-    let path = std.path.normalize("/${h.path}")
-    if path == "/" { return -1 }
+fn entry(h: tar.Header, layer: bool, into: str, keep_kind: bool) -> i32 needs { C } fails { Fault } {
+    let path = h.path.clone()
+    if path == std.path.normalize(into) { return -1 }
     let dir = std.path.parent(path) ?? "/"
     let base = sub(path, if dir == "/" { 1 } else { dir.len() + 1 }, path.len())
     mkdirs(dir)
@@ -366,18 +371,26 @@ fn entry(h: tar.Header, layer: bool) -> i32 needs { C } fails { Fault } {
     }
     let fd: i32 = -1
     if h.kind is .Directory {
-        let _ = (try C.mkdir(z(path), 493)).ok()
+        if (try C.mkdir(z(path), 493)) is .Err(e) { if keep_kind && !is_folder(path) { fail fault(400, "cannot replace ${path} with a folder: errno ${e.code}") } }
     } else {
+        if keep_kind && is_folder(path) { fail fault(400, "cannot replace the folder ${path} with a file") }
         let _ = (try C.unlink(z(path))).ok()
         match h.kind {
             .Symlink => { let _ = must(try C.symlink(z(h.link), z(path)), "symlink ${path}")? },
-            .Hardlink => { let _ = must(try C.link(z(std.path.normalize("/${h.link}")), z(path)), "link ${path}")?; return -1 },
+            .Hardlink => { let _ = must(try C.link(z(std.path.normalize("${into}/${std.path.normalize("/${h.link}")}")), z(path)), "link ${path}")?; return -1 },
             _ => { fd = must(try C.open(z(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "create ${path}")? },
         }
     }
     let _ = must(try C.lchown(z(path), h.uid.to_u32(), h.gid.to_u32()), "chown ${path}")?
     if !(h.kind is .Symlink) { let _ = must(try C.chmod(z(path), h.mode & 4095), "chmod ${path}")? }
     fd
+}
+
+/// True for a folder, or a link to one.
+fn is_folder(path: str) -> bool needs { C } {
+    let fd = C.open(z("${path}/."), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    if fd >= 0 { let _ = C.close(fd) }
+    fd >= 0
 }
 
 pub fn lower(s: str) -> str {

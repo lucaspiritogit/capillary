@@ -7,8 +7,19 @@ const NS_NET: i32 = 0x40000000
 /// Docker's default capability set without MKNOD, so a container cannot make device files.
 const CAPS: u64 = 0xa00425fb
 
+/// Keeps a container from being started twice, or while its files are being copied.
+pub fn lock_container(s: Spec) -> i32 needs { C } fails { Fault } {
+    let lock = must(try C.open(z("${cdir(s.id)}/spec.json"), O_RDONLY | O_CLOEXEC, 0), "open container lock")?
+    let _ = must(try C.flock(lock, 2), "container lock")?
+    lock
+}
+
 /// Starts a created container. Returns once its program is running, or fails with the reason.
 pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    if pid_of(s.id) > 0 { return }
+    let lock = lock_container(s)?
+    // Unlocked by hand, because the processes started here hold copies of the file.
+    defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
     if pid_of(s.id) > 0 { return }
     let _ = (try C.unlink(z(exit_path(s.id)))).ok()
     let dir = cdir(s.id)
@@ -246,7 +257,7 @@ fn file(path: str, text: str) needs { C } fails { Fault } {
 }
 
 /// Attaches a held host folder or file at its place inside the container.
-fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
+pub fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
     let fd = tree.to_i32()
     let is_dir = exists_in(fd)
     if is_dir { mkdirs(b.dst) } else {
@@ -265,12 +276,11 @@ fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
     let _ = C.close(fd)
 }
 
-/// True if the held descriptor is a directory.
+/// True if the held descriptor is a directory. Leaves this process in `/`.
 fn exists_in(fd: i32) -> bool needs { C } {
-    match (try C.open(z("/proc/self/fd/${fd}/."), O_RDONLY | O_CLOEXEC, 0)) {
-        .Ok(d) => { let _ = C.close(d); true },
-        .Err(_) => false,
-    }
+    let yes = (try C.fchdir(fd)).is_ok()
+    let _ = (try C.chdir(z("/"))).ok()
+    yes
 }
 
 /// Hides the parts of /proc that could affect the host.
@@ -338,8 +348,7 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
     let _ = must(try C.setgroups(0, 0), "set groups")?
     let _ = must(try C.setgid(gid), "set group")?
     if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !privileged {
-        let c = CAPS.to_u32()
-        let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: c, perm0: c, inh0: 0, eff1: 0, perm1: 0, inh1: 0 }), "drop capabilities")?
+        drop_rights()?
     }
     if !privileged { let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
     if argv.is_empty() { fail fault(400, "no command specified") }
@@ -356,6 +365,12 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
         }
     }
     fail fault(400, if e == 2 { "exec: \"${prog}\": executable file not found in $$PATH" } else if e == 13 { "exec: \"${prog}\": permission denied" } else { "exec: \"${prog}\": errno ${e}" })
+}
+
+/// Leaves this process only the capabilities of a container's root.
+pub fn drop_rights() needs { C } fails { Fault } {
+    let c = CAPS.to_u32()
+    let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: c, perm0: c, inh0: 0, eff1: 0, perm1: 0, inh1: 0 }), "drop capabilities")?
 }
 
 pub fn has(list: Vec<str>, prefix: str) -> bool {

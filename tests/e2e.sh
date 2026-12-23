@@ -210,6 +210,34 @@ t docker volume prune -f >/dev/null; check "volume prune keeps named ones" "e2e-
 docker volume rm e2e-a e2e-b >/dev/null; check "volume rm" "0 1" "$? $(docker volume rm e2e-a >/dev/null 2>&1; echo $?)"
 docker volume create ../x >/dev/null 2>&1; check "bad volume name refused" 1 $?
 t docker rmi capillary-e2e:vol >/dev/null
+# docker cp, first with a container that has not started and then while it runs
+mkdir "$d/cp"; echo in >"$d/cp/f"; ln -s f "$d/cp/l"; chmod 640 "$d/cp/f"; echo evil >"$d/ev"; head -c 5000000 /dev/urandom >"$d/r"
+t docker create --name e2e --network none -v e2evol:/v $IMG sh -c 'ln -s / /up; ln -s /etc /abs; ln -s ../../../../etc /rel; mkfifo /tmp/p; sleep 99' >/dev/null
+for when in created running; do
+  cp_() { t docker cp "$@" 2>/dev/null; }
+  cp_ "$d/cp" e2e:/$when; cp_ "$d/r" e2e:/v/r; cp_ e2e:/v/r "$d/r2"; rm -rf "$d/out"; cp_ e2e:/$when "$d/out"
+  check "cp both ways ($when)" "in 640 f" "$(echo $(cat "$d/out/f"; stat -c %a "$d/out/f"; readlink "$d/out/l"))"
+  check "cp keeps contents ($when)" "same" "$(cmp "$d/r" "$d/r2" && echo same)"
+  check "cp to stdout ($when)" "in"      "$(cp_ e2e:/$when/f - | tar xO)"
+  o=$(t docker cp e2e:/nope "$d/x" 2>&1); check "cp of a missing file ($when)" "1 1" "$? $(echo "$o" | grep -c 'Could not find')"
+  [ $when == created ] && { t docker start e2e >/dev/null; nap .3; }
+done
+check "cp of everything skips /proc" "0 0" "$(cp_ e2e:/ - >"$d/all.tar"; echo $? $(tar tf "$d/all.tar" | grep -c '^/*proc/.'))"
+for l in up/etc abs rel; do cp_ "$d/ev" e2e:/$l/e2e-$(basename $l); done
+check "cp follows links inside only" "0 3" "$(ls /etc | grep -c '^e2e-') $(t docker exec e2e ls /etc | grep -c '^e2e-')"
+python3 -I - "$d" <<'P'
+import tarfile, io, sys
+def f(t, n, kind=tarfile.REGTYPE, to=''):
+    i = tarfile.TarInfo(n); i.type = kind; i.linkname = to; i.size = 4 if kind == tarfile.REGTYPE else 0; t.addfile(i, io.BytesIO(b'evil'))
+with tarfile.open(sys.argv[1] + '/evil.tar', 'w') as t: f(t, '../../../../tmp/e2e-1'); f(t, 's', tarfile.SYMTYPE, '/../../../../tmp'); f(t, 's/e2e-2')
+with tarfile.open(sys.argv[1] + '/dev.tar', 'w') as t: f(t, 'dev', tarfile.CHRTYPE)
+P
+cp_ - e2e:/mnt <"$d/evil.tar"
+check "cp archive cannot escape" "0 /mnt/tmp/e2e-1 /tmp/e2e-2" "$(ls /tmp | grep -c '^e2e-') $(echo $(t docker exec e2e ls /mnt/tmp/e2e-1 /tmp/e2e-2))"
+cp_ - e2e:/mnt <"$d/dev.tar"; check "cp refuses device files" "1" $?
+t docker rm -f e2e >/dev/null
+t docker create --name e2e --read-only $IMG true >/dev/null; cp_ "$d/ev" e2e:/x; check "cp respects --read-only" "1" $?
+t docker rm e2e >/dev/null; rm -rf "$d/cp" "$d/out" "$d"/r "$d"/r2 "$d/ev" "$d"/*.tar
 file 'RUN sleep 60';         timeout $((2*SLOW)) docker build "$d" >/dev/null 2>&1; nap .5
 check "cancelled build stops" "0 0"      "$(echo $(docker ps -q | wc -l) $(ls /var/lib/capillary/tmp | wc -l))"
 head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$d/Dockerfile"
