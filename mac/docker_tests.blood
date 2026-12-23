@@ -1,0 +1,76 @@
+namespace dashboard
+
+fn bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+test "an answer is used only as far as it has arrived" {
+    let wire = bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n")
+    let body = std.bytes.Bytes.new()
+    assert take_head(mut wire) is .None
+    wire.push_str("\r\n5\r\nhello\r\nB\r\n, wor")
+    let .Some(head) = take_head(mut wire) else { assert false; return }
+    assert status_of(head) == 200
+    unchunk(mut wire, mut body)
+    assert body.to_str()? == "hello"
+    wire.push_str("ld 123\r\n0\r\n\r\n")
+    unchunk(mut wire, mut body)
+    assert body.to_str()? == "hello, world 123"
+}
+
+test "log frames split anywhere give the same text" {
+    let all = std.bytes.Bytes.new()
+    for part in ["one\n", "héllo\n"] {
+        all.push_u32_be(0x01000000)
+        all.push_u32_be(part.len().to_u32())
+        all.push_str(part)
+    }
+    for cut in 0..all.len() + 1 {
+        let buf = std.bytes.Bytes.new()
+        let text = std.bytes.Bytes.new()
+        let lines: Vec<str> = []
+        buf.push_bytes(all.view_of()[0..cut])
+        unframe(mut buf, mut text)
+        take_lines(mut text, mut lines)
+        buf.push_bytes(all.view_of()[cut..all.len()])
+        unframe(mut buf, mut text)
+        take_lines(mut text, mut lines)
+        assert lines == ["one", "héllo"] && buf.is_empty() && text.is_empty()
+    }
+}
+
+test "a line loses its colors and control characters" {
+    assert plain(std.bytes.of_str("\u{1b}[1;31mred\u{1b}[0m\ttext\r")) == "red    text"
+}
+
+test "CPU use is the share of all processors, times their number" {
+    let first = usage(std.bytes.of_str("{\"memory_stats\":{\"usage\":5000,\"stats\":{\"inactive_file\":1000}},\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":1000,\"online_cpus\":4}}"), .None)?
+    assert first.mem == 4000 && first.tenths is .None
+    let again = "{\"memory_stats\":{\"usage\":5000,\"stats\":{}},\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":150},\"system_cpu_usage\":2000,\"online_cpus\":4}}"
+    assert usage(std.bytes.of_str(again), .Some(first))?.tenths == .Some(200)
+    assert (try usage(std.bytes.of_str("{\"memory_stats\":{},\"cpu_stats\":{}}"), .None)) is .Err(_)
+}
+
+test "lists from Docker" {
+    let all = std.json.decode<Vec<Container>>("[{\"Id\":\"a\",\"Names\":[\"/web\"],\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up\",\"Created\":1,\"Labels\":{},\"Ports\":[{\"IP\":\"0.0.0.0\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"IP\":\"::\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"PrivatePort\":443,\"Type\":\"tcp\"}]}]")?
+    assert ports(all[0]) == "8080 → 80"
+    let images = std.json.decode<Vec<Image>>("[{\"Id\":\"sha256:b\",\"RepoTags\":null,\"Created\":1,\"Size\":2}]")?
+    assert images[0].repo_tags is .None
+}
+
+test "the form becomes a request" {
+    assert new_container("nginx", "sh -c 'echo \"a b\"'", "8080:80, 8443:443", "A=\"x y\" B=")? == "{\"Image\":\"nginx\",\"Env\":[\"A=x y\",\"B=\"],\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}],\"443/tcp\":[{\"HostPort\":\"8443\"}]}},\"Cmd\":[\"sh\",\"-c\",\"echo \\\"a b\\\"\"]}"
+    assert !new_container("nginx", "", "", "")?.contains("Cmd")
+    for bad in ["80", "a:80", "1:2:3", "99999:80"] {
+        let r: Option<str> = try new_container("nginx", "", bad, "")
+        assert r is .None
+    }
+}
+
+test "sizes and pull addresses" {
+    assert size(999) == "999 B" && size(1500) == "1.5 KB" && size(8657386) == "8.6 MB" && size(259016140) == "259 MB" && size(1200000000) == "1.2 GB"
+    assert pull_path("nginx") == "/images/create?fromImage=nginx&tag=latest"
+    assert !pull_path("localhost:5000/a:1").contains("&tag") && pull_path("localhost:5000/a").contains("&tag=latest")
+}

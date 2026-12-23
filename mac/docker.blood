@@ -2,7 +2,7 @@
 /// Each request has its own connection, and the answer ends when Docker closes it.
 namespace dashboard
 
-@std.Json(rename_all: "PascalCase") @derive(std.Json)
+@std.Json(rename_all: "PascalCase") @derive(Copy, std.Json)
 pub struct Port { private_port: u16, public_port: u16 = 0 }
 
 @std.Json(rename_all: "PascalCase") @derive(std.Json)

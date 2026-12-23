@@ -196,8 +196,8 @@ fn logs(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
         let wide = std.num.max<f32>((v.width() - 72.0) / v.measure_text("0", LOG_FONT), 20.0).to_u64()
         let rows: Vec<str> = []
         let part = plain(s.log_part.view_of())
-        if part != "" && s.log_up == 0 { wrap(part, wide, mut rows) }
-        let at = s.log.len() - std.num.min<u64>(s.log_up, s.log.len())
+        if part != "" && s.log_up < 1.0 { wrap(part, wide, mut rows) }
+        let at = s.log.len() - std.num.min<u64>(s.log_up.to_u64(), s.log.len())
         while at > 0 && rows.len() < LOG_ROWS { at -= 1; wrap(s.log[at], wide, mut rows) }
         if rows.is_empty() { rows.push("This container has not printed anything.") }
         let back = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(16.0, 10.0), clip_children: true })
@@ -208,7 +208,7 @@ fn logs(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
             }
         }
         v.on_input { move e => match e.kind {
-            .Wheel { dy, .. } => .Send(.ScrollLogs { lines: (-dy / 6.0).round().to_i64() })
+            .Wheel { dy, .. } => .Send(.ScrollLogs { up: -dy / LOG_LINE })
             _ => .Pass
         } }
     }

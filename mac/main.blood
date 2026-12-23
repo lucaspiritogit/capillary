@@ -3,7 +3,6 @@
 namespace dashboard
 
 const DOWN: str = "Capillary is not running. Start it with: capillary"
-const REFRESH: u64 = 2
 const KEEP_LINES: u64 = 4000
 
 /// What a request is for, which decides what happens with its answer.
@@ -41,7 +40,7 @@ enum Msg {
     Disarm { on: str }
     ShowLogs { id: str, name: str }
     HideLogs
-    ScrollLogs { lines: i64 }
+    ScrollLogs { up: f32 }
     PullImage
     TypePull { text: str }
     OpenForm { image: str }
@@ -70,7 +69,7 @@ struct App {
     log: Vec<str> = []
     log_part: std.bytes.Bytes = std.bytes.Bytes.new()
     /// How many lines the log is scrolled up from its end.
-    log_up: u64 = 0
+    log_up: f32 = 0.0
     pull: str = ""
     form_open: bool = false
     form: Vec<str> = []
@@ -82,9 +81,11 @@ fn App.busy(s: App, on: str) -> bool {
     false
 }
 
-/// Whether a request of the form is on its way.
+/// Whether the form started this request.
+fn of_form(job: Job) -> bool { job is .Create { .. } | .Start | .Pull { run: true } }
+
 fn App.running(s: App) -> bool {
-    for c in s.calls { if c.job is .Create { .. } | .Start | .Pull { run: true } { return true } }
+    for c in s.calls { if of_form(c.job) { return true } }
     false
 }
 
@@ -117,7 +118,7 @@ fn refresh(mut s: App) needs { std.sys.Unix, std.sys.Net } {
 }
 
 fn create(mut s: App, pulled: bool) needs { std.sys.Unix, std.sys.Net } {
-    let body = try { new_container(s.form[0].trim(), s.form[2], s.form[3], s.form[4])? } catch { _ => {
+    let body = try { new_container(s.form[0].trim(), s.form[2], s.form[3], s.form[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => {
         s.form_note = "Ports must be pairs such as 8080:80"
         return
     } }
@@ -176,7 +177,7 @@ fn log_more(mut s: App, mut buf: std.bytes.Bytes) {
     } else { unframe(mut buf, mut s.log_part) }
     let had = s.log.len()
     take_lines(mut s.log_part, mut s.log)
-    if s.log_up > 0 { s.log_up += s.log.len() - had }
+    if s.log_up > 0.0 { s.log_up += (s.log.len() - had).to_f32() }
     if s.log.len() > KEEP_LINES { s.log = s.log.slice(s.log.len() - KEEP_LINES, s.log.len()) }
 }
 
@@ -225,13 +226,18 @@ fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net }
     }
 }
 
+/// Gives up some requests. Docker stops a pull when its connection closes.
+fn give_up(mut s: App, which: |Job| -> bool) {
+    for c in s.calls { if which(c.job) { s.done.push(c.fd) } }
+    s.calls.retain({ c => !which(c.job) })
+}
+
 fn hide_logs(mut s: App) {
-    for c in s.calls { if c.job is .Logs { s.done.push(c.fd) } }
-    s.calls.retain({ c => !(c.job is .Logs) })
+    give_up(mut s, { j => j is .Logs })
     s.logs_of = ""
     s.log.clear()
     s.log_part.clear()
-    s.log_up = 0
+    s.log_up = 0.0
 }
 
 fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
@@ -256,7 +262,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Uni
             s.logs_name = name
         }
         .HideLogs => hide_logs(mut s)
-        .ScrollLogs { lines } => s.log_up = std.num.clamp<i64>(s.log_up.to_i64() + lines, 0, s.log.len().to_i64()).to_u64()
+        .ScrollLogs { up } => s.log_up = std.num.clamp<f32>(s.log_up + up, 0.0, std.num.max<u64>(s.log.len(), 1).to_f32() - 1.0)
         .TypePull { text } => s.pull = text
         .PullImage => if s.pull.trim() != "" && !s.pulling() { send(mut s, "POST", pull_path(s.pull.trim()), "", .Pull { run: false }) }
         .OpenForm { image } => {
@@ -264,11 +270,15 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Uni
             s.form_note = ""
             s.form_open = true
         }
-        .CloseForm => s.form_open = false
+        .CloseForm => {
+            give_up(mut s, { j => of_form(j) })
+            s.form_open = false
+        }
         .Type { field, text } => s.form[field] = text
         .Run => {
+            if s.running() { return }
             s.form_note = ""
-            if s.form[0].trim() == "" { s.form_note = "Type the name of an image" } else if !s.running() { create(mut s, false) }
+            if s.form[0].trim() == "" { s.form_note = "Type the name of an image" } else { create(mut s, false) }
         }
         .Dismiss => s.note = ""
     }
@@ -298,7 +308,7 @@ pub fn main() -> u8 {
                     theme: theme(s), capacity: 4096
                 })
                 sh.on_change { _ => .Focus }
-                sh.every("refresh", std.time.seconds(REFRESH.to_i64()), .Tick)
+                sh.every("refresh", std.time.seconds(2), .Tick)
                 for c in s.calls { sh.fd(c.fd, .Ready { fd: c.fd }) }
             },
             { _w, s, mut v => draw(s, mut v) },
