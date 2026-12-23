@@ -190,7 +190,9 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
         extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${names}/${f}"), 524289), "open ${f}")?)
     }
 
-    enter_root(s, s.auto_remove || s.image_id.is_empty())?
+    // What a program leaves in a volume or a host folder does outlast a crash, so its end writes that out.
+    let outside = [b.src.clone() for b in s.binds if b.src != "tmpfs"]
+    enter_root(s, (s.auto_remove || s.image_id.is_empty()) && outside.is_empty())?
     for d in ["/proc", "/sys", "/dev", "/etc"] { mkdirs(d) }
     mnt("proc", "/proc", "proc", 14, "")?
     mnt("sysfs", "/sys", "sysfs", 15, "")?

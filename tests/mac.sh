@@ -148,11 +148,13 @@ t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "
 limit 200 docker --context capillary pull -q "$IMG" >/dev/null
 t run -d --name again --restart unless-stopped "$IMG" sleep 1000 >/dev/null
 t run -d --name fresh "$IMG" sleep 1000 >/dev/null; sleep 4
-t network create late >/dev/null; sleep 4; t create --name sudden --network late "$IMG" true >/dev/null
+t network create late >/dev/null; sleep 4
+run -v kept:/v "$IMG" sh -c "echo whole >/v/f"; t create --name sudden --network late "$IMG" true >/dev/null
 crash; start; check "starts after a crash" 0 $?
 until_ok up_again; check "restart policy after a crash" 0 $?
 check "container is kept after a crash" "fresh Exited (137) seconds ago" "$(t ps -a -f name=fresh --format '{{.Names}} {{.Status}}' | sed 's/) [0-9]* second[s]* /) seconds /')"
 check "container is kept if it was made just before" "sudden late" "$(t ps -a -f name=sudden --format '{{.Names}} {{.Networks}}')"
+check "volume is whole after a crash" "whole" "$(run -v kept:/v "$IMG" cat /v/f)"
 check "image is whole after a crash" "42" "$(run "$IMG" python3 -c 'import json, ssl, sqlite3; print(42)')"
 
 # The window's engine waits for the VM before it. If the window goes in the meantime, or later, the engine goes too

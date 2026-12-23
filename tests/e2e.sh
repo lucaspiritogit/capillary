@@ -46,6 +46,7 @@ run -v $d:/m $IMG sh -c 'echo back > /m/g'; check "bind mount write" "back" "$(c
 check "read-only bind"    "denied"    "$(run -v $d:/m:ro $IMG sh -c 'touch /m/x 2>/dev/null || echo denied')"
 run -v e2evol:/v $IMG sh -c 'echo kept > /v/a'
 check "named volume"      "kept"      "$(run -v e2evol:/v $IMG cat /v/a)"
+check "volumes wait for the disk" "0" "$(run -v e2evol:/v $IMG grep -c volatile /proc/mounts)"
 check "memory limit"      "killed"    "$(run -m 20m $IMG sh -c 'head -c 60000000 /dev/zero | tail >/dev/null; [ $? -ne 0 ] && echo killed' 2>/dev/null)"
 for o in "--pid host" "--log-opt max-size=1m" "--device /dev/fuse" "--security-opt systempaths=unconfined" "--sysctl kernel.shmmax=1 --tmpfs /x:foo"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
 check "limits"            "50000 100000 0-0 31457280 1000 2000" "$(docker rm -f e2e >/dev/null 2>&1; t docker run -d --name e2e --network none --cpus .5 --cpuset-cpus 0-0 -m 20m --memory-swap 50m --ulimit nofile=1000:2000 $IMG sleep 9 >/dev/null; cat /sys/fs/cgroup/capillary-$(docker inspect -f '{{.Id}}' e2e)/{cpu.max,cpuset.cpus,memory.swap.max} | sed 's/^0$/0-0/' | xargs) $(t docker exec e2e sh -c 'ulimit -n; ulimit -Hn' | xargs)"
