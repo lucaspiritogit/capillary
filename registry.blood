@@ -278,7 +278,7 @@ fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
     let h = std.crypto.Sha256.new()
     // The library stops at a small default size. 64 GiB fits real layers and still bounds a hostile one.
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 68719476736 })
-    let w = Untar { tar: tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false }), out: -1, cur: tar.Header.file("", 0), layer: !l.digest.is_empty() }
+    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer: !l.digest.is_empty() }
     let buf: [u8; 65536] = [0; 65536]
     let plain: Vec<u8> = []
     loop {
@@ -309,12 +309,27 @@ fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
     if !l.digest.is_empty() && "sha256:${hex(out)}" != l.digest { fail fault(502, "layer digest does not match") }
 }
 
-struct Untar { tar: tar.Reader, out: i32, cur: tar.Header, layer: bool }
+/// `fed` counts the bytes given to the current reader.
+struct Untar { tar: tar.Reader, fed: u64, out: i32, cur: tar.Header, layer: bool }
+
+fn reader() -> tar.Reader { tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false }) }
 
 fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
     w.tar.push(data)
+    w.fed = w.fed + data.len()
     loop {
-        let step = try { w.tar.next()? } catch { e => fail fault(502, "bad layer archive: ${e}") }
+        let step = try { w.tar.next()? } catch {
+            // Device files and named pipes (types 3, 4 and 6) in an image are left out, so no container can
+            // use them. The library stops at one. It is a single block, so a new reader goes on behind it.
+            tar.Error.UnsupportedType { at, flag } if w.layer && (flag == 51 || flag == 52 || flag == 54) => {
+                let rest = w.tar.buffer()[w.tar.buffer().len() - (w.fed - at - tar.BLOCK_SIZE)..w.tar.buffer().len()].to_vec()
+                w.tar = reader()
+                w.tar.push(rest)
+                w.fed = rest.len()
+                continue
+            },
+            e => fail fault(502, "bad layer archive: ${e}"),
+        }
         match move step {
             .Entry { header } => { w.out = entry(header, w.layer)?; w.cur = move header },
             .Data { at, len } => {

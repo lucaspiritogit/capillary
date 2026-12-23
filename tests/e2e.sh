@@ -67,6 +67,10 @@ out=$(for i in $(seq 20); do run $IMG echo $i & done; wait); check "20 at once" 
 check "bad digest name refused" "1" "$(t docker pull "mirror.gcr.io/library/alpine:nope-$$" >/dev/null 2>&1; echo $?)"
 docker image inspect $BIG >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q $BIG >/dev/null
 check "image with large layers" "3.12" "$(run $BIG python -c 'import ssl, sqlite3, sys; print("%d.%d" % sys.version_info[:2])')"
+DEV=${DEV:-mirror.gcr.io/library/oraclelinux:9-slim} # its layer has device files
+docker image inspect $DEV >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q $DEV >/dev/null
+check "image with device files" "9 bash"  "$(echo $(run $DEV sh -c '. /etc/os-release; echo ${VERSION_ID%.*}; rpm -q --qf "%{NAME}" bash'))"
+check "device files left out" "0"         "$(find /var/lib/capillary/layers/*/dev -type b -o -type c -o -type p 2>/dev/null | wc -l)"
 # Networking
 n() { t docker run --rm "$@"; }
 code() { curl -s --noproxy '*' -m $((5*SLOW)) -o /dev/null -w '%{http_code}' "$@"; }
