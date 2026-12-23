@@ -55,7 +55,7 @@ With the context, set `DOCKER_BUILDKIT=0` to build images if you have the buildx
 - **The window** is a native app, not a web page. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
 - **Published ports** open on `127.0.0.1`, also those below 1024. Unlike in Docker, other computers cannot reach them. If another program has the port, the container runs without it, and the window and the terminal say so.
 - **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
-- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost.
+- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost. A container that `docker create` or `run` has reported is still there, unless it has `--rm`.
 - **Memory:** the virtual machine can use up to 2 GB and 4 processors. Idle, it takes about 180 MB.
 
 The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
@@ -218,7 +218,7 @@ Measured on one Linux machine on 23 December 2026 with `alpine true` and network
 | Engine memory, 10 containers | 1.6 MB | 204 MB |
 | `docker run --rm`, median of 20 | 44 ms | 175 ms |
 
-With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
+With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. On a Mac with an M-series processor, `docker run --rm` takes about 27 ms with networking, of which the `docker` command itself is about 19 ms. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
 
 ## How it works
 
@@ -226,6 +226,7 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
 - **No helper per container.** The daemon adopts each container directly, and containers write straight to their log files. Only containers with a terminal (`-t`) or published ports (`-p`) need one extra process, which takes about 0.7 MB.
 - **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
+- **No waiting for the disk where nothing has to last.** Containers with `--rm` and the steps of a build are deleted after a crash of the computer anyway. So `fsync` does nothing in their own files, and their end does not write out the disk. In volumes and mounted folders it works as usual. Linux before 5.10 cannot do this, so there they are slower.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks.
 
 | File | What it does |

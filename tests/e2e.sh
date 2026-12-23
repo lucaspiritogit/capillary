@@ -277,8 +277,8 @@ up_ --name e2e --privileged $IMG unshare -pf sh -c 'while :; do echo >>/x; sleep
 x=/proc/$(is '{{.State.Pid}}' e2e)/root/x; a=$(stat -c %s $x); nap .4; check "pause reaches nested namespaces" "$a" "$(stat -c %s $x)"; t docker rm -f e2e >/dev/null
 t docker run -d --rm --name e2e --network none $IMG sh -c "$L" >/dev/null; t docker restart -s BOGUS e2e >/dev/null 2>&1; t docker kill e2e >/dev/null; nap .5
 check "failed restart keeps --rm" "0"    "$(docker ps -aq -f name=e2e | wc -l)"; t docker rm -f e2e >/dev/null 2>&1
-t docker run -d --rm --name e2e --network none $IMG sh -c "$L" >/dev/null; t docker restart -t 0 e2e >/dev/null
-check "restart keeps a --rm container" "running" "$(is '{{.State.Status}}' e2e)"
+t docker run -d --rm --name e2e --network none $IMG sh -c "echo run >>/f; $L" >/dev/null; nap .2; t docker restart -t 0 e2e >/dev/null; nap .2
+check "restart keeps a --rm container" "running run run" "$(is '{{.State.Status}}' e2e) $(t docker exec e2e cat /f | xargs)"
 check "wait for removal"     "137"       "$(curl -s -m $((10*SLOW)) --unix-socket /run/capillary.sock -X POST 'http://x/containers/e2e/wait?condition=removed' | grep -o '[0-9]*' & nap .2; docker kill e2e >/dev/null; wait)"
 check "removed after its end" "0"        "$(docker ps -aq -f name=e2e | wc -l)"
 wait $patient; check "stop without a time limit" "5 -1" "$(is '{{.State.ExitCode}} {{.Config.StopTimeout}}' patient)"; t docker rm patient >/dev/null
