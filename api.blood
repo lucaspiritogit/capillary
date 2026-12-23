@@ -111,11 +111,13 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
             if !flag(r, "force") { fail fault(409, "container ${s.name} is running: stop it first or use force") }
             stop(s, 9, 10)
         }
-        let _ = (try std.sys.Fs.remove_tree(cdir(s.id))).ok()
+        discard(s, flag(r, "v"))
         let _ = (try C.unlink(z(exit_path(s.id)))).ok()
         send(conn, 204, json, "")?
     } else if a == "containers" && p.len() == 3 {
         return container_call(conn, r, find(b)?, c, mut carry)?
+    } else if a == "volumes" {
+        volume_call(conn, r, b)?
     } else if a == "exec" && p.len() == 3 {
         return exec_call(conn, r, b, c, mut carry)?
     } else {
@@ -132,7 +134,7 @@ fn image_call(conn: i32, r: Req, p: Vec<str>, get: bool) needs { C, std.sys.Fs }
     let name = std.text.join(parts, "/")
     let .Some(i) = load_image(name) else { fail fault(404, "No such image: ${name}") }
     if get && last == "json" {
-        send(conn, 200, "application/json", "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(arch())},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":[]}}")?
+        send(conn, 200, "application/json", "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(arch())},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"Volumes\":${paths(i.volumes)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":[]}}")?
     } else if r.method == "DELETE" {
         for s in all_specs() { if s.image_id == i.id { fail fault(409, "image is used by container ${s.name}") } }
         drop_image(i)
@@ -215,7 +217,6 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     let image = c.str_or("Image", "")?
     let .Some(i) = load_image(image) else { fail fault(404, "No such image: ${canonical(image)}") }
     if !platform.is_empty() && platform != "linux/${arch()}" { fail fault(501, "capillary can only run linux/${arch()} images here") }
-    if c.opt_field("Volumes")? is .Some(v) { if v.raw()?.len() > 4 { fail fault(501, "capillary does not support anonymous volumes yet: use -v name:/path") } }
     if c.opt_field("Healthcheck")? is .Some(v) { if v.raw()?.len() > 4 { fail fault(501, "capillary does not support health checks yet") } }
     let id = new_id()?
     let name = if want.is_empty() { "capillary-${sub(id, 0, 8)}" } else { want.clone() }
@@ -250,6 +251,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         open_stdin: c.bool_or("OpenStdin", false)?, attach_stdin: c.bool_or("AttachStdin", false)?,
         auto_remove: false, privileged: false, readonly: false, net: "bridge", binds: [], memory: 0, pids: 0, publish: [],
     }
+    let bare: Vec<str> = []
     if c.opt_field("HostConfig")? is .Some(h) {
         refuse(h)?
         s.auto_remove = h.bool_or("AutoRemove", false)?
@@ -263,18 +265,47 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         s.pids = if pids > 0 { pids.to_u64() } else { 0 }
         for b in strings(h, "Binds")? {
             let f = b.split(":")
-            if f.len() < 2 { fail fault(400, "invalid volume: ${b}") }
-            s.binds.push(bind(f[0], f[1], f.len() > 2 && f[2].split(",").contains("ro"))?)
+            if f.len() < 2 || f.len() > 3 || f[0].is_empty() { fail fault(400, "invalid volume: ${b}") }
+            let to = bind(f[0], f[1], false)?
+            if f.len() == 3 {
+                for o in f[2].split(",") {
+                    if o == "ro" { to.ro = true } else if o == "nocopy" { bare.push(to.dst.clone()) }
+                    else if !" rw z Z cached delegated consistent ".contains(" ${o} ") { fail fault(501, "capillary does not support the volume option ${o} yet") }
+                }
+            }
+            s.binds.push(to)
         }
         if h.opt_field("Mounts")? is .Some(ms) {
             loop {
                 let .Some(m) = ms.next_elem()? else { break }
                 let kind = m.str_or("Type", "")?
                 if kind != "bind" && kind != "volume" { fail fault(501, "capillary does not support ${kind} mounts yet") }
-                s.binds.push(bind(m.str_or("Source", "")?, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?)
+                let to = bind(m.str_or("Source", "")?, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
+                if kind == "bind" && !volume_of(to).is_empty() { fail fault(400, "a bind mount needs an absolute path on the host") }
+                if m.opt_field("VolumeOptions")? is .Some(o) {
+                    if o.bool_or("NoCopy", false)? { bare.push(to.dst.clone()) }
+                    if !o.str_or("Subpath", "")?.is_empty() || o.opt_field("DriverConfig")?.is_some() || o.opt_field("Labels")?.is_some() { fail fault(501, "capillary only supports the mount option volume-nocopy") }
+                }
+                s.binds.push(to)
             }
         }
     }
+    // Paths the image or a plain `-v /path` wants to keep get a volume of their own.
+    for v in [i.volumes.clone(), keys(c, "Volumes")?] {
+        for path in v {
+            let at = std.path.normalize(path)
+            let there = false
+            for b in s.binds { if b.dst == at { there = true } }
+            if !there { s.binds.push(bind("", path, false)?) }
+        }
+    }
+    // A folder inside another mount must be attached after it.
+    s.binds.sort_by({ (a: Bind, b: Bind) -> Ordering => a.dst.cmp(b.dst) })
+    for n in 1..s.binds.len() { if s.binds[n].dst == s.binds[n - 1].dst { fail fault(400, "duplicate mount point: ${s.binds[n].dst}") } }
+    // Held until the container is on disk, so nobody removes a volume it is about to use.
+    let lock = lock_volumes()?
+    defer { let _ = C.close(lock) }
+    for b in s.binds { if !volume_of(b).is_empty() { make_volume(volume_of(b), "{}")? } else if !exists(b.src) { mkdirs(b.src) } }
     let dir = cdir(s.id)
     mkdirs(dir)
     if s.open_stdin { let _ = must(try C.mkfifo(z("${dir}/stdin"), 384), "make stdin")? }
@@ -283,20 +314,15 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         let _ = C.close(fd)
     }
     spit("${dir}/spec.json", std.json.encode<Spec>(s))?
+    if (try fill_volumes(s, bare)) is .Err(e) { discard(s, true); fail fault(e.status, e.msg) }
     s
 }
 
-/// A host path is used as it is; a bare name is a volume kept by the engine.
-fn bind(src: str, dst: str, ro: bool) -> Bind needs { C, std.sys.Fs } fails { Fault } {
+/// A host path is used as it is; a bare name is a volume kept by the engine, and so is no name at all.
+fn bind(src: str, dst: str, ro: bool) -> Bind needs { C } fails { Fault } {
     if !dst.starts_with("/") || std.path.normalize(dst) == "/" { fail fault(400, "invalid mount target: ${dst}") }
-    let from = src.clone()
-    if !src.starts_with("/") {
-        for b in std.bytes.of_str(src) { if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45) { fail fault(400, "invalid volume name: ${src}") } }
-        if src.is_empty() { fail fault(501, "capillary does not support anonymous volumes yet") }
-        from = "${ROOT}/volumes/${src}"
-        mkdirs(from)
-    } else if !exists(src) { mkdirs(src) }
-    Bind { src: from, dst: std.path.normalize(dst), ro }
+    let from = if src.starts_with("/") { src.clone() } else { vdir(if src.is_empty() { new_id()? } else { volume_name(src)? }) }
+    Bind { src: from, dst: std.path.normalize(dst), ro, anon: src.is_empty() }
 }
 
 fn merge(base: Vec<str>, over: Vec<str>) -> Vec<str> {
@@ -348,17 +374,22 @@ fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } f
             } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
             } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
             } else if f.0 == "label" {
-                let labels = std.json.decode<std.Map<str, str>>(s.labels) ?? Map.new<str, str>()
-                let eq = v.find("=") ?? v.len()
-                match (try labels.get(sub(v, 0, eq))) {
-                    .Ok(have) => { if eq < v.len() && have != sub(v, eq + 1, v.len()) { hit = false } },
-                    .Err(_) => { hit = false },
-                }
+                if !labelled(s.labels, v) { hit = false }
             } else { fail fault(501, "capillary does not support the filter ${f.0} yet") }
         }
         if !hit { return false }
     }
     true
+}
+
+/// True if the labels include `key`, or `key=value`.
+fn labelled(labels: str, want: str) -> bool {
+    let all = std.json.decode<std.Map<str, str>>(labels) ?? Map.new<str, str>()
+    let eq = want.find("=") ?? want.len()
+    match (try all.get(sub(want, 0, eq))) {
+        .Ok(have) => eq == want.len() || have == sub(want, eq + 1, want.len()),
+        .Err(_) => false,
+    }
 }
 
 /// Matches an image name against `docker images NAME`, where the tag is optional.
@@ -390,7 +421,7 @@ fn some(n: i64, unit: str) -> str { if n == 1 { "1 ${unit}" } else { "${n} ${uni
 
 fn row(s: Spec) -> str needs { C } {
     let (state, status) = state_of(s)
-    "{\"Id\":${q(s.id)},\"Names\":[${q("/${s.name}")}],\"Image\":${q(s.image)},\"ImageID\":${q(s.image_id)},\"Command\":${q(std.text.join(s.argv, " "))},\"Created\":${s.created},\"Ports\":[${port_rows(s)}],\"Labels\":${s.labels},\"State\":${q(state)},\"Status\":${q(status)},\"HostConfig\":{\"NetworkMode\":${q(s.net)}},\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":[]}"
+    "{\"Id\":${q(s.id)},\"Names\":[${q("/${s.name}")}],\"Image\":${q(s.image)},\"ImageID\":${q(s.image_id)},\"Command\":${q(std.text.join(s.argv, " "))},\"Created\":${s.created},\"Ports\":[${port_rows(s)}],\"Labels\":${s.labels},\"State\":${q(state)},\"Status\":${q(status)},\"HostConfig\":{\"NetworkMode\":${q(s.net)}},\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":${mounts(s)}}"
 }
 
 fn port_rows(s: Spec) -> str needs { C } {
@@ -443,7 +474,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         for i in 1..s.argv.len() { rest.push(s.argv[i].clone()) }
         let run = state == "running"
         let ip = ip_of(s.id)
-        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":[],\"Config\":{\"Hostname\":${q(s.hostname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if run { ports_of(s.id) } else { [] })},\"Networks\":{${q(if bridged(s) { "bridge" } else { s.net.clone() })}:{\"IPAddress\":${q(ip)},\"Gateway\":${q(if ip.is_empty() { "" } else { "10.213.0.1" })}}}}}")?
+        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":${mounts(s)},\"Config\":{\"Hostname\":${q(s.hostname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if run { ports_of(s.id) } else { [] })},\"Networks\":{${q(if bridged(s) { "bridge" } else { s.net.clone() })}:{\"IPAddress\":${q(ip)},\"Gateway\":${q(if ip.is_empty() { "" } else { "10.213.0.1" })}}}}}")?
     } else if r.method == "GET" && what == "logs" {
         if flag(r, "timestamps") || !(param(r, "since") == "" || param(r, "since") == "0") { fail fault(501, "capillary does not support log timestamps yet") }
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?

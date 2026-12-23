@@ -130,11 +130,7 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n${if bridged(s) { ip_of(s.id) } else { "127.0.0.1" }}\t${s.hostname}\n")?
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
 
-    // Take hold of host folders before leaving the host's file system.
-    let held: Vec<i64> = []
-    for b in s.binds {
-        held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
-    }
+    let held = hold(s.binds)?
 
     // Name lookup files are attached from outside, so they never become part of the image.
     let extra: Vec<i64> = []
@@ -142,14 +138,7 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
         extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${cdir(s.id)}/${f}"), 524289), "open ${f}")?)
     }
 
-    let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
-    let dir = cdir(s.id)
-    mnt("overlay", "${dir}/merged", "overlay", 4, "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work")?
-    let _ = must(try C.chdir(z("${dir}/merged")), "chdir root")?
-    let _ = must(try C.pivot_root(z("."), z(".")), "pivot_root")?
-    let _ = must(try C.umount2(z("."), 2), "detach host files")?
-    let _ = must(try C.chdir(z("/")), "chdir /")?
-
+    enter_root(s)?
     for d in ["/proc", "/sys", "/dev", "/etc"] { mkdirs(d) }
     mnt("proc", "/proc", "proc", 14, "")?
     mnt("sysfs", "/sys", "sysfs", 15, "")?
@@ -165,9 +154,30 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
         n = n + 1
     }
     if !s.privileged { mask()? }
-    if s.readonly { mnt("", "/", "", 4129, "")? }
+    if s.readonly { mnt("", "/", "", 4133, "")? }
     let _ = must(try C.sethostname(s.hostname), "set host name")?
     become(s.user, s.privileged, s.cwd, s.argv, s.env)?
+}
+
+/// Takes hold of host folders before leaving the host's file system.
+pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
+    let held: Vec<i64> = []
+    for b in binds {
+        held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
+    }
+    held
+}
+
+/// Makes the container's files the root of this process, which must have its own mount namespace.
+/// Device files in them do not work (flag 4).
+pub fn enter_root(s: Spec) needs { C } fails { Fault } {
+    let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
+    let dir = cdir(s.id)
+    mnt("overlay", "${dir}/merged", "overlay", 4, "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work")?
+    let _ = must(try C.chdir(z("${dir}/merged")), "chdir root")?
+    let _ = must(try C.pivot_root(z("."), z(".")), "pivot_root")?
+    let _ = must(try C.umount2(z("."), 2), "detach host files")?
+    let _ = must(try C.chdir(z("/")), "chdir /")?
 }
 
 /// Points stdin, stdout and stderr at the terminal, or straight at the log files.
@@ -249,7 +259,8 @@ fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
             let _ = C.close(f)
         }
     }
-    let _ = must(try C.move_mount(SYS_MOVE_MOUNT, tree, z(""), -100, z(b.dst), 4), "attach ${b.dst}")?
+    // 4 attaches the held folder itself, and 16 follows a link at the target.
+    let _ = must(try C.move_mount(SYS_MOVE_MOUNT, tree, z(""), -100, z(b.dst), 20), "attach ${b.dst}")?
     if b.ro { mnt("", b.dst, "", 4129, "")? }
     let _ = C.close(fd)
 }
@@ -399,9 +410,9 @@ pub fn reap() needs { C, std.sys.Fs } {
         for f in ["ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
         drop_groups(id)
         let _ = (try spit("${cdir(id)}/finished", "${C.time(0)}")).ok()
-        let auto = if load_spec(id) is .Some(s) { s.auto_remove } else { false }
+        let spec = load_spec(id)
         let _ = (try spit(exit_path(id), "${code}")).ok()
-        if auto { let _ = (try std.sys.Fs.remove_tree(cdir(id))).ok() }
+        if spec is .Some(s) { if s.auto_remove { discard(s, true) } }
     }
 }
 

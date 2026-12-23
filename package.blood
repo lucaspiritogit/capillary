@@ -11,7 +11,7 @@ Package {
             "unshare", "setns", "mount", "umount2", "pivot_root", "chroot", "chdir", "setsid", "sethostname",
             "setuid", "setgid", "setgroups", "mkdir", "mkfifo", "mknod", "lchown", "chmod", "symlink", "link", "unlink",
             "setxattr", "umask", "usleep", "time", "inotify_init1", "inotify_add_watch", "posix_openpt", "grantpt",
-            "unlockpt", "fchdir", "ptsname_r", "getpid", "proc_pidpath", "syscall", "utimensat", "socket", "setsockopt", "bind", "listen", "connect", "getsockname", "flock", "rmdir",
+            "unlockpt", "fchdir", "ptsname_r", "getpid", "proc_pidpath", "syscall", "utimensat", "statx", "socket", "setsockopt", "bind", "listen", "connect", "getsockname", "flock", "rmdir",
         ]
     }
 }

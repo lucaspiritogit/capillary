@@ -88,7 +88,7 @@ docker ps -f health=healthy >/dev/null 2>&1; check "unknown filter refused" 1 $?
 check "images filter"        "$IMG"      "$(docker images --format '{{.Repository}}:{{.Tag}}' $IMG)"
 check "images without match" ""          "$(docker images -q nosuchimage)"
 t docker rm -f e2e-one e2e-two >/dev/null
-for o in --init "--shm-size 128m" "--health-cmd true" "-v /x" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+for o in --init "--shm-size 128m" "--health-cmd true" "-v e2evol:/x:odd" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
 check "own address"          "10.213."   "$(n $IMG hostname -i | grep -o '^10\.213\.')"
 check "none stays offline"   "lo"        "$(run $IMG ls /sys/class/net | xargs)"
 t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/
@@ -185,6 +185,31 @@ t docker rmi "$id" >/dev/null 2>&1; check "remove untagged" "0" $?
 t docker tag capillary-e2e capillary-e2e:two; t docker rmi capillary-e2e >/dev/null
 check "tag"                  "hi there me fallback" "$(run capillary-e2e:two)"
 t docker rmi capillary-e2e:two >/dev/null
+# Volumes
+vols() { docker volume ls -q "$@" | grep -vx e2evol | wc -l; }
+docker volume rm -f e2e-a e2e-b >/dev/null; had=$(vols)
+file 'RUN mkdir -p /data/sub && echo seed > /data/sub/f && chown -R 5:6 /data && chmod 750 /data && ln -s /data /link\nVOLUME ["/data"]'
+b -t capillary-e2e:vol "$d" >/dev/null
+own='echo $(cat /data/sub/f; stat -c "%u:%g %a" /data; stat -c %u:%g /data/sub/f)'
+check "volume create"        "e2e-a k"   "$(docker volume create --label k=v e2e-a) $(docker volume inspect -f '{{range $k, $v := .Labels}}{{$k}}{{end}}' e2e-a)"
+check "new volume is filled" "seed 5:6 750 5:6" "$(run -v e2e-a:/data capillary-e2e:vol sh -c "$own")"
+run -v e2e-a:/data capillary-e2e:vol sh -c 'echo mine > /data/sub/f'
+check "volume is kept"       "mine"      "$(run -v e2e-a:/data capillary-e2e:vol cat /data/sub/f)"
+check "filled through a link" "seed"     "$(run -v e2e-b:/link capillary-e2e:vol cat /link/sub/f)"
+docker volume rm e2e-b >/dev/null
+check "nocopy"               "0"         "$(run -v e2e-b:/data:nocopy capillary-e2e:vol ls /data | wc -l)"
+nap .3; check "--rm takes unnamed volumes" "$((had + 2))" "$(run -v /more capillary-e2e:vol true; nap .3; vols)"
+t docker run -d --name e2e --network none -v e2e-a:/a:ro -v $d:/more/b -v /more capillary-e2e:vol ls /more/b >/dev/null
+check "mounts in inspect"    "volume e2e-a /a false;volume /data true;volume /more true;bind  /more/b true; app" "$(docker inspect -f '{{range .Mounts}}{{.Type}} {{if lt (len .Name) 64}}{{.Name}} {{end}}{{.Destination}} {{.RW}};{{end}}' e2e) $(docker logs e2e | grep -x app)"
+docker volume rm e2e-a >/dev/null 2>&1; check "volume in use is kept" "1 $((had + 4))" "$? $(vols)"
+t docker rm e2e >/dev/null; check "rm keeps volumes" "$((had + 4))" "$(vols)"
+t docker run -d --name e2e --network none -v /more capillary-e2e:vol true >/dev/null; nap .2
+t docker rm -v e2e >/dev/null; check "rm -v takes unnamed ones" "$((had + 4))" "$(vols)"
+check "filter volumes"       "e2e-a"     "$(docker volume ls -q -f label=k=v -f dangling=true)"
+t docker volume prune -f >/dev/null; check "volume prune keeps named ones" "e2e-a e2e-b" "$(echo $(docker volume ls -q -f name=e2e-))"
+docker volume rm e2e-a e2e-b >/dev/null; check "volume rm" "0 1" "$? $(docker volume rm e2e-a >/dev/null 2>&1; echo $?)"
+docker volume create ../x >/dev/null 2>&1; check "bad volume name refused" 1 $?
+t docker rmi capillary-e2e:vol >/dev/null
 file 'RUN sleep 60';         timeout $((2*SLOW)) docker build "$d" >/dev/null 2>&1; nap .5
 check "cancelled build stops" "0 0"      "$(echo $(docker ps -q | wc -l) $(ls /var/lib/capillary/tmp | wc -l))"
 head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$d/Dockerfile"

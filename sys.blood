@@ -26,6 +26,7 @@ pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } 
 @repr(C) pub struct WinSz { rows: u16, cols: u16, x: u16, y: u16 }
 
 @repr(C) pub struct Times { a_s: i64, a_ns: i64, m_s: i64, m_ns: i64 }
+@repr(C) pub struct Statx { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32, mode: u16, pad: u16, rest: [u64; 28] }
 @repr(C) pub struct IfFlags { name: [u8; 16], flags: i16, pad: [u8; 22] }
 
 pub const POLLIN: i16 = 1
@@ -103,6 +104,7 @@ pub shareable extern service C {
     fn open_tree(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn move_mount(nr: i64, ...from: i64, @ptr from_path: [u8], to: i64, @ptr to_path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn utimens(dir: i32, @ptr path: [u8], times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn statx(dir: i32, @ptr path: [u8], flags: i32, mask: u32, mut out: Statx) -> i32 fails { std.os.Errno } = "statx"
     fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
     fn fcntl(fd: i32, op: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
@@ -178,6 +180,13 @@ pub fn exec(path: str, argv: Vec<str>, env: Vec<str>) -> i32 needs { C } {
             .Err(x) => x.code,
         }
     }
+}
+
+/// The user and group that own a file, without following a link.
+pub fn owner_of(path: str) -> (u32, u32) needs { C } fails { Fault } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    let _ = must(try C.statx(-100, z(path), 256, 24, mut st), "read owner of ${path}")?
+    (st.uid, st.gid)
 }
 
 /// An owned copy of part of a text.

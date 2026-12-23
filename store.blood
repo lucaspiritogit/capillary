@@ -7,11 +7,12 @@ pub const SOCK: str = "/run/capillary.sock"
 @derive(std.Json)
 pub struct Image {
     name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
-    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>,
+    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>, volumes: Vec<str> = [],
 }
 
+/// `anon` marks a volume that was made only for this container.
 @derive(std.Json)
-pub struct Bind { src: str, dst: str, ro: bool }
+pub struct Bind { src: str, dst: str, ro: bool, anon: bool = false }
 
 /// A container port and where the host publishes it. Host port 0 means any free one.
 @derive(std.Json)
