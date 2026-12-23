@@ -54,8 +54,8 @@ With the context, set `DOCKER_BUILDKIT=0` to build images.
 
 - **The window** is a native app, not a web page. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
 - **Published ports** open on `127.0.0.1`, also those below 1024. Unlike in Docker, other computers cannot reach them. If another program has the port, the container runs without it, and the window and the terminal say so.
-- **Folders** below `/Users` can be mounted with `-v`. Others are not visible to the engine.
-- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them.
+- **Folders** below `/Users` can be mounted with `-v`. With any other folder of the Mac, such as `/tmp`, the container does not start. The exceptions are `/bin`, `/dev`, `/etc`, `/sbin`, `/usr` and `/var`, which stand for the virtual machine's own folders.
+- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost.
 - **Memory:** the virtual machine can use up to 2 GB and 4 processors. Idle, it takes about 180 MB.
 
 The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.

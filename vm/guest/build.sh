@@ -51,6 +51,10 @@ done >out/packages
     usr/lib/lib{curl,brotlicommon,brotlidec,cares,crypto,idn2,unistring,nghttp2,psl,ssl,z,zstd}.so.* \
     usr/lib/lib{mnl,nftnl,xtables,cap,elf,blkid,econf,com_err,e2p,ext2fs,uuid}*.so*) | tar -xf - -C out/root
 ln -s busybox out/root/bin/sh
+# The root folder is read-only once the guest runs, and DHCP can bring new name servers at any time.
+ln -s /run/resolv.conf out/root/etc/resolv.conf
+mkdir out/root/etc/udhcpc
+echo RESOLV_CONF=/run/resolv.conf >out/root/etc/udhcpc/udhcpc.conf
 install -m 755 init out/root/init
 
 # Kernel modules, each after the ones it depends on.
