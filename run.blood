@@ -28,6 +28,15 @@ pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
     if pid_of(s.id) > 0 { return }
     // The daemon may still be writing down how the last run ended.
     for _ in 0..1000u32 { if settled(s.id) { break }; let _ = C.usleep(1000) }
+    let shared = net_owner(s)
+    // If the owner of the network is about to restart too, `run_due` starts this one after it. The lock is for
+    // an owner that is just starting.
+    if again && shared != s.id { if load_spec(shared) is .Some(o) {
+        let hold = lock_container(o)?
+        let later = pid_of(shared) <= 0 && restarting(shared)
+        let _ = C.close(hold)
+        if later { return }
+    } }
     if !begin(s.id, again) { return }
     let dir = cdir(s.id)
     for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
@@ -37,7 +46,6 @@ pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.pipe2(mut go, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut bad, O_CLOEXEC), "pipe")?
-    let shared = net_owner(s)
     let joined: i32 = -1
     if shared != s.id {
         if pid_of(shared) <= 0 { fail fault(409, "cannot use the network of container ${sub(shared, 0, 12)}: it is not running") }

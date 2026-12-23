@@ -112,6 +112,7 @@ pub shareable extern service C {
     fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
     fn ptsname(fd: i32, mut buf: [u8]) -> i32 = "ptsname_r"
     fn getpid() -> i32 = "getpid"
+    fn getppid() -> i32 = "getppid"
     fn open_tree(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn move_mount(nr: i64, ...from: i64, @ptr from_path: [u8], to: i64, @ptr to_path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn utimens(dir: i32, @ptr path: [u8], times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
@@ -254,6 +255,14 @@ pub fn close_rest(a: i32, b: i32, c: i32) needs { C } {
     for fd in 3..256i32 {
         if fd != a && fd != b && fd != c { let _ = C.close(fd) }
     }
+}
+
+/// Runs in a child of the daemon: it ends together with it, so that nothing of an old engine changes the
+/// files behind the back of the next one. Processes that the child starts itself may finish.
+pub fn end_with(daemon: i32) needs { C } {
+    let _ = C.prctl(1, 9, 0, 0, 0) ?? 0
+    // It may have ended just before.
+    if C.getppid() != daemon { C.exit_now(1) }
 }
 
 /// Puts signals back to normal after a fork from the daemon.

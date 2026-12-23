@@ -131,12 +131,13 @@ t stop -t 1 web >/dev/null; until_ok closed $PORT; check "port closes" "0" "$(li
 t start web >/dev/null; until_ok listens $PORT; check "port opens again" 0 $?
 t run -d --name tidy "$IMG" sh -c 'trap "echo bye; exit 3" TERM; while :; do sleep 0.1; done' >/dev/null
 t run -d --name again --restart always "$IMG" sleep 1000 >/dev/null
+t run -d --name beside --restart always --network container:again "$IMG" sleep 1000 >/dev/null
 stop; check "stops" "" "$pid"
 check "port is closed after a stop" 0 "$(closed $PORT; echo $?)"
 start; check "starts again" 0 $?
-up_again() { [[ $(t ps --format '{{.Names}} {{.Status}}') == again\ Up* ]]; }
-until_ok up_again; check "restart policy after a stop" 0 $?
-t rm -f again >/dev/null
+up_again() { [ "$(t ps --format '{{.Names}} {{.State}}' | sort | xargs)" == "again running${1:+ $1 running}" ]; }
+until_ok up_again beside; check "restart policy after a stop" 0 $?
+t rm -f again beside >/dev/null
 check "containers are kept" "tidy Exited (3) web Exited" "$(t ps -a --format '{{.Names}} {{.Status}}' | sort | sed 's/ [0-9a-zA-Z ]* ago//; s/^\(web Exited\).*/\1/' | xargs)"
 check "containers could finish" "bye" "$(t logs tidy)"
 t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "page after a restart" "page" "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"

@@ -52,6 +52,9 @@ pub fn announce_end(s: Spec, code: i32) needs { C, std.sys.Fs } {
     emit_container(s, "die", [("exitCode", "${code}"), ("execDuration", "${C.time(0) - count_in("${cdir(s.id)}/started")}")])
 }
 
+/// True if a file is more than a minute old.
+pub fn aged(st: std.sys.Stat) -> bool needs { C } { now_ns() - st.modified.ns > 60000000000 }
+
 /// Follows up on the end of a run, once that is recorded.
 pub fn ended(s: Spec, again: Option<i64>) needs { C, std.sys.Fs } {
     let dir = cdir(s.id)
@@ -64,7 +67,7 @@ pub fn ended(s: Spec, again: Option<i64>) needs { C, std.sys.Fs } {
         if (try lock_container(s)) is .Ok(_) { if pid_of(s.id) <= 0 { discard(s, true); emit_container(s, "destroy", []) } }
         // Whoever waits for an exit code may read it a little after the container is gone, so it stays for a minute.
         for e in (try std.sys.Fs.list("${ROOT}/exits")).ok() ?? [] {
-            if (try std.sys.Fs.lstat(exit_path(e.name))) is .Ok(st) { if now_ns() - st.modified.ns > 60000000000 && !exists(cdir(e.name)) { let _ = (try C.unlink(z(exit_path(e.name)))).ok() } }
+            if (try std.sys.Fs.lstat(exit_path(e.name))) is .Ok(st) { if aged(st) && !exists(cdir(e.name)) { let _ = (try C.unlink(z(exit_path(e.name)))).ok() } }
         }
         C.exit_now(0)
     }
@@ -87,6 +90,7 @@ pub fn plan(what: str, id: str, ms: i64) needs { C, std.sys.Fs } fails { Fault }
 pub fn run_due() -> i64 needs { C, std.sys.Fs } {
     let next: i64 = -1
     let now = now_ms()
+    let me = C.getpid()
     for e in (try std.sys.Fs.list("${ROOT}/due")).ok() ?? [] {
         // A name with a dot is a file that is still being written.
         if e.name.contains(".") { continue }
@@ -97,6 +101,7 @@ pub fn run_due() -> i64 needs { C, std.sys.Fs } {
         }
         let _ = (try C.unlink(z("${ROOT}/due/${e.name}"))).ok()
         if (C.fork() ?? -1) != 0 { continue }
+        end_with(me)
         close_rest(-1, -1, -1)
         let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
         if load_spec(sub(e.name, 6, e.name.len())) is .Some(s) {
@@ -105,6 +110,8 @@ pub fn run_due() -> i64 needs { C, std.sys.Fs } {
                 if (try launch(s, true)) is .Err(f) { let _ = (try write_all(2, "capillary: could not restart ${s.name}: ${f.msg}\n")).ok(); let _ = (try C.unlink(z("${cdir(s.id)}/restarting"))).ok() }
             } else { let _ = (try check(s)).ok() }
         }
+        // Those that share its network may be waiting for it.
+        if e.name.starts_with("start-") { for s in all_specs() { if s.net == "container:${sub(e.name, 6, e.name.len())}" && restarting(s.id) { let _ = (try plan("start", s.id, 0)).ok() } } }
         C.exit_now(0)
     }
     next

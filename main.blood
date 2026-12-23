@@ -53,6 +53,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
     let next = run_due()
 
+    let me = C.getpid()
     let buf: [u8; 4096] = [0; 4096]
     while true {
         let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(page), d: pollfd(plans) }
@@ -70,6 +71,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             if conn < 0 { continue }
             let kid = C.fork() ?? -1
             if kid == 0 {
+                end_with(me)
                 let _ = C.close(door)
                 let _ = C.close(bell)
                 if page >= 0 { let _ = C.close(page) }
@@ -96,7 +98,7 @@ fn dashboard_port() -> u16 needs { C } fails { Fault } {
 /// After a crash or reboot, marks containers that are no longer running as stopped, and starts those
 /// whose restart policy asks for it.
 fn recover() needs { C, std.sys.Fs } {
-    for d in ["tmp", "due", "pids"] {
+    for d in ["tmp", "due", "pids", "execs"] {
         let _ = (try std.sys.Fs.remove_tree("${ROOT}/${d}")).ok()
         mkdirs("${ROOT}/${d}")
     }
@@ -129,7 +131,8 @@ fn recover() needs { C, std.sys.Fs } {
             let _ = (try spit("${dir}/ident", run)).ok()
             let _ = (try spit(exit_path(s.id), "${if old { end } else { "137" }} ${run}")).ok()
         }
-        if s.auto_remove && exists("${dir}/started") { discard(s, true) } else { resume(s) }
+        // The containers of a build belong to no image, and their build is over.
+        if s.image_id.is_empty() || (s.auto_remove && exists("${dir}/started")) { discard(s, true) } else { resume(s) }
     }
 }
 
