@@ -34,12 +34,6 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     if !(args.is_empty() || app || args.len() == 2 && args[0] == "--dashboard" && args[1] == "off") { die("usage: capillary [--dashboard off]") }
     let home = std.os.env("HOME") ?? ""
     if home == "" { die("HOME is not set") }
-    let me = std.os.self_path() ?? ""
-    let here = me[0..me.rfind("/") ?? 0].clone()
-    let guest = "$here/../Resources"
-    for name in ["Image", "initrd"] {
-        if (try C.access(z("$guest/$name"), 4)) is .Err(e) { die("cannot read $guest/$name, errno ${e.code}") }
-    }
     let root = "$home/.capillary"
     let dir = "$root/vm"
     for d in [root.clone(), dir.clone()] { let _ = (try std.os.mkdir(d, 448)).ok() }
@@ -47,6 +41,12 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     if (try C.chdir(z(dir))) is .Err(e) { die("cannot use $dir, errno ${e.code}") }
     let log = open_log("$dir/console.log", app)
     if app { log_to("$dir/capillary.log") }
+    let me = std.os.self_path() ?? ""
+    let here = me[0..me.rfind("/") ?? 0].clone()
+    let guest = "$here/../Resources"
+    for name in ["Image", "initrd"] {
+        if (try C.access(z("$guest/$name"), 4)) is .Err(e) { die("cannot read $guest/$name, errno ${e.code}") }
+    }
     make_disk("$dir/disk.img")
     let sock = "$root/capillary.sock"
     let door = listen(sock)
