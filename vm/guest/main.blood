@@ -1,13 +1,24 @@
-/// Passes each vsock connection from the Mac on to the engine's socket. Ends when the Mac
-/// presses the power button, and `init` then shuts the guest down.
+/// Passes each vsock connection from the Mac on to the engine's socket or to a published port. Ends
+/// when the Mac presses the power button, and `init` then shuts the guest down.
 namespace guest
 
 const SOCK: str = "/run/capillary.sock"
 const PORT: u32 = 1024
+/// For published ports. A connection starts with two bytes: a port, or zero for the list of them.
+const PORTS: u32 = 1025
+/// Has a file for every running container.
+const RUNNING: str = "/var/lib/capillary/pids"
 
 @derive(Copy) @repr(C) struct PollFd { fd: i32, events: i16, revents: i16 }
 @repr(C) struct Vsock { family: u16, pad: u16, port: u32, cid: u32, flags: u32 }
 @repr(C) struct Unix { family: u16, path: [u8; 108] }
+@repr(C) struct Inet { family: u16, port: [u8; 2], ip: [u8; 4], pad: u64 }
+@repr(C) struct Word { v: i32 }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct Port { @std.Json(rename: "IP") ip: str = "", public_port: u16 = 0 }
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct Container { names: Vec<str>, ports: Vec<Port> }
 
 shareable extern service C {
     fn fork() -> i32 fails { std.os.Errno } = "fork"
@@ -27,6 +38,10 @@ shareable extern service C {
     fn bind(fd: i32, at: Vsock, len: u32) -> i32 fails { std.os.Errno } = "bind"
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
     fn connect(fd: i32, to: Unix, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn dial(fd: i32, to: Inet, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn sockopt(fd: i32, level: i32, name: i32, v: Word, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn inotify_init(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add(fd: i32, @ptr path: [u8], mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
     fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
     fn usleep(us: u32) -> i32 = "usleep"
 }
@@ -48,27 +63,97 @@ fn serve() -> () needs { C, std.sys.Stdio } fails { std.os.Errno } {
         }
         let _ = C.usleep(10000)
     }
-    let door = C.socket(40, 1, 0)?
-    let _ = C.bind(door, Vsock { family: 40, pad: 0, port: PORT, cid: 4294967295, flags: 0 }, 16)?
-    let _ = C.listen(door, 128)?
+    let doors = [door(PORT)?, door(PORTS)?]
     // With these ignored, a lost connection is an error code, and finished children need no reaping.
     let _ = C.signal(13, 1)
     let _ = C.signal(17, 1)
-    let wait = [ready(door), ready(power_button())]
+    let wait = [ready(doors[0]), ready(doors[1]), ready(power_button())]
     std.sys.Stdio.eprintln("capillary guest ready")
     loop {
         let _ = (try C.poll(mut wait, -1)).ok()
-        if wait[1].revents != 0 { return }
-        if wait[0].revents == 0 { continue }
-        let conn = C.accept(door, 0, 0) ?? -1
-        if conn < 0 { continue }
-        if (C.fork() ?? -1) == 0 {
-            let _ = C.close(door)
-            carry(conn)
-            C.exit_now(0)
+        if wait[2].revents != 0 { return }
+        for i in 0..2u64 {
+            if wait[i].revents == 0 { continue }
+            let conn = C.accept(doors[i], 0, 0) ?? -1
+            if conn < 0 { continue }
+            if (C.fork() ?? -1) == 0 {
+                for d in doors { let _ = C.close(d) }
+                if i == 0 { carry(conn, engine() ?? -1) } else { port(conn) }
+                C.exit_now(0)
+            }
+            let _ = C.close(conn)
         }
-        let _ = C.close(conn)
     }
+}
+
+fn door(port: u32) -> i32 needs { C } fails { std.os.Errno } {
+    let fd = C.socket(40, 1, 0)?
+    let _ = C.bind(fd, Vsock { family: 40, pad: 0, port, cid: 4294967295, flags: 0 }, 16)?
+    let _ = C.listen(fd, 128)?
+    fd
+}
+
+fn port(conn: i32) needs { C } {
+    let want: [u8; 2] = [0; 2]
+    if (C.read(conn, mut want) ?? 0) != 2 { return }
+    if want[0] == 0 && want[1] == 0 { list(conn); return }
+    let up = C.socket(2, 1, 0) ?? -1
+    if (try C.dial(up, Inet { family: 2, port: want, ip: [127, 0, 0, 1], pad: 0 }, 16)) is .Err(_) { return }
+    let _ = (try C.sockopt(up, 6, 1, Word { v: 1 }, 4)).ok()
+    carry(conn, up)
+}
+
+/// Sends the published ports now and after every change, until the Mac hangs up.
+fn list(conn: i32) needs { C } {
+    let ino = C.inotify_init(0) ?? -1
+    let _ = (try C.inotify_add(ino, std.bytes.of_str("${RUNNING}\0"), 0x380)).ok() // Created, deleted or renamed to.
+    let buf: [u8; 4096] = [0; 4096]
+    let said = ""
+    let looks: u32 = 0
+    loop {
+        if published() is .Some(now) {
+            if now != said {
+                if (C.write(conn, std.bytes.of_str(now)) ?? 0) <= 0 { return }
+                said = now
+            }
+        }
+        // A container's ports appear a little later than its file, so this looks again for 2 seconds.
+        let wait = [ready(ino), ready(conn)]
+        let _ = (try C.poll(mut wait, if looks > 0 { 50 } else { -1 })).ok()
+        if wait[1].revents != 0 { return }
+        if wait[0].revents != 0 {
+            let _ = (try C.read(ino, mut buf)).ok()
+            looks = 40
+        } else if looks > 0 { looks = looks - 1 }
+    }
+}
+
+/// A line with port, address and container for every published port, and a zero at the end.
+fn published() -> Option<str> needs { C } {
+    let fd = engine() ?? -1
+    if fd < 0 { return .None }
+    let _ = (try C.write(fd, std.bytes.of_str("GET /containers/json HTTP/1.1\r\nHost: guest\r\n\r\n"))).ok()
+    let _ = C.shutdown(fd, 1)
+    let got = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let n = C.read(fd, mut buf) ?? 0
+        if n <= 0 { break }
+        got.push_bytes(buf[0..n.to_u64()])
+    }
+    let _ = C.close(fd)
+    let d = got.view_of()
+    let head = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+    if head >= d.len() { return .None }
+    let .Ok(all) = (try std.json.decode<Vec<Container>>(std.text.from_utf8_lossy(d[head + 4..d.len()]))) else { return .None }
+    let out = ""
+    for c in all {
+        for p in c.ports {
+            if p.public_port > 0 { out.push("${p.public_port} ${p.ip} ${if c.names.is_empty() { "" } else { c.names[0].replace("/", "") }}\n") }
+        }
+    }
+    out.push("\0")
+    .Some(out)
 }
 
 fn ready(fd: i32) -> PollFd { PollFd { fd, events: 1, revents: 0 } }
@@ -95,8 +180,7 @@ fn engine() -> i32 needs { C } fails { std.os.Errno } {
 }
 
 /// Copies one connection both ways, one process per direction, so a full one never blocks the other.
-fn carry(conn: i32) needs { C } {
-    let up = engine() ?? -1
+fn carry(conn: i32, up: i32) needs { C } {
     if up < 0 { return }
     let buf: [u8; 65536] = [0; 65536]
     let kid = C.fork() ?? -1
@@ -104,7 +188,7 @@ fn carry(conn: i32) needs { C } {
         while pass(up, conn, mut buf) {}
         C.exit_now(0)
     }
-    // The engine's socket reports nothing here until the engine has closed it.
+    // This side reports nothing here until it has closed both ways.
     let wait = [ready(conn), PollFd { fd: up, events: 0, revents: 0 }]
     loop {
         let ms = if wait[0].fd < 0 { 1000 } else { -1 }

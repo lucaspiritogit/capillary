@@ -3,5 +3,5 @@ Package {
     name: "guest"
     version: "0.0.1"
     entry: "guest.main"
-    ffi: Ffi { symbols: ["fork", "_exit", "waitpid", "kill", "signal", "open", "read", "write", "send", "close", "shutdown", "poll", "ioctl", "socket", "bind", "listen", "connect", "accept", "usleep"] }
+    ffi: Ffi { symbols: ["fork", "_exit", "waitpid", "kill", "signal", "open", "read", "write", "send", "close", "shutdown", "poll", "ioctl", "socket", "bind", "listen", "connect", "accept", "setsockopt", "inotify_init1", "inotify_add_watch", "usleep"] }
 }
