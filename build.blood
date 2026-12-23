@@ -164,7 +164,6 @@ fn line_of(text: str) -> Line fails { Fault } {
     for b in std.bytes.of_str(sub(text, 0, at)) { op.push_byte(std.text.ascii_upper(b)) }
     let name = op.to_str() ?? ""
     let rest = sub(text, at, text.len()).trim()
-    if (name == "RUN" || name == "COPY" || name == "ADD") && heredoc(rest) { fail fault(501, "capillary does not support heredocs (<<EOF) in a Dockerfile yet") }
     Line { op: name, rest, text: text.clone() }
 }
 
@@ -305,6 +304,8 @@ fn pairs(b: Build, s: str) -> Vec<(str, str)> fails { Fault } {
 
 fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     if !b.open && l.op != "FROM" && l.op != "ARG" { fail fault(400, "the Dockerfile must start with FROM") }
+    // Only here, because a stage after the wanted one may use them.
+    if (l.op == "RUN" || l.op == "COPY" || l.op == "ADD") && heredoc(l.rest) { fail fault(501, "capillary does not support heredocs (<<EOF) in a Dockerfile yet") }
     let form = json_form(l.rest)
     let argv: Vec<str> = b.shell.clone()
     if form is .Some(v) { argv = v.clone() } else { argv.push(l.rest.clone()) }
@@ -468,7 +469,8 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
         if l.op == "ADD" && (s.contains("://") || s.starts_with("git@")) { fail fault(501, "capillary does not support ADD from a URL yet: use RUN with curl or wget") }
         if l.op == "ADD" && (s.ends_with(".tar") || s.ends_with(".tgz") || s.ends_with(".tar.gz") || s.ends_with(".tar.xz") || s.ends_with(".tar.bz2")) { fail fault(501, "capillary does not support ADD with an archive yet: use COPY, then RUN tar") }
     }
-    let into = dst.ends_with("/") || dst == "." || dst.ends_with("/.") || list.len() > 1
+    // WORKDIR makes its folder only when something runs, but it counts as one already.
+    let into = dst.ends_with("/") || dst == "." || dst.ends_with("/.") || list.len() > 1 || "${b.img.cwd}/".starts_with("${under(b.img.cwd, dst)}/")
     let work = "${b.dir}/step${n}"
     let layers: Option<Vec<str>> = .None
     if !from.is_empty() { let (i, _) = source(b, from)?; layers = .Some(i.layers) }

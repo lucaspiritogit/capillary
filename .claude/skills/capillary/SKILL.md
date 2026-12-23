@@ -77,16 +77,20 @@ Names do not resolve on the default network, only on one made with `network crea
 
 ## Compose
 
-If `cap-docker compose version` works, use Compose files as usual, always with `-d`:
+If `cap-docker compose version` works, use Compose files as usual. Use `-d`, because `up` without it does not return:
 
 ```sh
-cap-docker compose up -d
+cap-docker compose up -d --wait   # returns when the services run and their health checks pass
 cap-docker compose ps
 cap-docker compose logs --tail 50
 cap-docker compose down        # add -v to delete its volumes too
 ```
 
-A file that uses something from the list at the end is refused, with the name of the option. Tell the user before you change their file.
+Changed a file? Run `up -d` again, with `--build` if an image has to be built again. Only the services that changed are replaced.
+
+With plain `docker compose` instead of `cap-docker`, run `export DOCKER_BUILDKIT=0` first, or builds can fail with a message that says so. It has no effect in a `.env` file.
+
+A file that uses something from the list at the end is refused, with the name of the option. Tell the user before you change their file. `logging` options such as `max-size` can usually be left out.
 
 ## Look inside
 
@@ -141,7 +145,7 @@ Never remove containers, images, volumes or networks that you did not create, an
 
 Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
-- **No** registry logins, `push`, `--cpus`, `--gpus` or `--init`.
+- **No** registry logins, `push`, `top`, `logs -t`, log options, `--gpus`, `--device`, `--group-add`, `--volumes-from`, `--pid host` or `--ipc host`.
 - **Only** images for this computer's own processor type, and only TCP ports.
 - **Weaker isolation than Docker.** Don't run images or code you don't trust.
 

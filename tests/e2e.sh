@@ -196,6 +196,8 @@ t docker run -d --name e2e-2 --network container:e2e-1 $BIG python -c 'import so
 t docker rm -f e2e-1 >/dev/null; s=$(date +%s)
 check "start after the last named one" "ok 1" "$(n --network e2e-a $IMG echo ok) $(( $(date +%s)-s < 2*SLOW ))"
 t docker rm -f e2e-2 >/dev/null
+# The first containers on networks, all at once: the name server starts while others are half ready
+check "names right after a start" "20" "$(for i in 1 2 3 4; do for j in 1 2 3 4 5; do n --network e2e-a $IMG sh -c 'nslookup -timeout=2 $(hostname) | grep -c "^Address: *10"' 2>/dev/null & done; wait; done | grep -c 1)"
 if docker compose version >/dev/null 2>&1; then
   c=$(mktemp -d) || exit 1
   cat >"$c/compose.yaml" <<EOF
@@ -322,6 +324,8 @@ check "deleted file is gone" "gone"      "$(r 'test -e /etc/motd || echo gone')"
 check "copied odd name"      "k"         "$(r 'cat /.wh.keep')"
 t docker run -d -P --name e2e --entrypoint sleep capillary-e2e 99 >/dev/null; check "publish all" "7000/tcp" "$(docker port e2e | cut -d' ' -f1)"; t docker rm -f e2e >/dev/null
 check "build user"           "bob"       "$(r 'id -un')"
+file 'WORKDIR /srv/w\nCOPY 1.conf /srv/w\nCOPY 2.conf /srv\nRUN cat /srv/w/1.conf /srv/2.conf'
+check "copy into WORKDIR"     "one two"   "$(b --no-cache "$d" | grep -x 'one\|two' | xargs)"
 file 'RUN echo no; exit 9'
 check "failed step"          "1 1"       "$(o=$(b "$d"); c=$?; echo $c $(echo "$o" | grep -c 'returned a non-zero code: 9'))"
 file 'RUN echo 127.0.0.9 leak >> /etc/hosts\nRUN grep -c leak /etc/hosts || true'
@@ -338,6 +342,9 @@ file 'HEALTHCHECK --interval=1m30s --retries=5 CMD ["true"]\nSTOPSIGNAL SIGQUIT'
 t docker create --name e2e --health-timeout 2s capillary-e2e:h true >/dev/null
 check "HEALTHCHECK and STOPSIGNAL" "[CMD true] 1m30s 2s 5 SIGQUIT" "$(docker inspect -f '{{with .Config.Healthcheck}}{{.Test}} {{.Interval}} {{.Timeout}} {{.Retries}}{{end}} {{.Config.StopSignal}}' e2e)"
 t docker rm e2e >/dev/null; t docker rmi capillary-e2e:h >/dev/null
+file 'RUN echo aaa\nFROM '"$IMG"'\nRUN <<EOF\necho bbb\nEOF'
+check "heredoc is refused"   "1"         "$(b "$d" | grep -c 'does not support heredocs')"
+check "heredoc in a later stage" "0"     "$(b --target 0 "$d" >/dev/null; echo $?)"
 file 'RUN echo aaa\nFROM '"$IMG"'\nRUN echo bbb'
 check "target"               "1 0"       "$(b --no-cache --target 0 "$d" | awk '/^aaa/{a++} /^bbb/{b++} END{print a+0, b+0}')"
 id=$(b -q "$d" | tail -1);            check "untagged image runs" "ok" "$(run "$id" echo ok)"

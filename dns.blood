@@ -50,11 +50,12 @@ pub fn serve_names(pid: i32) needs { C, std.sys.Fs } fails { Fault } {
 fn serve_all(door: i32) needs { C, std.sys.Fs } {
     let home = C.open(z("/proc/self/ns/net"), O_RDONLY | O_CLOEXEC, 0) ?? -1
     let all: Vec<Served> = []
-    // Usually nobody is there yet. If an earlier server was killed, this one takes over.
+    // Usually nobody is there yet. If an earlier server was killed, this one takes over. A container without an
+    // address will ask by itself: before there is one, answers would come from 127.0.0.1.
     for id in running() {
         let .Some(s) = load_spec(id) else { continue }
         for e in endpoints(s) {
-            if custom(e.net) { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) }; break }
+            if custom(e.net) && !addresses(id).is_empty() { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) }; break }
         }
     }
     let buf: [u8; 4096] = [0; 4096]
