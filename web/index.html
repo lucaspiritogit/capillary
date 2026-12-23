@@ -3,178 +3,1448 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Capillary</title>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('theme')||'system'}catch{}</script>
 <style>
-:root{color-scheme:light dark;--bg:#faf8f7;--card:#fff;--ink:#221a1b;--dim:#6f6163;--line:#e7dfde;--accent:#a3162e;--on:#fff;--good:#18713b;--log:#1c1516;--logink:#efe6e4}
-@media (prefers-color-scheme:dark){:root{--bg:#171213;--card:#201a1b;--ink:#f2eae9;--dim:#a99b9c;--line:#362c2e;--accent:#f0788a;--on:#25090e;--good:#6fcf92;--log:#0f0b0c}}
+/* Every colour is one light-dark() pair, so the theme switch only has to set color-scheme. */
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#f7f4f4,#131011);
+  --card:light-dark(#fff,#1c1718);
+  --hover:light-dark(#f6f1f1,#261f21);
+  --sunk:light-dark(#efe9e9,#0e0b0c);
+  --tint:light-dark(#efe9e9,#2f2729);
+  --ink:light-dark(#1f1719,#f2eaeb);
+  --dim:light-dark(#6a5b5e,#ab9c9f);
+  --line:light-dark(#e7dfe0,#31282a);
+  --edge:light-dark(#d2c7c9,#4a3d40);
+  --field:light-dark(#94868a,#7d6e71);
+  --accent:light-dark(#a3162e,#c42f49);
+  --accent-hover:light-dark(#8a1025,#d43e58);
+  --accent-ink:light-dark(#a3162e,#f78d9d);
+  --on-accent:#fff;
+  --good:light-dark(#17663a,#7ad39c);--good-bg:light-dark(#e3f3e8,#17301f);
+  --warn:light-dark(#855000,#efbb62);--warn-bg:light-dark(#fbeed6,#35280f);
+  --bad:light-dark(#b01530,#ff96a3);--bad-bg:light-dark(#fce9eb,#3b161d);
+  --chart:light-dark(#257de0,#338ced);
+  --log:light-dark(#1b1416,#0b0809);--log-ink:#ece3e2;
+  --shade:light-dark(#3a141c14,#0006);--shade-far:light-dark(#3a141c33,#000a);
+  --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:40px;
+  --r1:6px;--r2:10px;--r3:14px;--round:99px;
+  --t1:12px;--t2:14px;--t3:16px;--t4:22px;
+  --e1:0 1px 2px var(--shade);
+  --e2:0 2px 6px var(--shade),0 16px 40px var(--shade-far);
+  --panel:min(700px,56vw);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+[data-theme=light]{color-scheme:light}
+[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
-main,header{max-width:1080px;margin:auto;padding:0 20px}
-header{display:flex;align-items:center;gap:12px;padding-top:22px;padding-bottom:18px;flex-wrap:wrap}
-h1{font-size:20px;margin:0;letter-spacing:-.01em;flex:1}
-h2{font-size:16px;margin:0;flex:1}
-button,input{font:inherit;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:6px 12px;min-height:36px}
-button{cursor:pointer}button:hover{border-color:var(--dim)}button:disabled{opacity:.5;cursor:default}
-button.main{background:var(--accent);border-color:var(--accent);color:var(--on);font-weight:600}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.facts{display:flex;flex-wrap:wrap;gap:12px 44px;padding:0 0 26px;margin:0}
-.facts dt{color:var(--dim);font-size:13px}.facts dd{margin:0;font-size:25px;font-weight:600}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:22px;overflow:hidden}
-.top{display:flex;align-items:center;gap:10px;padding:12px 16px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
-.scroll{overflow-x:auto}
-table{border-collapse:collapse;width:100%}
-th{font-weight:500;color:var(--dim);font-size:13px;text-align:left}
-th,td{padding:9px 16px;border-bottom:1px solid var(--line);white-space:nowrap}
-tr:last-child td{border-bottom:0}
-td.wide{max-width:260px;overflow:hidden;text-overflow:ellipsis}
-.num{text-align:right;font-variant-numeric:tabular-nums}
-.acts{text-align:right}.acts button{margin-left:6px;padding:3px 10px;min-height:30px;font-size:14px}
-.name{font-weight:600}.dim{color:var(--dim)}
-.up{color:var(--good)}
-.empty{padding:26px 16px;color:var(--dim);margin:0}
-#note{background:var(--card);border:1px solid var(--accent);border-radius:10px;padding:10px 16px;margin-bottom:20px;display:flex;gap:12px;align-items:center}
-#note span{flex:1;overflow-wrap:anywhere}
-#rw{margin:12px 0 0;color:var(--accent);overflow-wrap:anywhere}#rw:empty{display:none}
 [hidden]{display:none!important}
-pre{margin:0;background:var(--log);color:var(--logink);padding:14px 16px;height:340px;overflow:auto;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);width:min(480px,calc(100vw - 32px));padding:20px}
-dialog::backdrop{background:#0008}
-label{display:block;margin:12px 0 0;font-size:14px}label input:not([type=checkbox]){display:block;width:100%;margin-top:3px}
-input[type=checkbox]{min-height:0;margin-right:8px}
-.row{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
-a{color:var(--accent)}
-code{font-family:ui-monospace,monospace;font-size:.92em}
+html{scroll-padding:72px 0 var(--s4)}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:var(--t2)/1.5 system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+h1,h2,p{margin:0}
+h1{font-size:var(--t4);line-height:1.25;font-weight:650;letter-spacing:-.015em}
+h2{font-size:var(--t3);font-weight:650}
+h3{margin:0;font-size:var(--t2);font-weight:650}
+[tabindex="-1"]:focus{outline:none}
+a{color:var(--accent-ink);text-underline-offset:3px}
+code{font:.92em var(--mono)}
+svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible{outline:2px solid var(--accent-ink);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.dim{color:var(--dim)}
+.wrap{max-width:1360px;margin:auto;padding:0 var(--s5)}
+
+/* Buttons */
+button{display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);height:36px;padding:0 14px;font:inherit;font-weight:550;color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:var(--r1);cursor:pointer;white-space:nowrap;transition:background .12s,border-color .12s,color .12s}
+button:hover{background:var(--hover)}
+button[aria-pressed=true]{background:var(--tint);border-color:var(--dim)}
+button:disabled,button[aria-disabled=true]{opacity:.45;cursor:default}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+.quiet,.icon{background:none;border-color:transparent}
+.icon{width:32px;height:32px;padding:0;color:var(--dim)}
+.icon:hover{color:var(--ink)}
+.small{height:32px;padding:0 var(--s3)}
+.danger:hover,.danger.armed{color:var(--bad);background:var(--bad-bg)}
+.danger.armed{width:auto;padding:0 var(--s3);border-color:currentColor}
+
+/* Inputs */
+input:not([type=checkbox],[type=radio]),select{width:100%;height:36px;padding:0 var(--s3);font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--field);border-radius:var(--r1)}
+input::placeholder{color:var(--dim);opacity:1}
+input:hover,select:hover{border-color:var(--ink)}
+[aria-invalid=true]{border-color:var(--bad)!important}
+input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent)}
+.field{display:grid;gap:var(--s1);align-content:start}
+.field label,.field>span{font-weight:550}
+.field small,.sub small,.check small{font-weight:400;font-size:var(--t1);color:var(--dim)}
+.check{display:flex;align-items:center;gap:var(--s2)}
+
+/* Header */
+header{position:sticky;top:0;z-index:2;background:var(--card);border-bottom:1px solid var(--line)}
+header .wrap{display:flex;align-items:center;gap:var(--s4);min-height:56px}
+.brand{display:flex;align-items:center;gap:var(--s2);font-size:var(--t3);font-weight:700;letter-spacing:-.015em}
+.brand svg{width:26px;height:26px;color:var(--accent-ink)}
+nav{display:flex;align-self:stretch;gap:var(--s5);margin:0 auto 0 var(--s4)}
+nav a{display:flex;align-items:center;gap:var(--s2);color:var(--dim);font-weight:550;text-decoration:none;border-bottom:2px solid transparent;border-top:2px solid transparent}
+nav a:hover{color:var(--ink)}
+nav a[aria-current]{color:var(--ink);border-bottom-color:var(--accent-ink)}
+.count{min-width:22px;padding:0 6px;border-radius:var(--round);background:var(--tint);color:var(--dim);font-size:var(--t1);line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
+.count:empty{visibility:hidden}
+#conn{display:flex;align-items:center;gap:var(--s2);color:var(--dim);white-space:nowrap}
+#conn i,.badge i{width:8px;height:8px;border:2px solid;border-radius:50%;flex:none}
+#conn[data-s=on] i{color:var(--good);background:currentColor}
+#conn[data-s=retry] i{color:var(--warn);animation:pulse 1.2s infinite alternate}
+#conn[data-s=token] i{color:var(--bad)}
+.seg{display:flex;margin:0;padding:2px;border:0;border-radius:var(--r1);background:var(--sunk)}
+.seg label{display:flex;align-items:center;justify-content:center;gap:6px;min-width:30px;height:28px;border-radius:4px;color:var(--dim);cursor:pointer}
+.seg label:hover{color:var(--ink)}
+.seg label:has(:checked){background:var(--card);color:var(--ink);box-shadow:inset 0 0 0 1px var(--field)}
+.seg label:has(:focus-visible){outline:2px solid var(--accent-ink)}
+
+/* Page */
+main{padding-top:var(--s5)!important;padding-bottom:128px!important;container-type:inline-size}
+/* The open panel takes its room from the page instead of covering it, and the tables adapt to what is left. */
+body:has(.panel:not([hidden])) main{padding-right:max(var(--s5),var(--panel) + var(--s5) - max(0px,(100% - 1360px)/2))}
+#banner{display:flex;align-items:center;gap:var(--s3);margin-bottom:var(--s5);padding:var(--s3) var(--s4);color:var(--bad);background:var(--bad-bg);border:1px solid;border-radius:var(--r2)}
+#banner p{flex:1;color:var(--ink);overflow-wrap:anywhere}
+.head{display:flex;align-items:center;justify-content:space-between;gap:var(--s3) var(--s5);flex-wrap:wrap;min-height:44px;margin-bottom:var(--s4)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r2);box-shadow:var(--e1);overflow:hidden}
+.stale .card:not(#off){filter:grayscale(1)}
+#pf{display:flex;gap:var(--s2);flex:0 1 380px}
+
+/* Summary tiles and history lines */
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--s3);margin:0 0 var(--s2)}
+.tiles .card{display:grid;grid-template-columns:auto 1fr;gap:0 var(--s4);align-items:end;align-content:start;padding:var(--s3) var(--s4)}
+.tiles p{grid-column:1/-1;color:var(--dim);font-weight:550}
+.tiles strong{font-size:26px;line-height:1.3;font-weight:650;letter-spacing:-.02em;white-space:nowrap}
+.tiles small{grid-column:1/-1;font-size:var(--t1);color:var(--dim)}
+.note{margin-bottom:var(--s5);font-size:var(--t1);color:var(--dim)}
+.spark{display:block;width:100%;height:36px;overflow:visible;stroke:var(--chart);touch-action:pan-y}
+.spark path{vector-effect:non-scaling-stroke}
+.spark .area{fill:var(--chart);stroke:none;opacity:.12}
+.spark .base{stroke:var(--line);stroke-width:1}
+.spark .hair{stroke:var(--dim);stroke-width:1}
+.spark .ring{stroke:var(--card);stroke-width:12}
+.spark .dot{stroke-width:8}
+td .spark{height:26px;stroke-width:1.5}
+.meter{display:grid;grid-template-columns:minmax(0,1fr) 62px;align-items:center;gap:var(--s2)}
+#tip{position:fixed;z-index:4;padding:var(--s1) var(--s2);transform:translate(-50%,-100%);pointer-events:none;white-space:nowrap;font-size:var(--t1);color:var(--dim);background:var(--card);border:1px solid var(--edge);border-radius:var(--r1);box-shadow:var(--e2)}
+#tip b{color:var(--ink);margin-right:6px}
+
+#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote{margin-top:var(--s2)}
+
+/* Search and filters */
+.tools{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s2) var(--s3);margin-bottom:var(--s3)}
+.find{position:relative;flex:0 1 320px}
+.find svg{position:absolute;left:10px;top:10px;color:var(--dim);pointer-events:none}
+.find input{padding-left:34px!important}
+.tools .seg{background:var(--tint)}
+.tools .seg label{padding:0 10px;font-weight:550}
+.tools .seg b{font-size:var(--t1);font-weight:550;color:var(--dim);font-variant-numeric:tabular-nums}
+.tools p{margin-left:auto;font-size:var(--t1);color:var(--dim)}
+
+/* Tables */
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th{height:38px;padding:0 var(--s4);text-align:left;font-size:var(--t1);font-weight:550;color:var(--dim);border-bottom:1px solid var(--line)}
+td{height:52px;padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover,tr.open{background:var(--hover)}
+tbody tr{cursor:pointer}
+tr.open{box-shadow:inset 3px 0 var(--accent-ink)}
+#ct td{height:60px}
+#ct td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
+.sort{gap:var(--s1);height:28px;margin:0 -7px;padding:0 6px;font-size:inherit;color:inherit;background:none;border-color:transparent}
+.sort:hover{color:var(--ink);background:var(--tint)}
+.sort svg{width:12px;height:12px;opacity:0}
+.sort:hover svg{opacity:.5}
+[aria-sort] .sort{color:var(--ink)}[aria-sort] .sort svg{opacity:1}[aria-sort=descending] .sort svg{transform:scaleY(-1)}
+th small{float:right;line-height:28px;font-size:11px;font-weight:400;font-variant-numeric:tabular-nums}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.name{font-weight:600}.name a{color:inherit;text-decoration:none}.name a:hover{text-decoration:underline}
+.ports{padding-right:0;white-space:normal}.ports a,dd a{margin-right:var(--s3);white-space:nowrap}
+td code+.icon{width:28px;height:28px;margin-left:2px;vertical-align:middle}
+.uses a{margin-right:var(--s2);color:inherit}
+.acts{padding-left:0;text-align:right;overflow:visible}
+.acts button{vertical-align:middle;margin-left:2px}
+.acts .icon:hover{background:var(--tint)}.acts .danger:hover,.acts .danger.armed{background:var(--bad-bg)}
+
+/* Status badge */
+.badge{display:inline-flex;align-items:center;vertical-align:middle;gap:6px;margin-right:var(--s2);padding:0 9px 0 var(--s2);border-radius:var(--round);background:var(--tint);color:var(--dim);font-size:var(--t1);font-weight:600;line-height:22px}
+.badge+span{vertical-align:middle}
+.badge[data-s=on]{color:var(--good);background:var(--good-bg)}.badge[data-s=on] i{background:currentColor}
+.badge[data-s=bad]{color:var(--bad);background:var(--bad-bg)}
+.badge[data-s=busy]{color:var(--warn);background:var(--warn-bg)}
+.badge[data-s=busy] i,.spin{border:2px solid;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+
+/* Empty states and skeletons */
+.empty{display:grid;justify-items:center;gap:var(--s2);padding:56px var(--s4);text-align:center;color:var(--dim)}
+.empty svg{width:44px;height:44px;stroke-width:1.5;color:var(--accent-ink)}
+.empty h2{color:var(--ink)}
+.empty button{margin-top:var(--s2)}
+.bone{display:block;height:12px;width:70%;border-radius:var(--r1);background:var(--sunk);animation:pulse 1s infinite alternate}
+
+/* Detail panel */
+.top{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);padding:var(--s2) var(--s2) var(--s2) var(--s4)}
+.top h2{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.panel{position:fixed;z-index:1;top:57px;right:0;bottom:0;width:var(--panel);display:flex;flex-direction:column;background:var(--card);border-left:1px solid var(--edge);box-shadow:var(--e2);animation:slide .18s ease-out}
+.panel .top{padding:var(--s3) var(--s3) 0 var(--s5)}
+.panel .top .icon{margin-left:auto}
+.panel h2{font-size:18px}
+.bar{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:0 var(--s4);padding:0 var(--s3) 0 var(--s5);border-bottom:1px solid var(--line)}
+.does{display:flex;gap:var(--s1);padding:var(--s2) 0}
+[role=tablist]{display:flex;gap:var(--s5);align-self:stretch}
+[role=tab]{height:auto;min-height:44px;padding:0;color:var(--dim);background:none;border:solid transparent;border-width:2px 0;border-radius:0}
+[role=tab]:hover{color:var(--ink);background:none}
+[role=tab][aria-selected=true]{color:var(--ink);border-bottom-color:var(--accent-ink)}
+.info{flex:1;min-height:0;padding:var(--s4) var(--s5) var(--s6);overflow:auto}
+.info:focus-visible,[role=tabpanel]:focus-visible,#lp:focus-visible{outline-offset:-2px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:var(--s5);margin-bottom:var(--s5)}
+.chart p{display:flex;align-items:baseline;justify-content:space-between;font-weight:550;color:var(--dim)}
+.chart b{font-size:20px;font-weight:650;color:var(--ink)}
+.chart small{display:flex;justify-content:space-between;font-size:var(--t1);color:var(--dim);font-variant-numeric:tabular-nums}
+.chart .spark{height:88px;border-top:1px dashed var(--line)}
+dl{display:grid;grid-template-columns:minmax(110px,max-content) minmax(0,1fr);margin:0}
+dt,dd{margin:0;padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+dt{padding-right:var(--s4);color:var(--dim)}
+dd{display:flex;align-items:flex-start;gap:var(--s2);min-height:33px;white-space:pre-wrap}
+dd .icon{width:24px;height:24px;margin:-2px 0}
+.code{font:13px/1.6 var(--mono);max-height:160px;overflow:auto}
+.pairs{grid-template-columns:minmax(0,2fr) minmax(0,3fr);font:13px/1.6 var(--mono)}
+.sub{display:flex;align-items:center;justify-content:space-between;min-height:32px;margin:var(--s5) 0 var(--s1)}
+
+/* Logs */
+#p-logs{flex:1;min-height:0;display:flex;flex-direction:column}
+#lt{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s1);padding:var(--s2) var(--s3) var(--s2) var(--s4)}
+#lt .find{flex:1 1 150px}
+#ln{min-width:76px;padding:0 var(--s1);text-align:right;font-size:var(--t1);color:var(--dim);font-variant-numeric:tabular-nums}
+#lt .down svg{transform:scaleY(-1)}
+#lt .gap{margin-left:var(--s2)}
+.box :focus-visible{outline-color:#f78d9d}
+.box{position:relative;flex:1;min-height:0;background:var(--log);color:var(--log-ink)}
+#lp{position:absolute;inset:0;padding:var(--s3) 0;overflow:auto;font:13px/20px var(--mono)}
+#lp div{min-height:20px;padding:0 var(--s4) 0 13px;border-left:3px solid transparent;white-space:pre-wrap;overflow-wrap:anywhere}
+#lp.long div{width:max-content;min-width:100%;white-space:pre}
+#lp .err,#lk i{border-left:3px solid #ff7b86}
+#lp .err{background:#ff7b8614}
+#le{position:absolute;inset:0;display:grid;place-items:center;padding:var(--s5);text-align:center;color:#b5a9ac;pointer-events:none}
+#lj{position:absolute;right:var(--s5);bottom:var(--s4);box-shadow:var(--e2)}
+#lj svg{transform:scaleY(-1)}
+::highlight(hit){background:#76591a;color:#fff}
+::highlight(spot){background:#ffd24a;color:#000}
+#ls{display:flex;flex-wrap:wrap;gap:0 var(--s4);padding:var(--s2) var(--s4);font-size:var(--t1);color:var(--dim);border-top:1px solid var(--line)}
+#ls p{flex:1 1 240px;font-weight:550;color:var(--ink)}
+#ls p[data-s=on]{color:var(--good)}#ls[data-s=bad]{background:var(--bad-bg)}#ls[data-s=bad] p{color:var(--bad)}#ls p[data-s=retry]{color:var(--warn)}
+#lk i{margin-right:6px}
+
+/* Dialog */
+dialog{width:min(520px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:hidden;padding:0;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:var(--r3);box-shadow:var(--e2)}
+dialog::backdrop{background:#1208088c}
+dialog[open],#rf{display:flex;flex-direction:column;min-height:0}
+#rd{width:min(720px,calc(100vw - 32px))}
+dialog .top{padding:var(--s4) var(--s4) 0 var(--s5)}
+.body{display:grid;grid-template-columns:1fr 1fr;gap:var(--s4);padding:var(--s4) var(--s5) var(--s5);overflow:auto}
+.body[inert]{opacity:.55}
+.body>*{grid-column:1/-1;min-width:0}.body>.half{grid-column:auto}
+.foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--s2);padding:var(--s4) var(--s5);border-top:1px solid var(--line)}
+.foot .primary{min-width:88px;max-width:340px}
+.foot .error{flex:1 0 100%;margin-bottom:var(--s2);max-height:140px;overflow:auto;white-space:pre-line}
+#rz{margin-right:auto}
+.foot .primary span{overflow:hidden;text-overflow:ellipsis}
+.error{padding:var(--s2) var(--s3);border-radius:var(--r1);color:var(--bad);background:var(--bad-bg);overflow-wrap:anywhere}
+.error:empty{display:none}
+
+/* Run form */
+.body fieldset:not(.seg){min-width:0;margin:0;padding:0;border:0}
+.body .sub{margin:0 0 var(--s1)}
+.body .seg{width:max-content;max-width:100%}.body .seg label{padding:0 var(--s3)}
+.row{display:grid;gap:var(--s1) var(--s2);align-items:center;margin-bottom:var(--s2)}
+.row>.line{grid-column:1/-1}
+.cols{margin:0;font-size:var(--t1);color:var(--dim)}
+#g-ports .row{grid-template-columns:1.2fr 1fr 1fr 32px}
+#g-env .row{grid-template-columns:2fr 3fr 32px}
+#g-vols .row{grid-template-columns:1fr 1fr 96px 32px}
+.row .check{white-space:nowrap}
+.field+.check{padding-top:25px}
+fieldset:disabled .row{opacity:.5}
+.line{display:flex;align-items:center;flex-wrap:wrap;gap:0 var(--s2);min-width:0}
+.line:not(:has(button:not([hidden]))):has(.why:empty){display:none}
+.why{min-width:0;font-size:var(--t1);color:var(--dim);overflow-wrap:anywhere}
+.why[data-s=bad]{color:var(--bad)!important}.why[data-s=warn]{color:var(--warn)!important}
+.fix{height:24px;padding:0 var(--s2);font-size:var(--t1)}
+.two{display:grid;grid-template-columns:1fr 84px;gap:var(--s2)}
+summary{width:max-content;padding:var(--s1) 0;font-weight:550;cursor:pointer}
+details>.body{padding:var(--s3) 0 0;overflow:visible}
+#rl{margin:0;padding:var(--s3);border-radius:var(--r1);background:var(--sunk);white-space:pre-wrap;overflow-wrap:anywhere}
+#cl{margin:0;padding-left:var(--s5);max-height:200px;overflow:auto}
+
+/* Shortcuts */
+kbd{display:inline-block;min-width:26px;padding:1px 7px;font:var(--t1)/1.6 var(--mono);text-align:center;color:var(--ink);background:var(--sunk);border:1px solid var(--field);border-radius:4px}
+#keys dt{color:var(--ink)}#keys dd{justify-content:flex-end;align-items:center;white-space:normal}
+
+/* Downloads */
+.pull{margin-bottom:var(--s3);padding:var(--s3) var(--s3) var(--s3) var(--s4)}
+.pull>div{display:flex;align-items:center;gap:var(--s2) var(--s3);min-height:32px}
+.pull p{flex:1;min-width:0;overflow-wrap:anywhere}
+.pull p span{margin-left:var(--s2);color:var(--dim)}
+.pull[data-s=good]>div>svg,.pull li[data-s=good] svg{color:var(--good)}.pull[data-s=bad]>div>svg{color:var(--bad)}
+.pull ul{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:var(--s1) var(--s4);margin:var(--s2) 0 0;padding:0;list-style:none;font-size:var(--t1);color:var(--dim)}
+.pull li{display:flex;align-items:center;gap:var(--s2)}
+.pull li code{color:var(--ink)}
+.pull li svg,.pull li .spin,nav .spin{width:14px;height:14px;margin:0}
+
+/* Toasts */
+#toasts{position:fixed;right:var(--s5);bottom:var(--s5);z-index:4;display:grid;gap:var(--s2);width:min(380px,calc(100vw - 32px))}
+body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
+.toast{display:flex;align-items:flex-start;gap:var(--s3);padding:var(--s3) var(--s2) var(--s3) var(--s4);background:var(--card);border:1px solid var(--edge);border-radius:var(--r2);box-shadow:var(--e2);animation:rise .18s ease-out}
+.toast>svg,.spin{width:18px;height:18px;margin-top:2px;flex:none}
+.toast[data-s=good]>svg{color:var(--good)}.toast[data-s=bad]>svg{color:var(--bad)}.toast[data-s=warn]>svg{color:var(--warn)}.spin{color:var(--accent-ink)}
+.toast div{flex:1;min-width:0;overflow-wrap:anywhere}
+.toast small{display:block;font-size:var(--t1);color:var(--dim)}
+.toast .icon{width:24px;height:24px}
+
+@keyframes pulse{to{opacity:.4}}
+@keyframes spin{to{transform:rotate(1turn)}}
+@keyframes slide{from{opacity:0;transform:translateX(24px)}}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}}
+/* Tables lose their least important columns first. All of it is in the details as well. */
+@container (min-width:870px) and (max-width:1140px){#ct :is(col,th,td):nth-child(6),#it :is(col,th,td):nth-child(3){display:none}}
+@container (min-width:870px) and (max-width:1000px){#ct :is(col,th,td):nth-child(3),#it :is(col,th,td):nth-child(4){display:none}}
+/* With little room, every row is a card with all of its values, and the headings become a list of sort buttons. */
+@container (max-width:869px){
+  table,thead,tbody{display:block}
+  colgroup{display:none}
+  thead tr{display:flex;flex-wrap:wrap;gap:0 var(--s2);padding:var(--s1) var(--s4);border-bottom:1px solid var(--line)}
+  #ct thead th,#it thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
+  #ct thead th:not([data-sort]),#it thead th:not([data-sort]){display:none}
+  .sort{height:32px;margin:0 0 0 -6px}
+  tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2) var(--s4);padding:var(--s3) var(--s4);border-bottom:1px solid var(--line)}
+  tbody tr:last-child{border-bottom:0}
+  #ct tbody td,#it tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
+  td[data-label]::before{content:attr(data-label);display:block;font-size:var(--t1);color:var(--dim)}
+  tbody .name{grid-column:span 2}
+  td[data-label=Tag] code{display:block;overflow:hidden;text-overflow:ellipsis}
+  tbody .name a{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t3)}
+  .num{text-align:left}
+  #ct tbody .acts,#it tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
+  .acts button{flex:none;min-width:40px;height:40px}
+}
+@container (min-width:560px) and (max-width:869px){tbody tr{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@container (max-width:780px){.tiles{grid-template-columns:1fr 1fr}}
+@container (max-width:480px){
+  .tiles .card{grid-template-columns:1fr;padding:var(--s3)}
+  .tiles .spark{height:28px;margin:var(--s1) 0}
+}
+@media (max-width:820px){
+  html{scroll-padding-top:112px}
+  .wrap{padding:0 var(--s4)}
+  header .wrap{flex-wrap:wrap;gap:0 var(--s3)}
+  .brand{min-height:56px;margin-right:auto}
+  nav{order:1;width:100%;height:40px;margin:0}
+  #toasts,body:has(.panel:not([hidden])) #toasts{right:var(--s4);bottom:var(--s4)}
+  .panel{inset:0;z-index:3;width:auto;border:0}
+  body:has(.panel:not([hidden]),dialog[open]){overflow:hidden}
+  body:has(.panel:not([hidden])) main{padding-right:var(--s4)}
+  .panel .top,.bar,.info{padding-left:var(--s4)}
+}
+@media (max-width:520px){
+  header .wrap{column-gap:var(--s2)}
+  dialog,#rd{width:100%;max-width:none;height:100dvh;max-height:none;border:0;border-radius:0}
+  dialog .body{flex:1;align-content:start;padding-inline:var(--s4)}
+  details>.body{padding-inline:0}
+  .pull>div,#banner{flex-wrap:wrap;justify-content:flex-end}
+  .pull p,#banner p{flex:1 1 calc(100% - 40px)}
+  dialog .top,.foot{padding-left:var(--s4);padding-right:var(--s4)}
+  #conn span,#new span{position:absolute;width:1px;overflow:hidden;clip-path:inset(50%)}
+  #new{width:36px;padding:0}
+  .body>.half{grid-column:1/-1}
+  #g-ports .row,#g-vols .row{grid-template-columns:1fr 1fr 32px}
+  #g-ports .row>:first-child,#g-vols .row>input{grid-column:1/-1}
+  #g-vols .check{grid-column:span 2}
+  .cols{display:none!important}
+  #lt .gap{margin-left:0}
+  #pf,.find{flex-basis:100%}
+}
+@media (max-width:350px){.brand{font-size:0}}
+@media (prefers-reduced-motion:reduce){*{animation-duration:0s!important;transition:none!important}}
 </style>
-<header><h1>Capillary</h1><button class="main" id="new">Run a container</button></header>
-<main>
-<div id="note" role="alert" hidden><span></span><button>Dismiss</button></div>
-<dl class="facts">
-<div><dt>Running containers</dt><dd id="f-run">–</dd></div>
-<div><dt>Container memory</dt><dd id="f-mem">–</dd></div>
-<div><dt>Engine memory</dt><dd id="f-eng">–</dd></div>
-</dl>
-<section aria-labelledby="hc"><div class="top"><h2 id="hc">Containers</h2></div>
-<div class="scroll"><table id="ct" hidden><thead><tr><th>Name<th>Image<th>Status<th>Ports<th class="num">CPU<th class="num">Memory<th></thead><tbody></tbody></table></div>
-<p class="empty" id="ce" hidden>No containers yet. Run one to see it here.</p></section>
-<section id="logs" hidden aria-labelledby="hl"><div class="top"><h2 id="hl">Logs</h2><button id="lc">Close</button></div><pre id="lp" tabindex="0"></pre></section>
-<section aria-labelledby="hi"><div class="top"><h2 id="hi">Images</h2><form id="pf" style="display:flex;gap:8px"><input id="pi" placeholder="nginx:alpine" aria-label="Image to pull" required><button>Pull</button></form></div>
-<div class="scroll"><table id="it" hidden><thead><tr><th>Image<th>ID<th>Created<th class="num">Size<th></thead><tbody></tbody></table></div>
-<p class="empty" id="ie" hidden>No images yet. Pull one, or build one with <code>docker build</code>.</p></section>
+
+<svg hidden>
+<symbol id="mark" viewBox="0 0 24 24"><path d="M1 12h4c4 0 3-7 7-7s3 7 7 7h4M5 12c4 0 3 7 7 7s3-7 7-7M8.5 12h7"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+<symbol id="restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8L20 8.5M20 3.5v5h-5"/></symbol>
+<symbol id="trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
+<symbol id="lines" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h9"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+<symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+<symbol id="alert" viewBox="0 0 24 24"><path d="M12 3.5 2.5 20h19zM12 10v4M12 17v.01"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.7 2.5L16 9.5"/></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><path d="M8 8h12v12H8zM16 8V4H4v12h4"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M4 20h16"/></symbol>
+<symbol id="wipe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/></symbol>
+<symbol id="screen" viewBox="0 0 24 24"><path d="M3 5h18v11H3zM9 20h6M12 16v4"/></symbol>
+<symbol id="help" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10v.01M10 10v.01M14 10v.01M17.5 10v.01M8 14h8"/></symbol>
+<symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6 19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
+<symbol id="moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+</svg>
+
+<header><div class="wrap">
+<div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Capillary</div>
+<nav aria-label="Views">
+<a href="#containers">Containers <span class="count" id="n-containers"></span></a>
+<a href="#images">Images <span class="count" id="n-images"></span><i class="spin" id="n-pull" role="img" aria-label="Downloading" title="Downloading" hidden></i></a>
+</nav>
+<div id="conn"><i></i><span>Connecting…</span></div>
+<fieldset id="theme" class="seg"><legend class="sr">Theme</legend>
+<label title="Use the system theme"><input class="sr" type="radio" name="theme" value="system" aria-label="System"><svg aria-hidden="true"><use href="#screen"/></svg></label>
+<label title="Light theme"><input class="sr" type="radio" name="theme" value="light" aria-label="Light"><svg aria-hidden="true"><use href="#sun"/></svg></label>
+<label title="Dark theme"><input class="sr" type="radio" name="theme" value="dark" aria-label="Dark"><svg aria-hidden="true"><use href="#moon"/></svg></label>
+</fieldset>
+<button class="icon" id="hk" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><svg aria-hidden="true"><use href="#help"/></svg></button>
+<button class="primary" id="new" title="Run a container (n)"><svg aria-hidden="true"><use href="#plus"/></svg><span>Run a container</span></button>
+</div></header>
+
+<main class="wrap">
+<div id="banner" role="alert" hidden><svg aria-hidden="true"><use href="#alert"/></svg><p></p><button class="small">Try again</button></div>
+
+<section id="v-containers" aria-labelledby="hc">
+<div class="head"><h1 id="hc" tabindex="-1">Containers</h1></div>
+<div class="tiles">
+<div class="card"><p>Running</p><strong id="f-run">–</strong><small id="f-stop">&nbsp;</small></div>
+<div class="card"><p>Container CPU</p><strong id="f-cpu">–</strong><small>100% is one full core</small></div>
+<div class="card"><p>Container memory</p><strong id="f-mem">–</strong><small id="p-mem">&nbsp;</small></div>
+<div class="card"><p>Engine memory</p><strong id="f-eng">–</strong><small>Capillary itself</small></div>
+</div>
+<p class="note">Lines go back 2 minutes at most, and only to when this page was opened. A gap means that nothing was measured.</p>
+<div class="tools" id="tools" hidden>
+<div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="q" placeholder="Search name, image or port" aria-label="Search containers by name, image or port" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<fieldset class="seg"><legend class="sr">Show</legend>
+<label><input class="sr" type="radio" name="only" value="all" checked>All <b id="c-all"></b></label>
+<label><input class="sr" type="radio" name="only" value="running">Running <b id="c-running"></b></label>
+<label><input class="sr" type="radio" name="only" value="stopped">Stopped <b id="c-stopped"></b></label>
+</fieldset><p id="held" hidden>Order is on hold while you use a row</p></div>
+<div class="card"><table id="ct" aria-labelledby="hc" aria-busy="true">
+<colgroup><col><col style="width:152px"><col style="width:124px"><col style="width:184px"><col style="width:184px"><col style="width:148px"><col style="width:170px"></colgroup>
+<thead><tr><th data-sort="name">Name<th data-sort="status">Status<th>Ports<th data-sort="cpu">CPU<th data-sort="mem">Memory<th data-sort="created">Created<th><span class="sr">Actions</span></thead><tbody></tbody></table>
+<div class="empty" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>No containers yet</h2><p>Run an image and its container shows up here.</p><button id="new2">Run a container</button></div>
+<div class="empty" id="none" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button id="clear">Clear search and filter</button></div></div>
+</section>
+
+<section id="v-images" aria-labelledby="hi" hidden>
+<div class="head"><h1 id="hi" tabindex="-1">Images</h1>
+<form id="pf"><input id="pi" placeholder="nginx:alpine" aria-label="Image to pull" autocomplete="off" autocapitalize="none" spellcheck="false" required><button>Pull</button></form></div>
+<div id="pulls" role="region" aria-label="Downloads"></div>
+<div class="tools" id="itools" hidden>
+<div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="iq" placeholder="Search name, tag or ID" aria-label="Search images by name, tag or ID" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<button class="small" id="cu"></button><p><span id="iheld" hidden>Order is on hold while you use a row · </span><span id="isum"></span></p></div>
+<div class="card"><table id="it" aria-labelledby="hi" aria-busy="true">
+<colgroup><col><col style="width:160px"><col style="width:166px"><col style="width:140px"><col style="width:100px"><col style="width:190px"><col style="width:186px"></colgroup>
+<thead><tr><th data-sort="name">Name<th data-sort="tag">Tag<th>ID<th data-sort="created">Created<th data-sort="size">Size<th data-sort="used">Used by<th><span class="sr">Actions</span></thead><tbody></tbody></table>
+<div class="empty" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>No images yet</h2><p>Pull one by name, or build your own with <code>cap-docker build -t my-app .</code></p><button id="pull2">Pull an image</button></div>
+<div class="empty" id="inone" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button id="iclear">Clear search</button></div></div>
+<p class="note" id="inote" hidden>Pulled layers count with their compressed download size, so they take more room on disk.<span> The total is approximate, because layers that images share are counted once for each image.</span></p>
+</section>
+
+<div class="card empty" id="off" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>Not connected</h2><p>Your containers and images appear here once this page reaches Capillary.</p></div>
 </main>
-<dialog id="rd"><form id="rf"><h2>Run a container</h2>
-<label>Image<input id="ri" list="known" placeholder="nginx:alpine" required></label><datalist id="known"></datalist>
-<label>Name <span class="dim">(optional)</span><input id="rn"></label>
-<label>Command <span class="dim">(optional)</span><input id="rc" placeholder="sleep 60"></label>
-<label>Ports <span class="dim">(optional, computer:container)</span><input id="rp" placeholder="8080:80" pattern="\s*(\d+:\d+[\s,]*)*" title="Pairs such as 8080:80"></label>
-<label>Environment <span class="dim">(optional)</span><input id="re" placeholder="KEY=value OTHER=&quot;two words&quot;"></label>
-<label><input type="checkbox" id="rh">Share this computer's network</label>
-<p id="rw" role="alert"></p>
-<div class="row"><button type="button" id="rx">Cancel</button><button class="main" id="rg">Run</button></div></form></dialog>
+
+<section class="panel" id="panel" role="dialog" aria-labelledby="pn" hidden>
+<div class="top"><h2 id="pn" tabindex="-1"></h2><button class="icon" id="pc" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="bar" id="pt"><div role="tablist" aria-label="Details"><button role="tab" id="t-info" aria-controls="p-info">Overview</button><button role="tab" id="t-logs" aria-controls="p-logs">Logs</button></div><div class="does" id="pa"></div></div>
+<div class="empty" id="px" hidden><h2>No such container</h2><p>It may have been removed.</p></div>
+<div class="info" role="tabpanel" id="p-info" aria-labelledby="t-info" tabindex="0"><div class="charts"></div><div id="pd"><dl id="facts"></dl>
+<div class="sub"><h3>Environment</h3><button class="small" id="rv"></button></div><dl class="pairs" id="env"></dl>
+<div class="sub"><h3>Labels</h3></div><dl class="pairs" id="labels"></dl></div></div>
+<div role="tabpanel" id="p-logs" aria-labelledby="t-logs">
+<div id="lt"><div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="lq" placeholder="Find in logs" aria-label="Find in logs" autocomplete="off" autocapitalize="none" spellcheck="false"></div><span id="ln"></span></div>
+<div class="box"><div id="lp" role="region" aria-label="Log output" tabindex="0"></div><p id="le"></p><button class="small primary" id="lj"><svg aria-hidden="true"><use href="#up"/></svg>Jump to latest</button></div>
+<div id="ls"><p role="status"></p><span id="lk"><i></i>stderr. Its order next to stdout is not exact.</span><span id="lc"></span></div>
+</div></section>
+
+<section class="panel" id="ip" role="dialog" aria-labelledby="in" hidden>
+<div class="top"><h2 id="in" tabindex="-1"></h2><button class="icon" id="ic" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="bar"><div class="does" id="ia"></div></div>
+<div class="empty" id="ix" hidden><h2>No such image</h2><p>It may have been removed.</p></div>
+<div class="info" id="ii" role="region" aria-labelledby="in" tabindex="0"><p class="error" id="iw"></p><p class="note" id="ir"></p><dl id="ifacts"></dl><div class="sub"><h3>Environment</h3></div><dl class="pairs" id="ienv"></dl></div></section>
+
+<div id="toasts" role="region" aria-label="Notifications"></div>
+<p class="sr" id="say" role="status"></p>
+<div id="tip" aria-hidden="true" hidden><b></b><span></span></div>
+
+<dialog id="rd" aria-labelledby="hr"><form id="rf" novalidate>
+<div class="top"><h2 id="hr">Run a container</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="body" id="rb"><datalist id="known"></datalist><datalist id="ips"><option value="127.0.0.1">This computer only</option><option value="0.0.0.0">Every address</option></datalist>
+<div class="field" id="g-net"><fieldset class="seg"><legend class="sr">Network</legend>
+<label><input class="sr" type="radio" name="net" value="bridge" checked>Bridge</label><label><input class="sr" type="radio" name="net" value="host">Host</label><label><input class="sr" type="radio" name="net" value="none">None</label></fieldset><small id="nw"></small></div>
+<fieldset id="g-ports"><legend class="sr">Ports</legend></fieldset><fieldset id="g-env"><legend class="sr">Environment</legend></fieldset><fieldset id="g-vols"><legend class="sr">Volumes</legend></fieldset>
+<label class="check half" id="g-rm"><input type="checkbox" id="r-rm"><span>Remove it when it exits <small>with its log</small></span></label>
+<details><summary>More options<span class="dim" id="mn"></span></summary><div class="body" id="rm">
+<label class="check half"><input type="checkbox" id="r-tty"><span>Terminal <small>for programs that need one</small></span></label>
+<label class="check half"><input type="checkbox" id="r-ro"><span>Read-only root <small>only volumes can be written</small></span></label></div></details>
+<div><div class="sub" id="rs"><h3>The same as a command</h3></div><pre class="code" id="rl"></pre></div>
+</div>
+<div class="foot"><p class="error" id="rw" role="alert"></p><button type="button" class="quiet" id="rz">Clear</button><button type="button" class="quiet shut">Cancel</button><button class="primary" id="rg"><span>Run</span></button></div>
+</form></dialog>
+
+<dialog id="cd" aria-labelledby="hu"><div class="top"><h2 id="hu">Clean up untagged images?</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="body"><p id="cm"></p><ul id="cl"></ul><p class="dim">Builds that reuse their steps have to run those steps again.</p></div>
+<div class="foot"><p class="error" id="cw" role="alert"></p><button class="quiet shut" autofocus>Cancel</button><button class="primary" id="cg">Remove</button></div></dialog>
+
+<dialog id="kd" aria-labelledby="hk2"><div class="top"><h2 id="hk2">Keyboard shortcuts</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="body"><dl id="keys">
+<dt>Search this view, or find in an open log<dd><kbd>/</kbd>
+<dt>Run a container<dd><kbd>n</kbd>
+<dt>Show this list<dd><kbd>?</kbd>
+<dt>Next or previous match in a log<dd><kbd>Enter</kbd> <kbd>Shift Enter</kbd>
+<dt>Switch between Overview and Logs<dd><kbd>←</kbd> <kbd>→</kbd>
+<dt>Close the details or a dialog<dd><kbd>Escape</kbd>
+</dl><label class="check"><input type="checkbox" id="ko" checked><span>Use the one-key shortcuts <small>/, n and ?</small></span></label></div></dialog>
+
 <script>
 const $=i=>document.getElementById(i);
-let token=location.hash.startsWith('#token=')?location.hash.slice(7):sessionStorage.getItem('token')||'';
-if(location.hash){sessionStorage.setItem('token',token);history.replaceState(null,'','/')}
-function note(t){$('note').hidden=!t;$('note').firstChild.textContent=t||''}
-$('note').lastChild.onclick=()=>note('');
+
+// The hash carries either the token, which must leave the address bar at once, or the view.
+let token=sessionStorage.getItem('token')||'';
+function take_token(){
+  if(!location.hash.startsWith('#token='))return false;
+  const t=location.hash.slice(7);if(t)sessionStorage.setItem('token',token=t);
+  history.replaceState(null,'','/');return true}
+function route(){
+  const[at,id,t]=location.hash.slice(1).split('/'),v=at=='images'?at:'containers';let ref='';
+  if(v==at&&v=='images'&&id&&!off)try{ref=decodeURIComponent(id)}catch{}
+  if(v!='images')for(const p of pulls.values())if(p.end=='good')forget(p);
+  for(const n of['containers','images']){
+    $('v-'+n).hidden=n!=v||off;
+    const a=$('n-'+n).parentNode;n==v?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current')}
+  document.title=(v=='images'?'Images':'Containers')+' · Capillary';
+  // The one that closes goes first, so that the focus ends up in the one that opens.
+  if(!ref)picture('');
+  panel(v=='containers'&&!off&&/^[0-9a-f]+$/.test(id)?id:'',t);if(ref)picture(ref)}
+addEventListener('hashchange',()=>{const t=take_token();route();if(t)refresh()});
+
+for(const r of document.getElementsByName('theme')){
+  r.checked=r.value==(document.documentElement.dataset.theme||'system');
+  r.onchange=()=>{document.documentElement.dataset.theme=r.value;localStorage.setItem('theme',r.value)}}
+
+// Names, images and logs come from outside. They only ever go into the page as text.
+function el(tag,cls,...kids){const e=document.createElement(tag);if(cls)e.className=cls;e.append(...kids);return e}
+function icon(name){const s=document.createElementNS('http://www.w3.org/2000/svg','svg'),u=document.createElementNS(s.namespaceURI,'use');
+  s.setAttribute('aria-hidden','true');u.setAttribute('href','#'+name);s.append(u);return s}
+// Changes text only if it is different, and keeps the text node, so a selection survives.
+function put(e,text){const n=e.firstChild;if(!n)e.append(text);else if(n.data!==text)n.data=text}
+
+// Tells a screen reader. What lies behind a dialog stays silent, so the message goes into the open one.
+function tell(text){
+  const s=$('say'),home=document.querySelector('dialog[open]')||document.body;
+  if(s.parentNode!=home)home.append(s);s.textContent='';clearTimeout(tell.t);tell.t=setTimeout(()=>s.textContent=text,80)}
+
+function toast(kind,text){
+  const words=el('div','',text),more=el('small'),x=el('button','icon',icon('close')),t=el('div','toast');let timer;
+  x.setAttribute('aria-label','Dismiss');
+  x.onclick=()=>{const had=t.contains(document.activeElement);t.remove();if(had)($('toasts').querySelector('button')||(shown?$('pn'):pic?$('in'):$(location.hash.startsWith('#images')?'hi':'hc'))).focus()};
+  const me={
+    more(s){more.textContent=s},
+    set(k,s){
+      clearTimeout(timer);t.dataset.s=k;words.textContent=s;more.textContent='';words.append(more);
+      t.replaceChildren(k=='busy'?el('i','spin'):icon(k=='good'?'check':'alert'),words,x);
+      if(!t.isConnected)$('toasts').append(t);
+      tell(s);
+      if(k=='good')timer=setTimeout(function end(){t.matches(':hover,:focus-within')?timer=setTimeout(end,1000):t.remove()},4000)}};
+  me.set(kind,text);
+  const old=[...$('toasts').children].filter(o=>o.dataset.s!='busy');if(old.length>4)old[0].remove();
+  return me}
+
+// The keyboard must not end up on something that a notification covers.
+document.querySelector('main').addEventListener('focusin',e=>{
+  const t=$('toasts').getBoundingClientRect(),r=e.target.getBoundingClientRect();
+  if(t.height&&r.bottom>t.top&&r.top<t.bottom&&r.right>t.left&&r.left<t.right)scrollBy(0,r.bottom-t.top+12)});
+
 async function call(method,path,body,signal){
   let r;
   try{r=await fetch(path,{method,signal,headers:{'X-Capillary-Token':token,...(body?{'Content-Type':'application/json'}:{})},body:body&&JSON.stringify(body)})}
   catch(e){if(e.name=='AbortError')throw e;throw Error('Capillary is not answering. Is it still running?')}
   if(!r.ok){let m='Request failed';try{m=(await r.json()).message}catch{}const e=Error(m);e.status=r.status;throw e}
   return r}
-const get=async p=>(await call('GET',p)).json();
+const get=async p=>(await call('GET',p,null,AbortSignal.timeout(15000))).json();
 function size(n){if(n<1e3)return n+' B';for(const u of['KB','MB','GB']){n/=1e3;if(n<1e3||u=='GB')return(n<10?n.toFixed(1):Math.round(n))+' '+u}}
-function words(s){return[...s.matchAll(/(?:[^\s"']|"[^"]*"|'[^']*')+/g)].map(m=>m[0].replace(/"([^"]*)"|'([^']*)'/g,(_,a,b)=>a??b))}
-function cell(tr,text,cls,title){const d=tr.insertCell();d.textContent=text;if(cls)d.className=cls;if(title)d.title=title;return d}
-const doing=new Set();
-function act(td,label,what,fn){const b=document.createElement('button');b.textContent=label;b.setAttribute('aria-label',label+' '+what);
-  b.dataset.k=label+what;b.disabled=doing.has(what);
-  b.onclick=async()=>{doing.add(what);for(const x of td.children)x.disabled=true;try{await fn();note('')}catch(e){note(e.message)}doing.delete(what);refresh()};td.append(b)}
-function fill(table,rows,build){
-  const f=document.activeElement?.dataset?.k,body=document.createElement('tbody');
-  for(const r of rows)build(body.insertRow(),r);
-  table.tBodies[0].replaceWith(body);table.hidden=!rows.length;
-  if(f)[...body.querySelectorAll('button')].find(b=>b.dataset.k==f)?.focus()}
-let last=null,timer,busy=false;
+function age(t){const s=Date.now()/1e3-t;for(const[n,u]of[[31536000,'year'],[2592000,'month'],[86400,'day'],[3600,'hour'],[60,'minute']])if(s>=n){const k=Math.floor(s/n);return k+' '+u+(k>1?'s':'')+' ago'}return'Just now'}
+// Splits a command into words like a shell does. Returns null if a quote or a backslash is left open.
+function words(s){
+  const out=[];let w=null,q='';
+  for(let i=0;i<s.length;i++){
+    const c=s[i];
+    if(q){if(c==q)q='';else w+=q=='"'&&c=='\\'&&/["\\$`]/.test(s[i+1]||'')?s[++i]:c}
+    else if(c=='"'||c=="'"){q=c;w??=''}
+    else if(c=='\\'){if(++i==s.length)return null;w=(w??'')+s[i]}
+    else if(/\s/.test(c)){if(w!=null)out.push(w);w=null}
+    else w=(w??'')+c}
+  if(w!=null)out.push(w);return q?null:out}
+
+// Rows stay in the page and are updated in place. make(item) returns {tr, paint(item)}.
+const rows={ct:new Map,it:new Map};
+function sync(id,items,key,make){
+  const table=$(id),body=table.tBodies[0],have=rows[id],keys=new Set(items.map(key)),focus=document.activeElement;
+  for(const b of body.querySelectorAll('.loading'))b.remove();
+  let lost=-1;
+  for(const[k,r]of have)if(!keys.has(k)){if(r.tr.contains(focus))lost=r.tr.sectionRowIndex;r.tr.remove();have.delete(k)}
+  let at=body.firstElementChild;
+  for(const i of items){
+    const k=key(i);let r=have.get(k);if(!r)have.set(k,r=make(i));
+    r.paint(i);
+    // A row that moved down is taken out of the way, so that the rows below it need not move.
+    if(at&&at!=r.tr&&at.nextElementSibling==r.tr){body.append(at);at=r.tr}
+    if(at==r.tr)at=at.nextElementSibling;else body.insertBefore(r.tr,at)}
+  table.hidden=!items.length;table.removeAttribute('aria-busy');
+  if(lost>=0)(body.rows[Math.min(lost,body.rows.length-1)]?.querySelector('button')||table.closest('section').querySelector('h1')).focus();
+  else if(focus!=document.activeElement&&body.contains(focus))focus.focus({preventScroll:true})}
+for(const id in rows)for(let n=0;n<3;n++){const tr=$(id).tBodies[0].insertRow();tr.className='loading';for(const _ of $(id).rows[0].cells)tr.insertCell().append(el('i','bone'))}
+
+// The engine keeps no history, so this page does, and only while it is open: up to 60 samples per
+// container. A sample is {t, c: CPU percent or null, m: memory, b: true if the line must break before it}.
+const SPAN=120000,SVG='http://www.w3.org/2000/svg',hist=new Map(),total={s:[]},engine={s:[]};
+let last=NaN,cut=true;
+function keep(h,x){h.s.push(x);if(h.s.length>60)h.s.shift()}
+function sample(){
+  const t=stats.now,dt=t-last;
+  // A refresh right after an action comes too soon to measure CPU: one tick would look like a spike.
+  if(!cut&&dt>=0&&dt<1000)return;
+  // The clock only goes back when the computer restarted.
+  if(dt<0){hist.clear();total.s=[];engine.s=[]}
+  const gap=cut||!(dt<10000);cut=false;last=t;
+  let c=null,m=0,live=0;
+  for(const x of containers){
+    const now=stats.list[x.Id];let h=hist.get(x.Id);if(!h)hist.set(x.Id,h={s:[]});
+    if(x.State!='running'||!now){h.cpu=h.known=null;continue}
+    // An uptime that did not grow with the clock shows a restart that CPU time alone can hide.
+    // It is in whole seconds at first and in minutes later, so allow for the rounding.
+    const up=+/^Up (\d+) second/.exec(x.Status)?.[1],b=gap||h.cpu==null||up<h.up+dt/1000-2.2;
+    h.up=up>=0?up:Infinity;
+    // CPU time also drops when a process inside ends. The use is then unknown, not zero.
+    const p=b||now.cpu<h.cpu?null:(now.cpu-h.cpu)*1000/dt;
+    h.cpu=now.cpu;if(p!=null){h.known=p;c+=p}
+    live++;m+=now.mem;keep(h,{t,c:p,m:now.mem,b})}
+  for(const id of hist.keys())if(!containers.some(x=>x.Id==id))hist.delete(id);
+  keep(total,{t,c:live||gap?c:0,m,b:gap});keep(engine,{t,m:stats.engine,b:gap})}
+const pct=n=>n==null?'–':n.toFixed(1)+'%';
+const peak=(h,k)=>Math.max(0,...h.s.filter(x=>x.t>last-SPAN).map(x=>x[k]??0));
+// The top of a scale: the next round number, so that it changes rarely.
+const cpu_top=n=>[10,25,50].find(t=>n<=t)||Math.ceil(n/100)*100;
+const mem_top=n=>{let t=1e7;for(let i=0;n>t;i++)t*=i%3==1?2.5:2;return t};
+
+const hair=line('hair'),ring=line('ring'),dot=line('dot'),marks=[hair,ring,dot];let over;
+function line(cls){const p=document.createElementNS(SVG,'path');p.setAttribute('class',cls);return p}
+function spark(what,k,say){
+  const s=document.createElementNS(SVG,'svg'),area=line('area'),l=line('');
+  s.setAttribute('class','spark');s.setAttribute('viewBox','0 0 100 100');s.setAttribute('preserveAspectRatio','none');s.setAttribute('role','img');
+  const base=line('base');base.setAttribute('d','M0 100H100');s.append(base,area,l);
+  s.draw=(h,top)=>{
+    const from=last-SPAN,pts=h.s.filter(x=>x.t>=from);let d='',a='',end='',open=false;
+    s.pts=pts.filter(x=>x[k]!=null).map(x=>({x:(x.t-from)/SPAN*100,y:100-x[k]/top*100,text:say(x[k]),t:x.t}));
+    let i=0;
+    for(const x of pts){
+      if(x[k]==null){open=false;continue}
+      const p=s.pts[i++],X=p.x.toFixed(2),at=X+' '+p.y.toFixed(1);
+      if(x.b||!open){a+=end+'M'+X+' 100L'+at;d+='M'+at+'h0'}else{a+='L'+at;d+='L'+at;p.joined=true}
+      open=true;end='V100Z'}
+    l.setAttribute('d',d);area.setAttribute('d',a+end);
+    const v=pts.at(-1)?.[k];
+    s.setAttribute('aria-label',what+' history: '+(v==null?'nothing measured now':'now '+say(v))+(s.pts.length?', highest '+say(peak(h,k)):''));
+    if(over?.s==s)point()};
+  return s}
+function point(){
+  const{s,x}=over,r=s.getBoundingClientRect(),at=(x-r.left)/r.width*100;
+  if(!s.isConnected||!r.width||!s.pts?.length)return unpoint();
+  let p=s.pts[0];for(const q of s.pts)if(Math.abs(q.x-at)<Math.abs(p.x-at))p=q;
+  const none=Math.abs(p.x-at)>2.6&&!s.pts.find(q=>q.x>at)?.joined,X=none?Math.min(100,Math.max(0,at)):p.x,tip=$('tip');
+  hair.setAttribute('d','M'+X+' 0V100');for(const m of[ring,dot])m.setAttribute('d',none?'':'M'+p.x+' '+p.y+'h0');
+  if(hair.parentNode!=s)s.append(...marks);
+  const ago=Math.round((last-(none?last-SPAN+X/100*SPAN:p.t))/1000);
+  put(tip.firstChild,none?'Not measured':p.text);put(tip.lastChild,ago?ago+' s ago':'now');
+  tip.hidden=false;const w=tip.offsetWidth/2+8;
+  tip.style.left=Math.min(innerWidth-w,Math.max(w,r.left+X/100*r.width))+'px';tip.style.top=r.top-8+'px'}
+function unpoint(){over=null;$('tip').hidden=true;for(const m of marks)m.remove()}
+for(const n of['pointermove','pointerdown'])document.addEventListener(n,e=>{const s=e.target.closest?.('.spark');if(s){over={s,x:e.clientX};point()}else if(over)unpoint()});
+document.documentElement.addEventListener('pointerleave',()=>over&&unpoint());addEventListener('scroll',()=>over&&unpoint(),true);
+
+const tiles={cpu:spark('Container CPU','c',pct),mem:spark('Container memory','m',size),eng:spark('Engine memory','m',size)};
+for(const n in tiles)$('f-'+n).after(tiles[n]);
+function paint_tiles(){
+  const run=containers.filter(c=>c.State=='running').length,stopped=containers.length-run;
+  put($('f-run'),run+'');put($('f-stop'),stopped+' stopped');
+  put($('c-all'),containers.length+'');put($('c-running'),run+'');put($('c-stopped'),stopped+'');
+  const m=containers.reduce((a,c)=>a+(stats.list[c.Id]?.mem||0),0),pc=peak(total,'c'),pm=peak(total,'m');
+  put($('f-cpu'),pct(total.s.at(-1)?.c));put($('f-mem'),size(m));put($('f-eng'),size(stats.engine));
+  put($('p-mem'),'Highest '+size(Math.max(m,pm)));
+  tiles.cpu.draw(total,cpu_top(pc));tiles.mem.draw(total,mem_top(pm));tiles.eng.draw(engine,mem_top(peak(engine,'m')))}
+
+// Search and order of both tables. `up` names the columns that start in ascending order.
+let only='all',tops={cpu:10,mem:1e7};
+const names=new Intl.Collator('en',{numeric:true}),failed=c=>/^Exited \((?!0\)|137\)|143\))/.test(c.Status);
+// 137 and 143 are how a program ends when it is told to stop.
+const lists={
+  ct:{q:'q',held:'held',by:'status',dir:1,order:[],up:/name|status/,key:c=>c.Id,
+    text:c=>[c.Names[0].slice(1),c.Image,...c.Ports.map(p=>p.PublicPort+':'+p.PrivatePort)],
+    sorts:{
+      name:c=>c.Names[0],
+      status:c=>c.State=='running'?0:failed(c)?1:c.State=='created'?3:2,
+      cpu:c=>{const k=hist.get(c.Id)?.known;return k==null?null:Math.round(k*10)},
+      // As coarse as what is shown, so that rows showing the same number do not trade places.
+      mem:c=>{const m=stats.list[c.Id]?.mem;return m==null?null:+m.toPrecision(String(Math.round(m)).length%3?2:3)},
+      created:c=>c.Created}},
+  it:{q:'iq',held:'iheld',by:'name',dir:1,order:[],up:/name|tag/,key:i=>image_key(i),
+    text:i=>[i.RepoTags[0]||'untagged',i.Id],
+    sorts:{name:i=>split_ref(i)[0]||null,tag:i=>split_ref(i)[1]||null,created:i=>i.Created||null,size:i=>i.Size,used:i=>users(i).length}}};
+function compare(l,a,b){
+  const x=l.sorts[l.by](a),y=l.sorts[l.by](b);
+  // What has no value, such as the CPU of a stopped container, comes last either way.
+  if((x==null)!=(y==null))return x==null?1:-1;
+  return(x==null?0:typeof x=='string'?names.compare(x,y):x-y)*l.dir||b.Created-a.Created||(l.key(a)<l.key(b)?-1:1)}
+function chosen(id,all){
+  const l=lists[id],terms=$(l.q).value.toLowerCase().split(/\s+/).filter(Boolean);
+  const list=all.filter(i=>{const text=l.text(i).join('\n').toLowerCase();return terms.every(t=>text.includes(t))}).sort((a,b)=>compare(l,a,b));
+  // A row must not move away under the pointer or the keyboard, so the order waits until they leave.
+  const b=$(id).tBodies[0],hold=b.matches(':has(:focus-visible)')||matchMedia('(hover:hover)').matches&&b.matches(':hover');
+  const want=list.map(l.key).join();
+  if(hold){const at=new Map(l.order.map((k,i)=>[k,i]));list.sort((a,b)=>(at.get(l.key(a))??1e9)-(at.get(l.key(b))??1e9))}
+  l.order=list.map(l.key);$(l.held).hidden=l.order.join()==want;
+  return list}
+function filtered(id){paint();const n=lists[id].order.length,w=id=='ct'?' container':' image';tell(n?n+w+(n==1?'':'s')+' shown':'Nothing matches')}
+$('q').oninput=()=>containers&&filtered('ct');$('iq').oninput=()=>images&&filtered('it');
+for(const r of document.getElementsByName('only'))r.onchange=()=>{only=r.value;filtered('ct')};
+$('clear').onclick=()=>{$('q').value='';only='all';document.getElementsByName('only')[0].checked=true;filtered('ct');$('q').focus()};
+$('iclear').onclick=()=>{$('iq').value='';filtered('it');$('iq').focus()};
+for(const id in lists){
+  const l=lists[id],all=document.querySelectorAll('#'+id+' [data-sort]');
+  const heads=()=>{for(const th of all)if(th.dataset.sort==l.by)th.setAttribute('aria-sort',l.dir>0?'ascending':'descending');else th.removeAttribute('aria-sort')};
+  for(const th of all){
+    const k=th.dataset.sort,b=el('button','sort',th.textContent,icon('up'));
+    b.onclick=()=>{if(l.by==k)l.dir=-l.dir;else{l.by=k;l.dir=l.up.test(k)?1:-1}heads();if(containers)paint()};
+    th.replaceChildren(b);if(k=='cpu'||k=='mem')th.append(el('small'))}
+  heads()}
+
+// What is being done to a container or image right now, by row key.
+const doing=new Map();
+async function act(key,verb,done,fn){
+  if(doing.has(key))return;
+  doing.set(key,verb);paint();
+  try{await fn();toast('good',done)}catch(e){toast('bad',e.message)}
+  doing.delete(key);refresh()}
+function button(cls,on){const b=el('button',cls);b.onclick=()=>{if(b.getAttribute('aria-disabled')!='true')on()};return b}
+function face(b,ic,label,what,text,busy){
+  const k=ic+label+text;if(b.dataset.k!=k){b.dataset.k=k;b.replaceChildren(...(ic?[icon(ic)]:[]),...(text?[text]:[]))}
+  b.title=label;b.setAttribute('aria-label',label+' '+what);b.setAttribute('aria-disabled',!!busy)}
+// The first press turns Remove into Confirm for a few seconds, the second one removes.
+// A double click counts as one press.
+const armed=new Map();
+const is_armed=k=>Date.now()-(armed.get(k)||0)<6000;
+function sure(k,name){
+  if(is_armed(k)){if(Date.now()-armed.get(k)<500)return false;armed.delete(k);return true}
+  armed.set(k,Date.now());tell('Press again to remove '+name);paint();setTimeout(paint,6100);return false}
+function bin(b,k,name,busy,text){const a=is_armed(k);b.classList.toggle('armed',a);face(b,a?'':'trash',a?'Confirm removing':'Remove',name,a?'Confirm':text?'Remove':'',busy)}
+
+// The status badge, the action buttons and the port links are the same in a row and in the panel.
+function badge(){
+  const tag=el('span'),b=el('span','badge',el('i'),tag);
+  b.draw=(c,busy,gone)=>{
+    const on=c.State=='running',x=/^Exited \((\d+)\)/.exec(c.Status);
+    b.dataset.s=gone?'':busy?'busy':on?'on':failed(c)?'bad':'';
+    put(tag,gone?'Removed':busy?busy+'…':on?'Running':x?'Exited ('+x[1]+')':'Created')};
+  return b}
+function controls(id,name,text){
+  const u='/containers/'+id,cls=text?'small':'icon',word=w=>text?w:'';let on;
+  const flip=button(cls,()=>on?act(id,'Stopping','Stopped '+name,()=>call('POST',u+'/stop?t=5')):act(id,'Starting','Started '+name,()=>call('POST',u+'/start')));
+  const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart?t=5')));
+  const del=button(cls+' danger',()=>{if(sure(id,name))act(id,'Removing','Removed '+name,async()=>{await call('DELETE',u);if(shown==id)close_panel()})});
+  return{all:[flip,again,del],paint(c,busy){
+    on=c.State=='running';const f=document.activeElement,w=on?'Stop':'Start';
+    face(flip,on?'stop':'play',w,name,word(w),busy);face(again,'restart','Restart',name,word('Restart'),busy);again.hidden=!on;
+    bin(del,id,name,busy,text);del.hidden=on;
+    if(f==again&&!on||f==del&&on)flip.focus()}}}
+function ports(e,list){
+  const k=list.map(p=>[p.IP,p.PublicPort,p.PrivatePort].join()).join(' ');if(e.dataset.k==k)return;e.dataset.k=k;
+  e.replaceChildren(...list.map(p=>{
+    const a=el('a','',p.PublicPort+' → '+p.PrivatePort);a.href='http://'+(p.IP=='0.0.0.0'?'localhost':p.IP)+':'+p.PublicPort;a.target='_blank';a.rel='noreferrer';return a}));
+  if(!k)e.append(el('span','dim','–'))}
+
+// The whole row opens the panel, except while text is being selected.
+function opens(tr,to,where){tr.onclick=e=>{
+  // Not closest(): a pressed button may have changed its icon by now, which takes the target out of the page.
+  const on=e.composedPath().find(n=>/^(A|BUTTON)$/.test(n.tagName));
+  if(on?on!=to||e.ctrlKey||e.metaKey||e.shiftKey:getSelection()+'')return;
+  e.preventDefault();location.hash=where()}}
+// The label is shown when the row is a card. The roles matter there too, as the layout is no longer a table's.
+const cells=tr=>(tr.setAttribute('role','row'),(cls,label)=>{const td=el('td',cls);td.setAttribute('role','cell');if(label)td.dataset.label=label;tr.append(td);return td});
+function container_row(c){
+  const id=c.Id,name=c.Names[0].slice(1),tr=el('tr'),to=el('a','',name);
+  const cell=cells(tr);
+  const nm=cell('name'),st=cell(),pt=cell('ports','Ports'),cp=cell('num','CPU'),mm=cell('num','Memory'),cr=cell('','Created'),ac=cell('acts');
+  const mark=badge(),since=el('small');st.append(mark,since);
+  const cpu=el('span','','–'),mem=el('span','','–'),cs=spark('CPU of '+name,'c',pct),ms=spark('Memory of '+name,'m',size);
+  cp.append(el('div','meter',cs,cpu));mm.append(el('div','meter',ms,mem));
+  const log=button('icon',()=>location.hash=address(id,'logs')),does=controls(id,name);
+  ac.append(log,...does.all);to.href=address(id);
+  nm.append(to,el('small','',c.Image));nm.title=name+'\n'+c.Image;cr.title=new Date(c.Created*1000).toLocaleString();face(log,'lines','Logs of',name,'');
+  // An open panel keeps its tab.
+  opens(tr,to,()=>address(id,shown&&tab));
+  return{tr,paint(c){
+    const on=c.State=='running',s=stats.list[id],h=hist.get(id)||{s:[]},busy=doing.get(id);
+    mark.draw(c,busy);tr.classList.toggle('open',id==shown);id==shown?to.setAttribute('aria-current','true'):to.removeAttribute('aria-current');
+    put(since,on?'for '+c.Status.replace(/^Up /,''):c.State=='created'?'Never started':c.Status.replace(/^.*?\) /,''));put(cr,age(c.Created));
+    ports(pt,c.Ports);
+    put(cpu,on?pct(h.s.at(-1)?.c):'–');put(mem,on&&s?size(s.mem):'–');
+    cs.draw(h,tops.cpu);ms.draw(h,tops.mem);does.paint(c,busy)}}}
+
+const image_key=i=>(i.RepoTags[0]||'')+' '+i.Id,image_ref=i=>i.RepoTags[0]||i.Id,short=i=>i.Id.slice(7,19);
+const image_name=i=>i.RepoTags[0]||'untagged image '+short(i),image_address=i=>'#images/'+encodeURIComponent(image_ref(i));
+// The name and the tag of an image. A name can hold a port, as in localhost:5000/app:1.
+const split_ref=i=>/^(.*?)[:@](sha256:\w+|[^:\/@]+)$/.exec(i.RepoTags[0]||'')?.slice(1)||[i.RepoTags[0]||'',''];
+const users=i=>containers.filter(c=>c.ImageID==i.Id),twin=i=>!i.RepoTags[0]&&images.some(o=>o.Id==i.Id&&o.RepoTags[0]);
+// Why an image cannot be removed now, or ''.
+function kept(i){
+  const u=users(i).map(c=>c.Names[0].slice(1)),n=u.length;
+  if(n)return'In use by '+(n>3?n+' containers':u.join(', '))+'. Remove '+(n>1?'those containers':'that container')+' first.';
+  // The engine looks images up by ID here, and would take the tagged one.
+  return twin(i)?'A tagged image has the same ID. Use “Clean up untagged” to remove only this one.':''}
+function image_controls(i,text){
+  const k=image_key(i),n=image_name(i),cls=text?'small':'icon';let why='';
+  const run=button('small quiet',()=>open_run(image_ref(i)));
+  const del=button(cls+' danger',()=>{if(sure(k,n))act(k,'Removing','Removed '+n,async()=>{await call('DELETE','/images/'+image_ref(i));if(pic==image_ref(i))close_panel()})}),go=del.onclick;
+  // It stays clickable, to give the reason on screens without a pointer.
+  del.onclick=()=>why?toast('warn',n+': '+why):go();
+  return{all:[run,del],paint(){
+    const busy=doing.has(k);why=busy?'':kept(i);if(why)armed.delete(k);
+    face(run,'play','Run',n,'Run',busy);bin(del,k,n,busy,text);
+    if(why){del.title=why;del.setAttribute('aria-label','Remove '+n+'. '+why);del.setAttribute('aria-disabled',true)}}}}
+function used_by(e,i,most){
+  const u=users(i),k=u.map(c=>c.Id+c.Names[0]).join();if(e.dataset.k==k)return;e.dataset.k=k;
+  e.title=most&&u.length?u.map(c=>c.Names[0].slice(1)).join('\n'):'';
+  e.replaceChildren(...u.slice(0,most||1e9).map(c=>{const a=el('a','',c.Names[0].slice(1));a.href=address(c.Id);return[a,' ']}).flat());
+  if(most&&u.length>most)e.append(el('span','dim','+'+(u.length-most)));if(!k)e.append(el('span','dim','–'))}
+function image_row(i){
+  const[repo,tag]=split_ref(i),tr=el('tr'),to=el('a','',repo||'Untagged'),cell=cells(tr);
+  const nm=cell(repo?'name':'name dim'),tg=cell('','Tag'),id=cell('dim','ID'),cr=cell('','Created'),sz=cell('','Size'),us=cell('uses','Used by'),ac=cell('acts'),does=image_controls(i);
+  to.href=image_address(i);nm.append(to);nm.title=repo;
+  tg.append(tag?el('code','',tag.replace(/^sha256:(.{12}).*/,'@$1')):el('span','dim','–'));tg.title=tag;
+  id.append(el('code','',short(i)),copier('the full ID',()=>i.Id));
+  cr.title=i.Created?new Date(i.Created*1000).toLocaleString():'The image does not say';
+  ac.append(...does.all);opens(tr,to,()=>image_address(i));
+  return{tr,ref:image_ref(i),paint(i){
+    const on=pic==image_ref(i);tr.classList.toggle('open',on);on?to.setAttribute('aria-current','true'):to.removeAttribute('aria-current');
+    put(cr,i.Created?age(i.Created):'–');put(sz,size(i.Size));used_by(us,i,2);does.paint()}}}
+
+// Pruning takes the untagged images that no container uses.
+const loose=()=>images.filter(i=>!i.RepoTags[0]&&!users(i).length);
+$('cu').onclick=()=>{
+  const l=loose();if(!l.length)return toast('warn','Every untagged image is used by a container.');
+  put($('cm'),(l.length==1?'This image has':'These '+l.length+' images have')+' no name, and no container uses '+(l.length==1?'it':'them')+'. They are left over from builds without a tag.');
+  $('cl').replaceChildren(...l.map(i=>el('li','',el('code','',short(i)),' · '+size(i.Size)+(i.Created?' · '+age(i.Created):''))));
+  $('cw').textContent='';$('cd').showModal()};
+$('cg').onclick=async()=>{
+  const b=$('cg');if(b.disabled)return;b.disabled=true;$('cw').textContent='';
+  try{const n=(await(await call('POST','/images/prune')).json()).ImagesDeleted.length;$('cd').close();toast('good','Removed '+n+' untagged image'+(n==1?'':'s'))}
+  catch(e){$('cw').textContent=e.message}
+  b.disabled=false;refresh()};
+
+let containers,images,stats,off=false;
+function paint(){
+  if(!containers)return;
+  // Every row has the same scale, given in the column heading, so that lines can be compared.
+  let c=0,m=0;for(const h of hist.values()){c=Math.max(c,peak(h,'c'));m=Math.max(m,peak(h,'m'))}
+  tops={cpu:cpu_top(c),mem:mem_top(m)};
+  put(document.querySelector('[data-sort=cpu] small'),'0–'+tops.cpu+'%');put(document.querySelector('[data-sort=mem] small'),'0–'+size(tops.mem));
+  paint_tiles();
+  const list=chosen('ct',containers.filter(c=>only=='all'||(only=='running')==(c.State=='running'))),any=containers.length>0,none=any&&!list.length;
+  $('tools').hidden=!any;$('ct').nextElementSibling.hidden=any;$('none').hidden=!none;
+  if(none){const q=$('q').value.trim();put($('none').querySelector('p'),'No '+(only=='all'?'':only+' ')+'container'+(q?' has a name, image or port with “'+q+'”.':' right now.'))}
+  sync('ct',list,c=>c.Id,container_row);
+  if(over&&!over.s.isConnected)unpoint();
+  paint_panel();
+  const shows=chosen('it',images),some=images.length>0,odd=images.filter(i=>!i.RepoTags[0]).length,ids=new Map(images.map(i=>[i.Id,i.Size]));
+  $('itools').hidden=$('inote').hidden=!some;$('it').nextElementSibling.hidden=some;$('inone').hidden=!some||shows.length>0;
+  if(some&&!shows.length)put($('inone').querySelector('p'),'No image has a name, tag or ID with “'+$('iq').value.trim()+'”.');
+  put($('isum'),(ids.size>1?'About ':'')+size([...ids.values()].reduce((a,n)=>a+n,0))+' in total');$('inote').lastChild.hidden=ids.size<2;
+  $('cu').hidden=!odd;put($('cu'),'Clean up untagged ('+loose().length+')');$('cu').setAttribute('aria-disabled',!loose().length);
+  sync('it',shows,image_key,image_row);paint_picture();if($('rd').open)audit()}
+function state(s,text,problem){
+  $('conn').dataset.s=s;put($('conn').lastChild,text);$('conn').title=text;
+  const p=$('banner').querySelector('p');if(p.textContent!=(problem||''))p.textContent=problem||'';
+  $('banner').hidden=!problem;off=!!problem&&!containers;$('off').hidden=!off;
+  document.querySelector('main').classList.toggle('stale',!!problem);route()}
+for(const t of document.querySelectorAll('table')){t.setAttribute('role','table');for(const g of t.querySelectorAll('thead,tbody'))g.setAttribute('role','rowgroup');t.rows[0].setAttribute('role','row');for(const h of t.rows[0].cells)h.setAttribute('role','columnheader')}
+let timer,busy=false,more=false,list_at=0;
 async function refresh(){
-  if(busy)return;busy=true;clearTimeout(timer);
+  if(busy){more=true;return}
+  busy=true;more=false;clearTimeout(timer);let wait=2000;
+  const at=performance.now(),id=shown;
   try{
     const[cs,is,st]=await Promise.all([get('/containers/json?all=1'),get('/images/json'),get('/capillary/stats')]);
-    const run=cs.filter(c=>c.State=='running');
-    $('f-run').textContent=run.length;$('f-eng').textContent=size(st.engine);
-    $('f-mem').textContent=size(run.reduce((a,c)=>a+(st.list[c.Id]?.mem||0),0));
-    cs.sort((a,b)=>(b.State=='running')-(a.State=='running')||b.Created-a.Created);
-    fill($('ct'),cs,(tr,c)=>{
-      const name=c.Names[0].slice(1),on=c.State=='running',s=st.list[c.Id],o=last?.list[c.Id],u='/containers/'+c.Id;
-      cell(tr,name,'name');cell(tr,c.Image,'wide',c.Image);cell(tr,doing.has(name)?'Working…':(on?'● ':'○ ')+c.Status,on?'up':'dim');
-      const pt=cell(tr,c.Ports.length?'':'–',c.Ports.length?'':'dim');
-      c.Ports.forEach((p,i)=>{const a=document.createElement('a');a.href='http://'+(p.IP=='0.0.0.0'?'localhost':p.IP)+':'+p.PublicPort;a.target='_blank';a.rel='noreferrer';a.textContent=p.PublicPort+' → '+p.PrivatePort;if(i)pt.append(', ');pt.append(a)});
-      cell(tr,on&&s&&o&&st.now>last.now?Math.max(0,(s.cpu-o.cpu)*1000/(st.now-last.now)).toFixed(1)+'%':'–','num');
-      cell(tr,on&&s?size(s.mem):'–','num');const td=cell(tr,'','acts');
-      act(td,'Logs',name,()=>{logs(c.Id,name)});
-      if(on){act(td,'Restart',name,()=>call('POST',u+'/restart?t=5'));act(td,'Stop',name,()=>call('POST',u+'/stop?t=5'))}
-      else{act(td,'Start',name,()=>call('POST',u+'/start'));act(td,rm(name),name,async()=>{if(!sure(name))return;await call('DELETE',u);if(shown==c.Id)hide()})}});
-    $('ce').hidden=cs.length>0;last=st;
-    fill($('it'),is,(tr,i)=>{
-      const n=i.RepoTags[0]||'Untagged',ref=i.RepoTags[0]||i.Id;
-      cell(tr,n,'name');cell(tr,i.Id.slice(7,19),'dim');cell(tr,i.Created?new Date(i.Created*1000).toLocaleDateString():'–');cell(tr,size(i.Size),'num');
-      const td=cell(tr,'','acts');
-      act(td,'Run',n,()=>{open_run(ref)});act(td,rm(n),n,async()=>{if(sure(n))await call('DELETE','/images/'+ref)})});
-    $('ie').hidden=is.length>0;
-    $('known').replaceChildren(...is.filter(i=>i.RepoTags[0]).map(i=>new Option(i.RepoTags[0])));
-    if(failed){failed=false;note('')}
-  }catch(e){failed=true;note(e.status==401?'This page needs the full link, including the token, that Capillary prints when it starts.':e.message)}
-  busy=false;if(!document.hidden)timer=setTimeout(refresh,failed?5000:2000)}
-let failed=false;
-// The first press turns Remove into Confirm for a few seconds, the second one removes.
-const armed=new Map();
-function sure(name){if(Date.now()-(armed.get(name)||0)<6000){armed.delete(name);return true}
-  armed.set(name,Date.now());setTimeout(refresh,6100);return false}
-const rm=name=>Date.now()-(armed.get(name)||0)<6000?'Confirm':'Remove';
-document.addEventListener('visibilitychange',()=>document.hidden?clearTimeout(timer):refresh());
+    // Not along with the others: the browser would keep a connection for it, and so an engine process.
+    const then=performance.now(),one=id&&await get('/containers/'+id+'/json').catch(()=>null);
+    if(one&&id==shown){info=one;info_at=then}list_at=at;
+    const tags=is.map(i=>i.RepoTags[0]).filter(Boolean).sort();
+    containers=cs;stats=st;sample();
+    images=is;
+    put($('n-containers'),cs.length+'');put($('n-images'),is.length+'');
+    if($('known').dataset.k!=tags.join()){$('known').dataset.k=tags.join();$('known').replaceChildren(...tags.map(t=>new Option(t)))}
+    if($('conn').dataset.s=='retry')tell('Connected again');paint();state('on','Connected')
+  }catch(e){
+    cut=true;
+    // Only a new link can fix a wrong token, so there is no point in asking again.
+    if(e.status==401){wait=0;state('token','Wrong token','This page needs the full link, including the token, that Capillary prints when it starts.')}
+    else{wait=5000;state('retry','Reconnecting…',e.message+(containers?' What you see below is from before.':''))}}
+  busy=false;
+  if(more)refresh();else if(wait&&!document.hidden)timer=setTimeout(refresh,wait)}
+$('banner').lastChild.onclick=refresh;
+document.addEventListener('visibilitychange',()=>{cut=true;document.hidden?clearTimeout(timer):refresh()});
 
-let shown='',stopper;
-function hide(){stopper?.abort();shown='';$('logs').hidden=true}
-$('lc').onclick=hide;
-async function logs(id,name){
-  hide();shown=id;const me=stopper=new AbortController(),pre=$('lp');
-  $('logs').hidden=false;$('hl').textContent='Logs of '+name;pre.textContent='';$('logs').scrollIntoView({block:'nearest'});
+// The panel with one container's details. Its address is #containers/<id>, with /logs for the logs.
+// `seen` is what the list last said about it, `info` the answer of inspect, asked for at `info_at`.
+let shown='',tab='info',seen,info,info_at=0,opened=0,reveal=false,does;
+const mark=badge(),narrow=matchMedia('(max-width:820px)');
+const address=(id,t)=>'#containers/'+id+(t=='logs'?'/logs':'');
+const close_panel=()=>location.hash=pic?'images':'containers';
+// On a narrow window the panel covers everything, so nothing behind it may take the focus.
+const cover=()=>{
+  for(const e of document.querySelectorAll('header,main'))e.inert=!!(shown||pic)&&narrow.matches;
+  for(const p of['panel','ip'])narrow.matches?$(p).setAttribute('aria-modal',true):$(p).removeAttribute('aria-modal')};
+narrow.onchange=cover;$('pn').after(mark);$('pc').onclick=$('ic').onclick=close_panel;
+addEventListener('keydown',e=>{if(e.key=='Escape'&&(shown||pic)&&!e.isComposing&&!document.querySelector('dialog[open]')&&!(e.target.type=='search'&&e.target.value))close_panel()});
+
+// One-key shortcuts. Never while typing, with a modifier held, or behind a dialog.
+// They can be switched off, as they get in the way of speech input.
+$('ko').checked=localStorage.getItem('keys')!='off';$('ko').onchange=()=>localStorage.setItem('keys',$('ko').checked?'on':'off');
+$('hk').onclick=()=>$('kd').showModal();
+for(const b of document.querySelectorAll('.shut'))b.onclick=()=>b.closest('dialog').close();
+addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||e.repeat||e.isComposing||e.defaultPrevented||!$('ko').checked||document.querySelector('dialog[open]')
+    ||e.target.closest?.('select,textarea,input:not([type=checkbox],[type=radio])'))return;
+  const search=()=>{
+    const f=shown&&tab=='logs'?$('lq'):$('v-images').hidden?$('q'):$('iq');
+    if(f.checkVisibility()&&!f.closest('[inert]')){f.focus();f.select()}};
+  const on={'/':search,n:()=>open_run(),'?':()=>$('kd').showModal()}[e.key];
+  if(on){e.preventDefault();on()}});
+
+function panel(id,t){
+  t=t=='logs'?t:'info';const was=shown,fresh=id!=was;if(!fresh&&t==tab)return;
+  if(fresh){
+    log_stop();shown=id;seen=info=does=null;reveal=false;opened=performance.now();
+    $('env').replaceChildren();$('env').k='';$('pa').replaceChildren();$('panel').hidden=!id;cover()}
+  tab=t;
+  for(const n of['info','logs']){const b=$('t-'+n),on=n==t;b.setAttribute('aria-selected',on);b.tabIndex=on?0:-1;$('p-'+n).hidden=!on}
+  if(id&&t=='logs'){if(log)settle();else log_open()}
+  if(fresh&&id){$('p-info').scrollTop=0;$('pn').focus()}
+  if(containers)paint();else paint_panel();
+  if(fresh&&id&&containers)refresh();
+  if(fresh&&!id)(rows.ct.get(was)?.tr.querySelector('a')||$('hc')).focus()}
+for(const[t,o]of[['info','logs'],['logs','info']]){const b=$('t-'+t);
+  b.onclick=()=>{history.replaceState(null,'',address(shown,t));route()};
+  b.onkeydown=e=>{if(/^Arrow(Left|Right)$/.test(e.key)){$('t-'+o).focus();$('t-'+o).click()}}}
+
+function copier(what,text){
+  const show=ic=>face(b,ic,ic=='copy'?'Copy':'Copied',what,'');
+  const b=button('icon',async()=>{try{await navigator.clipboard.writeText(text());show('check');tell('Copied '+what);setTimeout(show,1500,'copy')}catch{toast('bad','The browser did not allow copying')}});
+  show('copy');return b}
+function chart(name,k,say,top){
+  const now=el('b'),most=el('small'),s=spark(name,k,say);
+  $('p-info').firstChild.append(el('div','chart',el('p','',name,now),most,s,el('small','',el('span','','2 minutes ago'),el('span','','now'))));
+  return h=>{const t=top(peak(h,k));put(now,say(h.now));put(most,say(t).replace('.0',''));s.draw(h,t)}}
+const charts=[chart('CPU','c',pct,cpu_top),chart('Memory','m',n=>n==null?'–':size(n),mem_top)];
+function sheet(dl,list,id){
+  const f={};
+  for(const n of list){
+    const v=f[n]=el('span',/^(Comm|Entry)/.test(n)?'code':''),dd=el('dd','',v);
+    if(/^(ID|Command|Entrypoint|IP address)$/.test(n))dd.append(copier(n,()=>n=='ID'?id():v.textContent));
+    dl.append(el('dt','',n),dd)}
+  return f}
+const fact=(e,v)=>{put(e,v||'–');const b=e.nextSibling;if(b)b.hidden=!v};
+const facts=sheet($('facts'),['Image','ID','Command','Created','Started','Finished','Exit code','IP address','Ports','Network','Working directory','User'],()=>shown);
+$('rv').onclick=()=>{reveal=!reveal;paint_panel()};
+function pairs(dl,list,hide){
+  const k=JSON.stringify([list,hide]);if(dl.k==k)return;dl.k=k;
+  dl.replaceChildren(...list.flatMap(([n,v])=>[el('dt','',n),el('dd',hide?'dim':'',hide?'••••••••':v)]));if(!list.length)dl.append(el('dd','dim','None'))}
+const quote=a=>/^[\w@%+:,.\/-][\w@%+=:,.\/-]*$/.test(a)?a:"'"+a.replace(/'/g,"'\\''")+"'";
+const EXITS={126:'the command could not be run',127:'the command was not found',137:'killed',139:'crashed',143:'told to stop'};
+function when(t){const d=new Date(t);return d.toLocaleString()+' ('+age(d/1000).replace('Just','just')+')'}
+function paint_panel(){
+  if(!shown)return;
+  const c=containers?.find(c=>c.Id==shown),gone=!c&&list_at>=opened;if(c)seen=c;
+  const s=seen,name=s?.Names[0].slice(1),missing=gone&&!s;
+  put($('pn'),name||(gone?'Not found':'Loading…'));mark.hidden=!s;$('px').hidden=!missing;$('pt').hidden=missing;
+  if(missing)for(const n of['info','logs'])$('p-'+n).hidden=true;
+  if(s){
+    const busy=doing.get(shown),h=hist.get(shown)||{s:[]},x=c?.State=='running'&&h.s.at(-1);
+    if(!does){does=controls(shown,name,true);$('pa').append(...does.all)}
+    mark.draw(s,busy,gone);does.paint(s,busy);$('pa').hidden=gone;
+    charts[0]({s:h.s,now:x?.c});charts[1]({s:h.s,now:x?.m})}
+  $('pd').hidden=!info;
+  if(info&&s){
+    const i=info,g=i.Config,t=i.State,n=Object.keys(i.NetworkSettings.Networks)[0],never=t.Status=='created',set=(k,v)=>fact(facts[k],v);
+    set('Image',g.Image);set('ID',i.Id.slice(0,12));set('Command',[i.Path,...i.Args].map(quote).join(' '));
+    set('Created',when(i.Created));set('Started',never?'Never':when(t.StartedAt));set('Finished',never?'':t.Running?gone?'':'Still running':when(t.FinishedAt));
+    set('Exit code',never||t.Running?'':t.ExitCode+(EXITS[t.ExitCode]?' ('+EXITS[t.ExitCode]+')':''));
+    set('IP address',i.NetworkSettings.IPAddress);set('Network',n);set('Working directory',g.WorkingDir||'/');set('User',g.User||'root (default)');
+    // A stopped container has no ports. Say which ones it asks for when it starts.
+    const want=n=='host'||n=='none'?[]:Object.entries(i.HostConfig.PortBindings).flatMap(([k,l])=>l.map(b=>(b.HostPort||'any')+' → '+k.split('/')[0]));
+    if(t.Running||!want.length)ports(facts.Ports,s.Ports);else{facts.Ports.dataset.k='-';facts.Ports.textContent=want.join(', ')+' while it runs'}
+    put($('rv'),reveal?'Hide values':'Show values');$('rv').hidden=!g.Env.length;
+    pairs($('env'),g.Env.map(e=>{const at=e.indexOf('=');return at<0?[e,'']:[e.slice(0,at),e.slice(at+1)]}),!reveal);
+    pairs($('labels'),Object.entries(g.Labels||{}))}
+  if(!log)return;
+  if(gone&&log.ctl){log.ctl.abort();log.ctl=null;log.state='ended'}
+  // Only an answer asked for after the stream ended can say whether the container runs again.
+  // A short run can be over before it is ever seen running, but its times tell.
+  if(!gone&&!log.ctl&&info_at>log.end){
+    const t=info.State,ran=t.StartedAt+t.FinishedAt;
+    if(log.state=='lost'||log.state=='ended'&&(t.Running||(log.ran??ran)!=ran))connect(log);else log.ran=ran}
+  log.gone=gone;log_paint()}
+
+// The panel with one image's details, at #images/<name or ID>. `pic` is what is open, `about` the
+// answer of inspect. An image never changes, but its name can move on to another one.
+let pic='',about,asking='',pic_does;
+const ifacts=sheet($('ifacts'),['Name','Tag','ID','Created','Size','Platform','Entrypoint','Command','Working directory','User','Used by'],()=>about.Id);
+ifacts['Used by'].className='uses';
+function picture(ref){
+  if(ref==pic)return;
+  const was=pic;pic=ref;about=pic_does=null;$('iw').textContent='';$('ia').replaceChildren();$('ip').hidden=!ref;cover();
+  if(containers)paint();else paint_picture();
+  if(ref){$('ii').scrollTop=0;$('in').focus()}
+  else([...rows.it.values()].find(r=>r.ref==was)?.tr.querySelector('a')||$('hi')).focus()}
+async function paint_picture(){
+  if(!pic)return;
+  const i=images?.find(i=>image_ref(i)==pic),ref=pic;
+  put($('in'),i?image_name(i):images?'Not found':'Loading…');$('ix').hidden=!images||!!i;$('ii').hidden=!i;$('ia').hidden=!i;
+  if(!i)return;
+  if(pic_does?.id!=i.Id){pic_does=image_controls(i,true);pic_does.id=i.Id;$('ia').replaceChildren(...pic_does.all)}
+  pic_does.paint();put($('ir'),kept(i));used_by(ifacts['Used by'],i);
+  $('ifacts').hidden=$('ienv').hidden=!about;
+  if(about?.Id==i.Id||asking==i.Id)return;
+  asking=i.Id;
   try{
-    const tty=(await get('/containers/'+id+'/json')).Config.Tty;
-    const rd=(await call('GET','/containers/'+id+'/logs?stdout=1&stderr=1&follow=1&tail=1000',null,me.signal)).body.getReader();
-    const dec=new TextDecoder();let buf=new Uint8Array(0);
+    const a=await get('/images/'+ref+'/json');if(ref!=pic)return;
+    const g=a.Config,[repo,tag]=split_ref(i),set=(k,v)=>fact(ifacts[k],v);about=a;$('iw').textContent='';
+    set('Name',repo||'Untagged');set('Tag',tag);set('ID',a.Id.slice(7,19));set('Created',i.Created?when(a.Created):'');set('Size',size(a.Size));set('Platform',a.Os+'/'+a.Architecture);
+    set('Entrypoint',g.Entrypoint.map(quote).join(' '));set('Command',g.Cmd.map(quote).join(' '));set('Working directory',g.WorkingDir||'/');set('User',g.User||'root (default)');
+    pairs($('ienv'),g.Env.map(e=>{const at=e.indexOf('=');return[e.slice(0,at),e.slice(at+1)]}));$('ifacts').hidden=$('ienv').hidden=false}
+  // The next refresh asks again.
+  catch(e){if(ref==pic)$('iw').textContent='Could not read the details: '+e.message}
+  finally{asking=''}}
+
+// The log viewer. At most one stream is open, because each holds one engine process.
+// `log` keeps the lines, and flush() brings the page up to date with them a few times a second.
+// A line is {parts: [[text, style]], n: length, err, join: continues the line above, gone: dropped}.
+const KEEP=5000,ROOM=2e6,WIDE=20000;
+let log=null,find=null,spot=null;
+function log_open(){
+  log={id:shown,lines:[],size:0,dirty:[],drop:[],from:{},follow:true,auto:true,cost:0,end:0,top:0};connect(log)}
+function log_stop(){
+  if(!log)return;
+  log.ctl?.abort();clearTimeout(log.timer);log=find=spot=null;$('lp').replaceChildren();$('lq').value=''}
+function wipe(g){
+  for(const l of g.lines)l.gone=true;
+  g.lines=[];g.dirty=[];g.drop=[];g.size=0;g.older=g.err=g.cleared=false;$('lp').replaceChildren()}
+async function connect(g){
+  const me=g.ctl=new AbortController();g.state='loading';g.ran=null;log_paint();
+  try{
+    const r=await call('GET','/containers/'+g.id+'/logs?stdout=1&stderr=1&follow=1&tail=1000',null,me.signal);
+    const rd=r.body.getReader(),tty=/raw/.test(r.headers.get('content-type'));
+    // The engine sends the last 1000 lines again, so start over instead of showing them twice.
+    wipe(g);g.from={};g.state='live';log_paint();
+    let head=[],left=0,which=1,frames=0,t=performance.now();
     for(;;){
       const{done,value}=await rd.read();if(done||me.signal.aborted)break;
-      let text='';
-      if(tty)text=dec.decode(value,{stream:true});
-      else{const b=new Uint8Array(buf.length+value.length);b.set(buf);b.set(value,buf.length);buf=b;
-        while(buf.length>=8){const n=new DataView(buf.buffer,buf.byteOffset).getUint32(4);if(buf.length<8+n)break;text+=dec.decode(buf.subarray(8,8+n),{stream:true});buf=buf.slice(8+n)}}
-      const end=pre.scrollHeight-pre.scrollTop-pre.clientHeight<30;
-      pre.append(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'').replace(/\r\n/g,'\n'));
-      while(pre.childNodes.length>4000)pre.firstChild.remove();
-      if(end)pre.scrollTop=pre.scrollHeight}
-    if(!me.signal.aborted&&!pre.textContent)pre.textContent='This container has not printed anything.'
-  }catch(e){if(e.name!='AbortError'&&!me.signal.aborted)note(e.message)}}
+      if(tty){feed(g,1,value);if(!frames++)g.older=g.lines.length>=1000}
+      // Without a terminal, output comes in frames: stream, three zeros, length, data.
+      else for(let i=0;i<value.length;){
+        if(!left){head.push(value[i++]);if(head.length==8){which=head[0];left=head[4]*2**24+head[5]*65536+head[6]*256+head[7];head=[]}continue}
+        const n=Math.min(left,value.length-i);feed(g,which,value.subarray(i,i+n));i+=n;left-=n;
+        if(!left&&frames++<2&&g.lines.length>=1000)g.older=true}
+      // Lines that the user is reading must not go away. If too many come in meanwhile, stop listening.
+      if(g.follow)trim(g);else if(g.lines.length>KEEP*3||g.size>ROOM*3){me.abort();g.ctl=null;g.state='full';flush(g);return}
+      soon(g);
+      if(performance.now()-t>10){await new Promise(r=>setTimeout(r));t=performance.now()}}
+    if(me.signal.aborted)return;
+    g.state='ended'
+  }catch(e){if(me.signal.aborted)return;g.state='lost'}
+  g.ctl=null;g.end=performance.now();flush(g);if(g.state=='ended')refresh()}
 
-async function pull(name,say){
-  const rd=(await call('POST','/images/create?fromImage='+encodeURIComponent(name)+(/:[^/]*$|@/.test(name)?'':'&tag=latest'))).body.getReader(),dec=new TextDecoder();
-  let buf='';
-  for(;;){const{done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
-    const ls=buf.split('\n');buf=ls.pop();
-    for(const l of ls){if(!l.trim())continue;const m=JSON.parse(l);if(m.error)throw Error(m.error);say((m.id?m.id+' ':'')+m.status)}}}
-$('pf').onsubmit=async e=>{e.preventDefault();const b=e.target.lastChild,n=$('pi').value.trim();b.disabled=true;
-  try{await pull(n,t=>{note(t)});note('');$('pi').value=''}catch(x){note(x.message)}b.disabled=false;refresh()};
-function open_run(image){$('rf').reset();$('rw').textContent='';$('ri').value=image||'';$('rd').showModal()}
-$('new').onclick=()=>open_run();$('rx').onclick=()=>$('rd').close();
-$('rf').onsubmit=async e=>{e.preventDefault();const g=$('rg'),image=$('ri').value.trim(),cmd=words($('rc').value);
-  const body={Image:image,Env:words($('re').value),HostConfig:{NetworkMode:$('rh').checked?'host':'bridge'},...(cmd.length?{Cmd:cmd}:{})};
-  for(const p of $('rp').value.split(/[\s,]+/).filter(Boolean)){const[h,c]=p.split(':'),m=body.HostConfig.PortBindings??={};(m[c+'/tcp']??=[]).push({HostPort:h})}
-  const make=()=>call('POST','/containers/create?name='+encodeURIComponent($('rn').value.trim()),body);
-  g.disabled=true;$('rw').textContent='';let r;
+// The 16 terminal colours, chosen to be readable on the dark log.
+const COLORS='#9a8d90 #ff7b86 #7fd99a #f0c05a #7db4ff #e29bf0 #62d0d8 #ece3e2 #b5a9ac #ffa3ab #a5ecb8 #ffdc8a #a9ceff #f0bff9 #96e7ec #ffffff'.split(' ');
+const xterm=n=>n<16?COLORS[n]:n<232?'rgb('+[(n-16)/36,(n-16)/6%6,(n-16)%6].map(x=>(x|=0)&&x*40+55)+')':'rgb('+Array(3).fill(n*10-2312)+')';
+function sgr(old,codes){
+  const n=codes.split(/[;:]/).map(Number);let s={...old};
+  for(let i=0;i<n.length;i++){
+    const c=n[i],k=c<40||c>=90&&c<98?'f':'b';
+    if(!c)s={};
+    else if(c==38||c==48){if(n[i+1]==2){s[k]='rgb('+n.slice(i+2,i+5)+')';i+=4}else{s[k]=xterm(n[i+2]);i+=2}}
+    else if(c<10)s[c]=true;
+    else if(c==22)s[1]=s[2]=false;
+    else if(c>22&&c<28)s[c-20]=false;
+    else if(c==39||c==49)s[k]='';
+    else if(c>=30&&c<48)s[k]=COLORS[c%10];
+    else if(c>=90&&c<108)s[k]=COLORS[c%10+8]}
+  return s}
+function piece([text,s]){
+  if(!s)return text;
+  const e=el('span','',text),y=e.style;let{f,b}=s;
+  if(s[7])[f,b]=[b||COLORS[0],f||COLORS[7]];
+  // Light text on a bright background is hard to read, so darken the background, except under black text.
+  if(b){if(f==COLORS[0])f='#000';else b='color-mix(in srgb,'+b+' 40%,#000)';y.background=b}
+  if(f)y.color=f;if(s[1])y.fontWeight=700;if(s[2])y.opacity=.7;if(s[3])y.fontStyle='italic';if(s[4])y.textDecoration='underline';
+  return e}
+
+// Each stream has its own decoder, colours and unfinished line, as their pieces can alternate anywhere.
+function feed(g,n,bytes){
+  const s=g.from[n]??={dec:new TextDecoder,rest:''};let t=s.rest+s.dec.decode(bytes,{stream:true});
+  // An escape sequence that is cut off waits for its end.
+  const cut=t.search(/\x1b(\[[0-?]*[ -\/]*|\][^\x07\x1b]*\x1b?|[ -\/]*)$/);s.rest='';
+  if(cut>=0){if(t.length-cut<4096)s.rest=t.slice(cut);t=t.slice(0,cut)}
+  for(let[m]of t.matchAll(/\x1b(\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[ -\/]*[0-Z\\^-~])|[\r\n\x1b]|[^\r\n\x1b]+/g)){
+    if(m=='\n'){if(!s.line)add(g,s,n,'');s.line=null;s.cr=false}
+    else if(m=='\r')s.cr=true;
+    else if(m[0]=='\x1b'){if(/^\x1b\[[\d;:]*m$/.test(m))s.style=sgr(s.style,m.slice(2,-1))}
+    else if(m=m.replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g,'')){
+      // A carriage return without a new line starts the same line again, as progress bars do.
+      if(s.cr&&s.line){g.size-=s.line.n;s.line.n=0;s.line.parts=[]}
+      s.cr=false;for(let i=0;i<m.length;i+=WIDE)add(g,s,n,m.slice(i,i+WIDE))}}}
+function add(g,s,n,text){
+  let l=s.line;const full=l&&l.n>=WIDE;
+  if(!l||l.gone||full){g.lines.push(l=s.line={parts:[],n:0,err:n==2,join:full});if(l.err)g.err=true}
+  if(text){const p=l.parts.at(-1);if(p&&p[1]==s.style)p[0]+=text;else l.parts.push([text,s.style]);l.n+=text.length;g.size+=text.length}
+  l.rx=0;if(!l.dirty){l.dirty=true;g.dirty.push(l)}}
+// Drops the oldest lines.
+function trim(g){
+  const n=g.lines.length;let k=0;
+  while(k<n-1&&(n-k>KEEP||g.size>ROOM))g.size-=g.lines[k++].n;
+  if(k){g.older=true;for(const l of g.lines.splice(0,k)){l.gone=true;if(l.el)g.drop.push(l.el)}}}
+const soon=g=>g.timer||=setTimeout(flush,Math.max(50,g.cost*4),g);
+function flush(g){
+  clearTimeout(g.timer);g.timer=0;if(g!=log)return;
+  const t=performance.now(),p=$('lp'),fresh=[];moved();
+  // These lines were dropped while following. If the user scrolled up since, what they read must not move.
+  const top=!g.follow&&g.drop.length&&g.lines.find(l=>l.el)?.el,at=top?top.offsetTop:0;
+  for(const e of g.drop)e.remove();
+  if(top)g.top-=at-top.offsetTop;
+  for(const l of g.dirty){l.dirty=false;if(l.gone)continue;if(!l.el)fresh.push(l.el=el('div',l.err?'err':''));l.el.replaceChildren(...l.parts.map(piece))}
+  g.drop=[];g.dirty=[];p.append(...fresh);settle();log_paint();g.cost=performance.now()-t}
+function settle(){const p=$('lp');if(!log||!p.clientHeight)return;p.scrollTop=log.follow?1e9:log.top;log.top=p.scrollTop}
+// Scrolling up stops following, and scrolling back to the end resumes it, unless the button stopped it.
+function moved(){
+  const p=$('lp'),g=log;if(!g||!p.clientHeight)return;
+  const end=p.scrollHeight-p.scrollTop-p.clientHeight<20;
+  if(g.follow&&!end&&p.scrollTop<g.top-1){g.follow=false;g.auto=true}
+  else if(!g.follow&&g.auto&&end&&p.scrollTop>g.top)g.follow=true;
+  g.top=p.scrollTop}
+$('lp').onscroll=()=>{moved();log_paint()};
+new ResizeObserver(()=>{if(log?.follow)settle();light()}).observe($('lp'));
+
+const text_of=l=>l.parts.map(p=>p[0]).join('');
+const log_text=()=>log.lines.map((l,i)=>(l.join||!i?'':'\n')+text_of(l)).join('')+'\n';
+const hits=l=>{if(l.rx!==find){l.rx=find;l.hit=find?[...text_of(l).matchAll(find)].map(m=>[m.index,m[0].length]):[]}return l.hit};
+function range(l,[at,n]){
+  const r=new Range;let i=0;
+  l.parts.forEach(([t],k)=>{const c=l.el.childNodes[k],x=c.firstChild||c,z=i+t.length;
+    if(at>=i&&at<z)r.setStart(x,at-i);if(at+n>i&&at+n<=z)r.setEnd(x,at+n-i);i=z});
+  return r}
+// Marks the matches in view, without touching the lines, so that a selection survives.
+function light(){
+  if(!CSS.highlights)return;
+  const p=$('lp'),all=new Highlight,one=new Highlight;one.priority=1;
+  if(log&&find&&p.clientHeight){
+    const ls=log.lines,shows=l=>l.el&&l.el.offsetTop+l.el.offsetHeight>p.scrollTop;let a=0,b=ls.length,n=0;
+    while(a<b){const m=a+b>>1;if(shows(ls[m]))b=m;else a=m+1}
+    for(;a<ls.length&&n<2000&&ls[a].el?.offsetTop<p.scrollTop+p.clientHeight;a++)if(!ls[a].dirty)
+      hits(ls[a]).forEach((h,i)=>{if(n++<2000)(spot?.l==ls[a]&&spot.i==i?one:all).add(range(ls[a],h))})}
+  CSS.highlights.set('hit',all);CSS.highlights.set('spot',one)}
+function seek(step){
+  const g=log,p=$('lp');if(!g||!find)return;
+  flush(g);const all=g.lines.flatMap(l=>hits(l).map((_,i)=>({l,i})));if(!all.length)return;
+  const k=spot?all.findIndex(x=>x.l==spot.l&&x.i==spot.i):-1;
+  spot=all[k<0?all.length-1:(k+step+all.length)%all.length];
+  const a=range(spot.l,hits(spot.l)[spot.i]).getBoundingClientRect(),b=p.getBoundingClientRect();
+  if(a.top<b.top||a.bottom>b.bottom)p.scrollTop+=a.top-b.top-b.height/2;
+  if(a.left<b.left||a.right>b.right)p.scrollLeft+=a.left-b.left-b.width/2;
+  g.follow=false;g.auto=true;g.top=p.scrollTop;log_paint()}
+$('lq').oninput=()=>{
+  const q=$('lq').value;find=q?new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'):null;spot=null;
+  seek(-1);log_paint();tell($('ln').textContent)};
+$('lq').onkeydown=e=>{if(e.key=='Enter'){seek(e.shiftKey?-1:1);tell($('ln').textContent)}};
+
+const tool=(ic,label,on,cls)=>{const b=button('icon '+(cls||''),on);face(b,ic,label,'','');return b};
+const flag=(name,label,on)=>{const b=button('small',on);b.append(name);b.title=label;return b};
+const follow=on=>{log.follow=on;log.auto=false;settle();log_paint()};
+const wrap=flag('Wrap','Wrap long lines',()=>{wrap.setAttribute('aria-pressed',!$('lp').classList.toggle('long'));settle();light()});
+const chase=flag('Follow','Keep the newest line in view',()=>follow(!log.follow));
+const prev=tool('up','Previous match (Shift+Enter)',()=>seek(-1)),next=tool('up','Next match (Enter)',()=>seek(1),'down');
+const save=[copier('the log',()=>log_text()),tool('down','Download the log shown here',()=>{
+  const a=el('a');a.href=URL.createObjectURL(new Blob([log_text()],{type:'text/plain'}));a.download=seen.Names[0].slice(1)+'.log';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}),
+  tool('wipe','Clear this view. The log itself is kept',()=>{wipe(log);log.cleared=true;log_paint()})];
+wrap.classList.add('gap');wrap.setAttribute('aria-pressed',true);$('lt').append(prev,next,wrap,chase,...save);
+$('lj').onclick=()=>{follow(true);$('lp').focus()};
+function log_paint(){
+  const g=log;if(!g)return;
+  if(g.follow&&g.state=='full'&&!g.gone)return connect(g);
+  const n=g.lines.length,new_one=seen?.State=='created',t=info_at>g.end&&info?.State;let k='',s='The log has ended.';
+  if(g.gone)s='Container removed. Closing the panel discards this log.';
+  else if(g.state=='loading')s='Loading…';
+  else if(g.state=='lost'){k='retry';s='Connection lost. Trying again…'}
+  else if(g.state=='full'){k='retry';s='Paused, because a lot was printed while you were reading. Jump to latest to go on.'}
+  else if(g.state=='live'){if(new_one)s='Waiting for the container to start.';else{k='on';s='Live'}}
+  else if(t&&!t.Running){k=seen&&failed(seen)?'bad':'';s='Container exited with code '+t.ExitCode+' at '+new Date(t.FinishedAt).toLocaleTimeString()+'. The log continues if it starts again.'}
+  const e=$('ls').firstChild;put(e,s);e.dataset.s=$('ls').dataset.s=k;
+  put($('le'),n||g.state=='loading'?'':g.cleared?'Cleared. New output appears here.':g.state=='live'?'Nothing printed yet.':'This container has not printed anything.');
+  $('lk').hidden=!g.err;put($('lc'),n.toLocaleString('en')+(n==1?' line':' lines')+(g.older?', older ones left out':''));
+  chase.setAttribute('aria-pressed',g.follow);$('lj').hidden=g.follow||!n;for(const b of save)b.setAttribute('aria-disabled',!n);
+  if(spot&&(spot.l.gone||!hits(spot.l)[spot.i]))spot=null;
+  let all=0,at=0;if(find)for(const l of g.lines){if(l==spot?.l)at=all+spot.i+1;all+=hits(l).length}
+  put($('ln'),!find?'':!all?'No matches':at?at+' of '+all:all+(all==1?' match':' matches'));
+  prev.setAttribute('aria-disabled',!all);next.setAttribute('aria-disabled',!all);light()}
+
+// Downloads. The engine names the layers but not their sizes, so only whole layers are counted.
+// A few run at once: each one holds a connection, and a browser allows this page only six.
+const pulls=new Map(),queue=[];let slots=3;
+// The name as the engine writes it: nginx means nginx:latest.
+const full=n=>{n=n.trim().replace(/^docker\.io\//,'').replace(/^library\/(?=[^\/]+$)/,'').replace(/:[^:\/@]+@/,'@');return/[:@][^\/]*$/.test(n)?n:n+':latest'};
+const local=n=>images?.find(i=>i.RepoTags[0]==full(n)||i.Id==n||n.length>11&&i.Id.slice(7).startsWith(n));
+function forget(p){p.el.remove();if(pulls.get(p.name)==p)pulls.delete(p.name)}
+// Resolves when the image is here. `watch` is told how far it is.
+function pull(name,watch){
+  name=full(name);const old=pulls.get(name);
+  if(old&&!old.end){old.watch=watch||old.watch;draw_pull(old);return old.work}
+  for(const p of pulls.values())if(p==old||p.end=='good')forget(p);
+  const p={name,watch,layers:new Map,text:'Waiting for another download to finish',end:''},b=(cls,on)=>{const b=button(cls,on);b.hidden=true;return b};
+  p.mark=el('i','spin');p.say=el('span');p.list=el('ul');
+  p.run=b('small quiet',()=>open_run(name));face(p.run,'play','Run',name,'Run');
+  p.again=b('small',()=>start_pull(name));face(p.again,'','Try again to download',name,'Try again');
+  p.x=b('icon',()=>forget(p));face(p.x,'close','Dismiss',name,'');
+  p.el=el('div','card pull',el('div','',p.mark,el('p','',el('b','',name),p.say),p.run,p.again,p.x),p.list);
+  pulls.set(name,p);$('pulls').prepend(p.el);tell('Downloading '+name);
+  return p.work=work_pull(p)}
+async function work_pull(p){
+  draw_pull(p);
+  if(slots)slots--;else await new Promise(go=>queue.push(go));
+  p.text='Contacting the registry';draw_pull(p);
   try{
-    try{r=await make()}catch(x){if(x.status!=404)throw x;await pull(image,t=>{g.textContent=t.slice(0,40)});r=await make()}
-    await call('POST','/containers/'+(await r.json()).Id+'/start');note('');$('rd').close()
-  }catch(x){$('rw').textContent=x.message}
-  g.textContent='Run';g.disabled=false;refresh()};
-refresh();
+    const rd=(await call('POST','/images/create?fromImage='+encodeURIComponent(p.name))).body.getReader(),dec=new TextDecoder();let buf='',done=false;
+    // Errors come inside the answer, as its status was sent before the download began.
+    const take=l=>{
+      if(!l.trim())return;
+      const m=JSON.parse(l);if(m.error)throw Error(m.error);
+      if(m.id)p.layers.set(m.id,m.status);else if(/^Digest/.test(m.status))done=true};
+    for(;;){
+      const r=await rd.read().catch(()=>{throw Error('The connection to Capillary was lost during the download')});if(r.done)break;
+      const ls=(buf+=dec.decode(r.value,{stream:true})).split('\n');buf=ls.pop();ls.forEach(take);draw_pull(p)}
+    take(buf);if(!done)throw Error('The download ended early');
+    const n=p.layers.size,had=[...p.layers.values()].filter(s=>s=='Already exists').length;
+    p.end='good';p.text=n&&had==n?'Up to date. '+(n>1?'All '+n+' layers were':'Its layer was')+' already here':'Downloaded, '+n+(n==1?' layer':' layers')+(had?', '+had+' already here':'');
+  }catch(e){p.end='bad';p.text=e.message}
+  if(queue.length)queue.shift()();else slots++;
+  draw_pull(p);const s=(p.end=='good'?'Downloaded ':'Could not download ')+p.name;
+  // The Images view shows the result itself, and so does the form.
+  if($('v-images').hidden&&!$('rd').open)toast(p.end,s+(p.end=='good'?'':': '+p.text));else tell(s);
+  refresh();if(p.end=='bad')throw Error(p.text)}
+function draw_pull(p){
+  const all=[...p.layers],done=all.filter(l=>l[1]!='Pulling fs layer').length,bad=p.end=='bad';
+  if(!p.end&&all.length)p.text=done+' of '+all.length+(all.length==1?' layer':' layers')+' done';
+  put(p.say,p.text);p.el.dataset.s=p.end;if(!p.end)p.watch?.(p.text);
+  if(p.end&&p.mark.tagName=='I'){const i=icon(bad?'alert':'check');p.mark.replaceWith(i);p.mark=i;p.x.hidden=false;p.again.hidden=!bad;p.run.hidden=bad}
+  p.list.hidden=!all.length||p.end=='good';
+  const k=JSON.stringify([all,p.end]);
+  if(p.k!=k){p.k=k;p.list.replaceChildren(...all.map(([id,s])=>{
+    const wait=s=='Pulling fs layer',li=el('li','',wait?bad?icon('wipe'):el('i','spin'):icon('check'),el('code','',id),wait?bad?'Not finished':'Downloading':s=='Already exists'?'Already here':'Done');
+    li.dataset.s=wait?'':'good';return li}))}
+  $('n-pull').hidden=![...pulls.values()].some(p=>!p.end)}
+const start_pull=n=>pull(n).catch(()=>{});
+$('pf').onsubmit=e=>{e.preventDefault();const n=$('pi').value.trim();if(n){$('pi').value='';start_pull(n)}};
+
+// The run form. It is made of parts: some inputs and a line below them. test() returns what the line
+// says: {bad: wrong as typed, miss: still missing, tip: a remark, warn: true for a warning, fix: [label, do], at: input}.
+let uid=0,running=false,twice={};
+const R=k=>$('r-'+k),val=k=>R(k).value.trim(),net=()=>$('rf').elements.net.value;
+function part(box,ins,test){
+  const w=el('small','why'),b=el('button','fix');b.type='button';b.hidden=true;b.onclick=()=>{b.fix();audit();ins[0].focus()};
+  w.id='why'+ ++uid;for(const i of ins)i.setAttribute('aria-describedby',w.id);
+  box.classList.add('part');box.append(el('div','line',w,b));box.bit={ins,test,w,b};
+  box.addEventListener('focusout',e=>{if(!box.contains(e.relatedTarget)){box.bit.left=true;audit()}})}
+const input=(label,hold,more)=>{const i=el('input');Object.assign(i,{autocomplete:'off',spellcheck:false,placeholder:hold||''},more);i.setAttribute('autocapitalize','none');if(label)i.setAttribute('aria-label',label);return i};
+function field(key,label,note,hold,test,half,more){
+  const i=input('',hold,{id:'r-'+key,...more}),l=el('label','',label);l.htmlFor=i.id;if(note)l.append(' ',el('small','',note));
+  const box=el('div','field'+(half?' half':''),l,i);part(box,[i],()=>test(i.value.trim()));return box}
+// Checks the whole form and shows the command. Returns the first input that needs work.
+// `all` also marks what is missing where the user has not been yet.
+function audit(all){
+  let first=null;twice={};
+  const n=net(),off=n!='bridge';
+  $('g-ports').disabled=off;put($('nw'),n=='host'?'It shares this computer’s network. Its ports are open here without publishing, so the ports below are not used.':n=='none'?'It has no network at all, so the ports below are not used.':'It gets its own address and can reach the internet. Publish a port to reach it from outside.');
+  for(const box of $('rf').querySelectorAll('.part')){
+    const p=box.bit,skip=box.closest('fieldset:disabled'),t=skip?{}:p.test()||{},e=t.bad||((all||p.left)&&t.miss)||'';
+    put(p.w,e||t.tip||'');p.w.dataset.s=e?'bad':t.warn?'warn':'';
+    p.b.hidden=!t.fix;if(t.fix){put(p.b,t.fix[0]);p.b.fix=t.fix[1]}
+    for(const i of p.ins)i.setAttribute('aria-invalid',!!e&&(t.at||p.ins[0])==i);
+    if((t.bad||t.miss)&&!first)first=t.at||p.ins[0]}
+  for(const g of['ports','env','vols'])$('g-'+g).cols.hidden=!$('g-'+g).querySelector('.row.part');
+  const set=['user','cwd','entry','host','pids'].filter(k=>val(k)).length+R('tty').checked+R('ro').checked;put($('mn'),set?' ('+set+' set)':'');
+  put($('rl'),first?'Shown once every field is filled in correctly.':'cap-docker '+plan().args.map(quote).join(' '));
+  $('rl').classList.toggle('dim',!!first);copy_run.setAttribute('aria-disabled',!!first);
+  defaults();return first}
+
+const image_ok=v=>/^[a-zA-Z0-9][\w.\/:@-]*$/.test(v)&&!/\.\.|\/\//.test(v);
+const port_ok=v=>/^\d{1,5}$/.test(v)&&+v>0&&+v<65536;
+const ip_ok=v=>/^\d{1,3}(\.\d{1,3}){3}$/.test(v)&&v.split('.').every(n=>n<256);
+const every=ip=>!ip||ip=='0.0.0.0',meet=(a,b)=>every(a)||every(b)||a==b;
+const once=(kind,k)=>{const s=twice[kind]??=new Set;return s.has(k)||!s.add(k)};
+const clean=p=>'/'+p.split('/').filter(x=>x&&x!='.').join('/');
+
+function group(id,title,note,add,cols,make){
+  const g=$('g-'+id),b=el('button','small',icon('plus'),add),h=el('div','sub',el('h3','',title,' ',note),b);b.type='button';
+  g.cols=el('div','row cols',...cols.map(c=>el('span','',c)));g.cols.hidden=true;g.cols.setAttribute('aria-hidden',true);
+  g.append(h,g.cols);
+  g.add=(...v)=>{
+    const row=el('div','row'),x=button('icon danger',()=>{const next=row.nextElementSibling||row.previousElementSibling;row.remove();audit();(next?.bit?.ins[0]||b).focus()});
+    x.type='button';face(x,'close','Remove',title.toLowerCase()+' row','');
+    make(row,x,v);g.append(row);return row};
+  b.onclick=()=>{g.add().bit.ins[0].focus();audit()}}
+const small=t=>el('small','dim',t);
+const lines=id=>$('g-'+id).disabled?[]:[...$('g-'+id).querySelectorAll('.row.part')].map(r=>r.read()).filter(Boolean);
+
+group('ports','Ports','','Add port',['Address','Computer port','Container port'],(row,x,[ip='127.0.0.1',host='',to=''])=>{
+  const a=input('Address on this computer','every address',{value:ip}),h=input('Computer port','any free one',{value:host,inputMode:'numeric'}),c=input('Container port','80',{value:to,inputMode:'numeric'}),v=()=>[a,h,c].map(i=>i.value.trim());
+  a.setAttribute('list','ips');row.append(a,h,c,x);
+  row.read=()=>{const[ip,host,to]=v();return host||to?{ip,host,to}:null};
+  part(row,[a,h,c],()=>{
+    const[ip,host,to]=v();
+    if(ip&&!ip_ok(ip))return{[/^[\d.]+$/.test(ip)?'miss':'bad']:'The address must be an IPv4 address, such as 127.0.0.1.',at:a};
+    if(host&&!port_ok(host))return{bad:'A port is a number from 1 to 65535.',at:h};
+    if(to&&!port_ok(to))return{bad:'A port is a number from 1 to 65535.',at:c};
+    if(!to)return{...(host||ip!='127.0.0.1'?{miss:'Which port does the program in the container use?'}:{tip:'An empty row is left out.'}),at:c};
+    const seen=twice.ports??=[];if(host&&seen.some(s=>+s[1]==+host&&meet(s[0],ip)))return{bad:'Computer port '+host+' is already used in this form.',at:h};
+    seen.push([ip,host]);
+    const taken=host&&containers?.find(c=>c.Ports.some(p=>p.PublicPort==host&&meet(p.IP,ip))),open=!ip.startsWith('127.');
+    return{tip:[taken?taken.Names[0].slice(1)+' uses computer port '+host+' right now.':'',open?'Other computers can reach this port.':'',host?'':'A free computer port is picked at the start.'].filter(Boolean).join(' '),
+      warn:taken||open,fix:open&&['Use 127.0.0.1',()=>a.value='127.0.0.1']}})});
+
+group('env','Environment',small('paste KEY=value lines into a name'),'Add variable',['Name','Value'],(row,x,[name='',value=''])=>{
+  const k=input('Variable name','NAME',{value:name}),v=input('Value of the variable','value',{value});row.append(k,v,x);
+  row.read=()=>k.value.trim()||v.value?[k.value.trim(),v.value]:null;
+  part(row,[k,v],()=>{
+    const n=k.value.trim(),q=/^(["'])(.*)\1$/.exec(v.value);
+    if(/[=\s]/.test(n))return{bad:'A name cannot hold spaces or “=”. The value goes into the second box.'};
+    if(!n)return v.value?{miss:'This value needs a name.'}:{tip:'An empty row is left out.'};
+    if(once('env',n))return{bad:n+' is already set above.'};
+    if(q)return{tip:'The quotes are part of the value.',fix:['Remove the quotes',()=>v.value=q[2]]}});
+  row.onpaste=e=>{
+    const ls=e.clipboardData.getData('text').split(/\r\n?|\n/).filter(l=>l.trim()),fresh=e.target==k&&!k.value&&!v.value,at=/^\s*(?:export\s+)?([^\s=]+)=(.*)$/;
+    if(ls.length<2&&!(fresh&&at.test(ls[0])))return;
+    e.preventDefault();
+    const use=ls.filter(l=>!/^\s*#/.test(l)),odd=use.find(l=>!at.test(l));
+    if(odd!=null)return say_env('Nothing was pasted. A box holds one line, and this one is not KEY=value: '+odd.trim().slice(0,60),true);
+    const list=use.map(l=>at.exec(l).slice(1));if(!list.length)return say_env('Nothing was pasted. There were only comments.',true);
+    if(!row.read())[k.value,v.value]=list.shift();
+    let end=row;for(const p of list){const r=$('g-env').add(...p);end.after(r);end=r}
+    end.bit.ins[1].focus();audit();
+    say_env('Pasted '+use.length+(use.length==1?' variable':' variables')+(ls.length>use.length?' and left out '+(ls.length-use.length)+' comment lines':'')+'.')}});
+const env_note=el('small','why');env_note.setAttribute('role','status');$('g-env').querySelector('.cols').before(env_note);
+function say_env(t,bad){put(env_note,t);env_note.dataset.s=bad?'bad':''}
+
+group('vols','Volumes','','Add volume',['Volume name or folder','Path in the container'],(row,x)=>{
+  const s=input('Volume name or folder on this computer','data or /srv/data'),d=input('Path in the container','/data'),ro=el('input'),v=()=>[s,d].map(i=>i.value.trim());ro.type='checkbox';
+  row.append(s,d,el('label','check',ro,'Read only'),x);
+  row.read=()=>{const[from,to]=v();return from||to?{from,to,ro:ro.checked}:null};
+  part(row,[s,d],()=>{
+    const[from,to]=v(),dir=from[0]=='/';
+    if(/:/.test(from))return{bad:'A “:” is not possible here.'};
+    if(from&&!dir&&!/^[\w-]+$/.test(from))return{bad:'Start with “/” for a folder. A volume name has only letters, digits, “-” and “_”.'};
+    if(to&&to[0]!='/'||/:/.test(to))return{bad:'The path in the container must start with “/” and cannot hold “:”.',at:d};
+    if(!from&&!to)return{tip:'An empty row is left out.'};
+    if(!from)return{miss:'Which volume or folder?'};
+    if(from.length<2&&!dir)return{miss:'A volume name needs two characters or more.'};
+    if(!to||/^[\/.]+$/.test(to))return{miss:'Where should it appear in the container? “/” itself is not possible.',at:d};
+    if(once('vols',clean(to)))return{bad:to+' is already used above.',at:d};
+    return{tip:dir?'A folder on this computer. It is created if it is missing.':'A named volume. It keeps its data when the container is removed.'}})});
+
+$('rb').prepend(field('image','Image','','nginx:alpine',v=>!v?{miss:'Which image?'}:!image_ok(v)?{bad:'This is not an image name.'}:!images||local(v)?{}:{tip:'Not on this computer yet, so it is downloaded first.'}));
+R('image').setAttribute('list','known');
+$('g-net').before(field('name','Name','optional','picked for you',v=>/[^\w.-]/.test(v)?{bad:'Use letters, digits, “-”, “_” and “.” only.'}:v&&containers?.some(c=>c.Names[0]=='/'+v)?{bad:'Another container has this name.'}:{},true));
+$('g-net').classList.add('half');$('g-net').prepend(el('span','','Network'));
+$('g-net').after(field('cmd','Command','optional','',v=>{
+  const w=words(v);if(!w)return{miss:'A quote or a backslash is left open.'};
+  return w.some(a=>/^(\|\|?|&&?|;|>>?|<)$/.test(a))&&{warn:true,tip:'No shell reads this, so “|”, “&&” and “>” are plain words. Use sh -c \'…\' for them.'}}));
+const units={m:2**20,g:2**30},unit=el('select','',new Option('MiB','m'),new Option('GiB','g'));unit.id='r-unit';unit.setAttribute('aria-label','Unit');
+const bytes=()=>Math.floor(val('mem')*units[unit.value]);
+$('g-rm').before(field('mem','Memory limit','optional, swap is not limited','no limit',v=>!v?{}:!/^\d+(\.\d+)?$/.test(v)?{bad:'Enter a number, such as 512.'}:!(bytes()>0)?{miss:'The limit must be more than 0.'}:bytes()>2**50?{bad:'That is too much.'}:bytes()<6*2**20?{warn:true,tip:'Most programs cannot start with this little.'}:{},true,{inputMode:'decimal'}));
+{const i=R('mem'),t=el('div','two');i.replaceWith(t);t.append(i,unit)}
+$('rm').prepend(
+  field('user','User','name or number, and group','',v=>v&&!/^[^\s:]+(:[^\s:]+)?$/.test(v)?{bad:'Use a name or number, such as 1000 or 1000:1000.'}:{},true),
+  field('cwd','Working directory','','',v=>v&&v[0]!='/'?{bad:'The path must start with “/”.'}:{},true),
+  field('entry','Entrypoint','one program','',v=>v?{tip:'It replaces the image’s own, and its default command too.'}:{},true),
+  field('host','Host name','','the container’s ID',v=>v&&!/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}$/.test(v)?{bad:'Use up to 63 letters, digits, “-” and “.”.'}:{},true),
+  field('pids','Process limit','','no limit',v=>v&&!/^[1-9]\d{0,8}$/.test(v)?{bad:'Enter a whole number above 0.'}:{},true,{inputMode:'numeric'}));
+const copy_run=copier('the command',()=>$('rl').textContent);copy_run.type='button';$('rs').append(copy_run);
+
+// Shows what the image does on its own in the empty boxes.
+let of='';
+async function defaults(){
+  const v=val('image'),id=v&&local(v)?.Id||'';if(id==of)return;of=id;
+  const show=(k,t,none)=>R(k).placeholder=t||none,all=(c,w)=>{show('cmd',c.Cmd.map(quote).join(' '),w);show('entry',c.Entrypoint.map(quote).join(' '),w);show('user',c.User,'root');show('cwd',c.WorkingDir,'/')};
+  all({Cmd:[],Entrypoint:[]},id?'none in the image':'the image’s own');
+  if(id)try{const c=(await get('/images/'+id+'/json')).Config;if(of==id)all(c,'none in the image')}catch{}}
+
+// What to send, and the same as a command. Both are made here together, so that they cannot differ.
+function plan(){
+  const host={},body={Image:val('image'),HostConfig:host},args=['run','-d'],n=net(),name=val('name'),add=(...a)=>args.push(...a);
+  if(name)add('--name',name);
+  if(R('rm').checked){host.AutoRemove=true;add('--rm')}
+  if(n!='bridge'){host.NetworkMode=n;add('--network',n)}
+  for(const{ip,host:h,to}of lines('ports')){((host.PortBindings??={})[+to+'/tcp']??=[]).push({HostIp:ip,HostPort:h&&+h+''});add('-p',(ip?ip+':'+(h&&+h)+':':h?+h+':':'')+ +to)}
+  for(const[k,v]of lines('env')){(body.Env??=[]).push(k+'='+v);add('-e',k+'='+v)}
+  for(const{from,to,ro}of lines('vols')){const b=from+':'+to+(ro?':ro':'');(host.Binds??=[]).push(b);add('-v',b)}
+  if(val('mem')){host.Memory=bytes();add('-m',Number.isInteger(+val('mem'))?+val('mem')+unit.value:bytes()%units.m?bytes()+'b':bytes()/units.m+'m')}
+  if(val('user')){body.User=val('user');add('-u',body.User)}
+  if(val('cwd')){body.WorkingDir=val('cwd');add('-w',body.WorkingDir)}
+  if(val('host')){body.Hostname=val('host');add('--hostname',body.Hostname)}
+  if(val('pids')){host.PidsLimit=+val('pids');add('--pids-limit',val('pids'))}
+  if(R('tty').checked){body.Tty=true;add('-t')}
+  if(R('ro').checked){host.ReadonlyRootfs=true;add('--read-only')}
+  if(val('entry')){body.Entrypoint=[val('entry')];add('--entrypoint',val('entry'))}
+  const cmd=words(val('cmd'));if(cmd.length)body.Cmd=cmd;add(body.Image,...cmd);
+  return{name,body,args}}
+
+function clear_run(){
+  $('rf').reset();for(const r of $('rf').querySelectorAll('.row.part'))r.remove();
+  for(const b of $('rf').querySelectorAll('.part'))b.bit.left=false;
+  say_env('');$('rw').textContent='';$('rb').querySelector('details').open=false;$('rb').scrollTop=0;audit()}
+// What was typed stays until a container was started from it, or another image is picked.
+function open_run(image){
+  if(!running&&image&&image!=val('image')){clear_run();R('image').value=image}
+  audit();$('rd').showModal();if(!running)R(image?'name':'image').focus()}
+$('new').onclick=$('new2').onclick=()=>open_run();
+$('pull2').onclick=()=>$('pi').focus();
+$('rz').onclick=()=>{if(!running){clear_run();R('image').focus()}};
+$('rf').oninput=$('rf').onchange=()=>audit();
+$('rf').onsubmit=async e=>{
+  e.preventDefault();if(running)return;
+  const g=$('rg'),bad=audit(true);
+  if(bad){const d=bad.closest('details');if(d)d.open=true;bad.focus();return}
+  const{name,body}=plan(),say=t=>put(g.firstChild,t),make=()=>call('POST','/containers/create?name='+encodeURIComponent(name),body);
+  running=$('rb').inert=true;g.setAttribute('aria-disabled',true);$('rw').textContent='';say('Starting…');tell('Starting…');
+  try{
+    let r;try{r=await make()}catch(x){if(x.status!=404)throw x;await pull(body.Image,say);say('Starting…');r=await make()}
+    const{Id:id,Warnings}=await r.json(),warn=Warnings||[],what=name||body.Image;
+    try{await call('POST','/containers/'+id+'/start')}
+    catch(x){
+      // Without this, the container would stay behind and keep its name, so that a second try fails.
+      let left='';
+      if(!x.status)left='The container was created. Look for it in the list before you try again.';
+      else try{await call('DELETE','/containers/'+id+'?force=1')}catch(y){if(y.status!=404)left='The container that could not start is still in the list: '+y.message}
+      throw Error([x.message,left,...warn].filter(Boolean).join('\n'))}
+    const gone=body.HostConfig.AutoRemove&&await get('/containers/'+id+'/json').then(()=>false,x=>x.status==404),here=$('rd').open;
+    toast('good',gone?what+' has finished and was removed':'Started '+what);for(const w of warn)toast('warn',w);
+    clear_run();$('rd').close();if(here&&!gone)location.hash=address(id)
+  }catch(x){$('rw').textContent=x.message;if(!$('rd').open)toast('bad',(name||body.Image)+' was not started: '+x.message)}
+  running=$('rb').inert=false;g.setAttribute('aria-disabled',false);say('Run');audit();refresh()};
+
+take_token();route();refresh();
 </script>
 </html>

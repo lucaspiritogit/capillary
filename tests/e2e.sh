@@ -200,6 +200,37 @@ check "token file is private" "600"      "$(stat -c %a /var/lib/capillary/token)
 t docker run -d --name e2e --network none $IMG sh -c 'x=$(head -c 30000000 /dev/zero | tr "\0" a); while :; do :; done' >/dev/null; sleep 2
 check "memory and CPU shown" "yes"       "$(curl -s --noproxy '*' -H "$T" $W/capillary/stats | grep -qE '"mem":[0-9]{8,9},"cpu":[0-9]{2,3}\}' && echo yes)"
 t docker rm -f e2e >/dev/null
+j() { curl -s --noproxy '*' -m 10 -H "$T" "$W$1" | python3 -I -c "import json,sys; d=json.load(sys.stdin); $2"; }
+api() { w -H "$T" -X "$@"; } # method and address; prints the status
+check "page allows no other site" "1"    "$(curl -s --noproxy '*' -D - -o /dev/null $W/ | grep -ci "^content-security-policy: default-src 'none'")"
+t docker run -d --name e2e -p 127.0.0.1:18080:80 -e 'A=x y' -l k=v -w /tmp -u nobody $IMG sh -c 'echo out; echo err >&2; sleep 2; exit 3' >/dev/null; sleep .3
+check "details while running" "running True nobody /tmp v True 10.213. 18080 bridge sh -c" "$(j /containers/e2e/json 'c=d["Config"]; n=d["NetworkSettings"]; print(d["State"]["Status"], d["State"]["Running"], c["User"], c["WorkingDir"], c["Labels"]["k"], "A=x y" in c["Env"], n["IPAddress"][:7], n["Ports"]["80/tcp"][0]["HostPort"], *n["Networks"], d["Path"], d["Args"][0])')"
+check "list names the image" "True 18080 80 running" "$(j '/containers/json?all=1' "c=[c for c in d if c['Names']==['/e2e']][0]; p=c['Ports'][0]; print(c['ImageID']=='$(docker image inspect -f '{{.Id}}' $IMG)', p['PublicPort'], p['PrivatePort'], c['State'])")"
+check "running one is kept"  "409"       "$(api DELETE $W/containers/e2e)"
+check "image in use is kept" "409"       "$(api DELETE $W/images/$IMG)"
+docker wait e2e >/dev/null
+check "details after exit"   "exited 3 True 18080" "$(j /containers/e2e/json 's=d["State"]; print(s["Status"], s["ExitCode"], "2000" < s["StartedAt"] <= s["FinishedAt"], d["HostConfig"]["PortBindings"]["80/tcp"][0]["HostPort"])')"
+out=$(curl -s --noproxy '*' -m 10 -D "$d/h" -H "$T" "$W/containers/e2e/logs?stdout=1&stderr=1&follow=1&tail=1000" | python3 -I -c '
+import sys; b=sys.stdin.buffer.read(); o=[]
+while b: n=int.from_bytes(b[4:8],"big"); o.append("%d:%s"%(b[0],b[8:8+n].decode().strip())); b=b[8+n:]
+print(*sorted(o))')
+check "log tells stderr apart" "multiplexed 1:out 2:err" "$(grep -o multiplexed "$d/h") $out"
+t docker rm -f e2e >/dev/null; t docker run -d -t --name e2e --network none $IMG echo hi >/dev/null; sleep .3
+out=$(curl -s --noproxy '*' -m 10 -D "$d/h" -H "$T" "$W/containers/e2e/logs?stdout=1&stderr=1&tail=1000" | tr -d '\r\n')
+check "log of a terminal is raw" "raw hi" "$(grep -o raw "$d/h" | head -1) $out"
+t docker rm -f e2e >/dev/null
+check "image details"        "linux /bin/sh  True True" "$(j /images/$IMG/json 'c=d["Config"]; print(d["Os"], c["Cmd"][0], c["User"], c["Entrypoint"]==[], c["Env"][0].startswith("PATH="))')"
+make() { curl -s --noproxy '*' -m 10 -H "$T" -H 'Content-Type: application/json' -w ' %{http_code}' -d "$1" "$W/containers/create?name=e2e"; }
+check "unknown image is a 404" "404"     "$(make '{"Image":"nosuchimage:1"}' | grep -o '[0-9]*$')"
+check "failed start is reported" "201 yes 204" "$(echo $(make "{\"Image\":\"$IMG\",\"Cmd\":[\"nosuchprogram\"]}" | grep -o '[0-9]*$') $([ $(api POST $W/containers/e2e/start) -ge 400 ] && echo yes) $(api DELETE "$W/containers/e2e?force=1"))"
+pulls() { curl -s --noproxy '*' -m 15 -H "$T" -X POST -w '{"code":%{http_code}}' "$W/images/create?fromImage=$1" | python3 -I -c 'import json,sys; m=[json.loads(l) for l in sys.stdin if l.strip()]; print(m[-1]["code"], "error" in m[-2], m[-2].get("status","")[:6], *sorted({x["status"] for x in m if x.get("id")}))'; }
+check "pull counts layers"   "200 False Digest Already exists" "$(pulls "$IMG")"
+check "pull error is in the stream" "200 True" "$(pulls 127.0.0.1:1/none:1 | xargs)"
+file 'RUN echo e2e-used';   used=$(b -q "$d" | tail -1); t docker run -d --name e2e --network none "$used" true >/dev/null
+file 'RUN echo e2e-unused'; odd=$(b -q "$d" | tail -1)
+check "clean-up takes unused untagged images" "True False" "$(curl -s --noproxy '*' -m 10 -H "$T" -X POST $W/images/prune | python3 -I -c 'import json,sys; g=[i["Deleted"] for i in json.load(sys.stdin)["ImagesDeleted"]]; print(sys.argv[1] in g, sys.argv[2] in g)' "$odd" "$used")"
+check "clean-up keeps the rest" "True True False" "$(j /images/json "i=[x['Id'] for x in d]; print('$used' in i, any('$IMG' in x['RepoTags'] for x in d), '$odd' in i)")"
+t docker rm -f e2e >/dev/null; t docker rmi "$used" >/dev/null; t docker builder prune -af >/dev/null 2>&1
 check "page is up to date"   ""          "$(cp page.blood "$d/p"; web/embed.sh; cmp page.blood "$d/p" 2>&1)"
 
 sleep 0.3; check "nothing left running" "1" "$(pgrep -cx capillary)"

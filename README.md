@@ -77,7 +77,14 @@ It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.doc
 
 ### Dashboard
 
-`sudo capillary` prints a link such as `http://127.0.0.1:7117/#token=...`. Open it to see containers with their CPU and memory use, read live logs, start, stop and remove containers, and run or pull images.
+`sudo capillary` prints a link such as `http://127.0.0.1:7117/#token=...`. Open it to run and look after containers in the browser:
+
+- **Containers:** CPU and memory with a line for the last 2 minutes, search, sorting, and buttons to start, stop, restart and remove.
+- **Details:** click a container for its settings, larger charts and its live log. The log has colours, search and download. Environment values stay hidden until you ask for them.
+- **Images:** pull with progress for each layer, see which containers use an image, and clean up untagged ones.
+- **Run a container:** a form for ports, variables, volumes and limits. It also shows the same run as a `cap-docker` command to copy.
+
+It works on a phone-sized window, in light and dark, and with the keyboard alone. Press `?` for the shortcuts. The lines start when you open the page, because the engine keeps no history.
 
 The page only answers on this computer, and only with the token from the link. Treat that link like a root password. Change the port with `sudo capillary --dashboard 8000`, or turn the page off with `--dashboard off`.
 
@@ -93,7 +100,7 @@ Measured on one Linux machine on 23 December 2026 with `alpine true` and network
 | Engine memory, 10 containers | 1.6 MB | 204 MB |
 | `docker run --rm`, median of 20 | 44 ms | 175 ms |
 
-With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. The dashboard adds about 1 MB while it is open.
+With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
 
 ## How it works
 
