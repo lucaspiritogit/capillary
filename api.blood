@@ -47,6 +47,8 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         send(conn, 200, json, "{\"Version\":\"0.0.1\",\"ApiVersion\":\"1.44\",\"MinAPIVersion\":\"1.24\",\"Os\":\"linux\",\"Arch\":${q(arch())},\"KernelVersion\":${q(kernel)},\"Platform\":{\"Name\":\"capillary (Blood)\"}}")?
     } else if get && a == "capillary" && b == "stats" {
         stats(conn)?
+    } else if get && a == "system" && b == "df" {
+        disk_use(conn)?
     } else if get && a == "info" {
         send(conn, 200, json, "{\"ID\":\"capillary\",\"Name\":\"capillary\",\"ServerVersion\":\"0.0.1\",\"Containers\":${all_specs().len()},\"Images\":${all_images().len()},\"Driver\":\"overlayfs\",\"OSType\":\"linux\",\"Architecture\":${q(arch())}}")?
     } else if post && a == "images" && b == "create" {
@@ -482,6 +484,8 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
         follow(conn, s, true, flag(r, "follow"), CHUNKS, param(r, "tail"), mut carry)
         end_chunks(conn)?
+    } else if r.method == "GET" && what == "stats" {
+        watch(conn, s, param(r, "stream") != "0" && param(r, "stream") != "false", flag(r, "one-shot"))?
     } else if r.method == "POST" && what == "start" {
         if pid_of(s.id) > 0 { send(conn, 304, json, "")? } else { start(s)?; send(conn, 204, json, "")? }
     } else if r.method == "POST" && (what == "stop" || what == "restart") {

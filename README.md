@@ -74,7 +74,19 @@ cap-docker run --rm my-app
 
 Capillary has its own builder. `DOCKER_BUILDKIT=0`, which `cap-docker` sets, tells the Docker CLI to use it. The CLI prints a deprecation note each time, which you can ignore. Unchanged steps are reused. `cap-docker builder prune -a` clears the ones no image uses.
 
-It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive. It ignores `VOLUME`, `HEALTHCHECK` and `STOPSIGNAL`, and says so.
+It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive. It ignores `HEALTHCHECK` and `STOPSIGNAL`, and says so.
+
+### Volumes and files
+
+```sh
+cap-docker run -d --name db -e MYSQL_ROOT_PASSWORD=secret -v dbdata:/var/lib/mysql mysql:8.4
+cap-docker volume ls
+cap-docker cp db:/etc/my.cnf .
+```
+
+Volumes work as in Docker. A new, empty volume starts with what the image has in that folder. Folders that an image declares with `VOLUME` get an unnamed volume, which `rm -v` and `run --rm` delete with the container. Volumes always use the local disk: other drivers and driver options are refused.
+
+`docker cp` works in both directions, also with a stopped container.
 
 ### ARM64 Linux
 
@@ -178,6 +190,9 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `build.blood` | Building images from a Dockerfile |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
 | `run.blood` | Namespaces, overlayfs, limits, starting and stopping |
+| `volumes.blood` | Volumes |
+| `copy.blood` | `docker cp` |
+| `usage.blood` | `docker stats` and `docker system df` |
 | `net.blood` | Container networking and published ports |
 | `registry.blood` | Downloading and unpacking images |
 | `store.blood` | The files on disk |
@@ -206,6 +221,8 @@ Known problems:
 - `sudo` and other set-user-ID programs don't gain privileges inside a container.
 - A program that runs `echo x > /dev/stdout` clears its earlier log.
 - Restarting the daemon stops running containers.
+- Device files and named pipes in an image are left out, and device files do not work inside containers except for the usual ones in `/dev`.
+- `docker stats` needs container names or `--no-stream`, and always shows 0 for block I/O.
 - Process limits have been tested with cgroup v1 only. WSL2 and most current systems use v2. Memory limits have been tested with both.
 
 ## Tests

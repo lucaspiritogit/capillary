@@ -222,7 +222,7 @@ for when in created running; do
   o=$(t docker cp e2e:/nope "$d/x" 2>&1); check "cp of a missing file ($when)" "1 1" "$? $(echo "$o" | grep -c 'Could not find')"
   [ $when == created ] && { t docker start e2e >/dev/null; nap .3; }
 done
-check "cp of everything skips /proc" "0 0" "$(cp_ e2e:/ - >"$d/all.tar"; echo $? $(tar tf "$d/all.tar" | grep -c '^/*proc/.'))"
+check "cp of everything skips /proc" "0 0" "$(cp_ e2e:/ - >"$d/all.tar"; echo $? $(tar tf "$d/all.tar" 2>/dev/null | grep -c '^/*proc/.'))"
 for l in up/etc abs rel; do cp_ "$d/ev" e2e:/$l/e2e-$(basename $l); done
 check "cp follows links inside only" "0 3" "$(ls /etc | grep -c '^e2e-') $(t docker exec e2e ls /etc | grep -c '^e2e-')"
 python3 -I - "$d" <<'P'
@@ -249,6 +249,14 @@ t docker pull -q mirror.gcr.io/library/busybox:latest >/dev/null; t docker rmi m
 check "no leftover files"    "0"         "$(ls /var/lib/capillary/tmp | wc -l)"
 t docker image prune -f >/dev/null 2>&1
 check "clear build cache"    "0 0"       "$(t docker builder prune -af >/dev/null 2>&1; echo $? $(ls /var/lib/capillary/layers/*.built 2>/dev/null | wc -l))"
+
+# Usage
+t docker run -d --name e2e -m 100m $IMG sh -c 'while :; do :; done' >/dev/null
+check "stats"                "busy 100MiB 1" "$(t docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' e2e | awk '{print ($1+0 > 30 ? "busy" : $1), $4, $5}')"
+check "stats keep coming"    "yes"       "$(curl -s -m $((5*SLOW)) --unix-socket /run/capillary.sock http://x/containers/e2e/stats | awk 'END {print (NR > 1 ? "yes" : NR)}')"
+t docker rm -f e2e >/dev/null; t docker create --name e2e -v e2evol:/v $IMG true >/dev/null
+check "system df"            "0/1 1/$(docker volume ls -q | wc -l)" "$(t docker system df --format '{{.Type}} {{.Active}}/{{.TotalCount}}' | awk '/^Containers|^Local/ {print $NF}' | xargs)"
+t docker rm e2e >/dev/null
 
 # Dashboard
 W=http://127.0.0.1:${PORT:-7117}; T="X-Capillary-Token: $(cat /var/lib/capillary/token)"
