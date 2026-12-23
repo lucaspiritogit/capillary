@@ -100,7 +100,6 @@ pub shareable extern service C {
     fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
     fn ptsname(fd: i32, mut buf: [u8]) -> i32 = "ptsname_r"
     fn getpid() -> i32 = "getpid"
-    fn pidpath(pid: i32, mut buf: [u8]) -> i32 = "proc_pidpath"
     fn open_tree(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn move_mount(nr: i64, ...from: i64, @ptr from_path: [u8], to: i64, @ptr to_path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn utimens(dir: i32, @ptr path: [u8], times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"

@@ -54,7 +54,7 @@ With the context, set `DOCKER_BUILDKIT=0` to build images.
 
 - **The window** is a native app, not a web page. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
 - **Published ports** open on `127.0.0.1`, also those below 1024. Unlike in Docker, other computers cannot reach them. If another program has the port, the container runs without it, and the window and the terminal say so.
-- **Folders** below `/Users` can be mounted with `-v`. With any other folder of the Mac, such as `/tmp`, the container does not start. The exceptions are `/bin`, `/dev`, `/etc`, `/sbin`, `/usr` and `/var`, which stand for the virtual machine's own folders.
+- **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
 - **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost.
 - **Memory:** the virtual machine can use up to 2 GB and 4 processors. Idle, it takes about 180 MB.
 
@@ -85,7 +85,7 @@ cap-docker volume ls
 cap-docker cp db:/etc/my.cnf .
 ```
 
-Volumes work as in Docker. A new, empty volume starts with what the image has in that folder. Folders that an image declares with `VOLUME` get an unnamed volume, which `rm -v` and `run --rm` delete with the container. Volumes always use the local disk: other drivers and driver options are refused.
+Volumes work as in Docker. A new, empty volume starts with what the image has in that folder. Folders that an image declares with `VOLUME` get an unnamed volume, which `rm -v` and `run --rm` delete with the container. Images pulled before the engine had this must be pulled again for it. Volumes always use the local disk: other drivers and driver options are refused.
 
 `docker cp` works in both directions, also with a stopped container.
 

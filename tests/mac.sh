@@ -98,7 +98,7 @@ ip=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
 # Folders that the VM does not have
 mkdir "$d/new"; run -v "$d/new:/m" "$IMG" touch /m/out; check "bind mount is written to" "out" "$(ls "$d/new")"
 other=$(mktemp -d /private/tmp/capmac.XXXXXX); echo from-host >"$other/f"
-for p in "$other" "$other/none" /tmp /Volumes /opt/capmac; do
+for p in "$other" "$other/none" /tmp /Volumes /opt/capmac /etc /var/lib/x; do
   o=$(run -v "$p:/m" "$IMG" echo ran 2>&1); check "refuses -v $p" "failed, named" "$([ $? = 0 ] || printf 'failed, '; [[ $o == *"$p"* && $o != ran* ]] && echo named)"
 done
 rm -r "$other"

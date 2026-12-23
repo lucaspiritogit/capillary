@@ -11,6 +11,7 @@ mount -t sysfs sys /sys
 mount -t cgroup2 cgroup /sys/fs/cgroup
 mount -t devpts devpts /dev/pts
 mount -t tmpfs run /run
+: >/run/on-mac # Tells the engine to refuse folders that are not the Mac's.
 dmesg -n 1
 
 off() {
