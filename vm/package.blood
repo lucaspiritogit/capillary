@@ -1,0 +1,22 @@
+/// The small Linux VM on macOS. It is its own package, so a Linux build never needs `objc`.
+/// macOS runs VMs only for a program signed with the entitlement, so sign it after every build:
+///   blood build vm.main -o ../capillary-vm
+///   codesign --force --sign - --entitlements vm.entitlements ../capillary-vm
+Package {
+    name: "capillary-vm"
+    version: "0.0.1"
+    entry: "vm.main"
+    deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "fork", "_exit", "read", "write", "close", "open", "fcntl", "ftruncate", "flock", "fchmod", "unlink", "umask", "accept", "shutdown", "signal", "poll", "access", "memmove",
+            "capillary_vm_*",
+            "objc_*", "sel_*", "class_*", "object_*", "_Block_*",
+            "dispatch_*", "_dispatch_*", "CFRunLoopRun",
+            "alloc", "new", "init*", "set*", "stringWithUTF8String:", "UTF8String", "fileURLWithPath:", "arrayWithObject:", "firstObject",
+            "localizedDescription", "validateWithError:", "startWithCompletionHandler:", "stopWithCompletionHandler:",
+            "requestStopWithError:", "socketDevices", "connectToPort:completionHandler:", "fileDescriptor", "close",
+        ]
+        macos: Link { frameworks: ["Foundation", "Virtualization"] }
+    }
+}

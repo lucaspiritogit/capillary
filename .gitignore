@@ -1,3 +1,5 @@
 .blood/
 /capillary
 /capillary-dashboard
+/capillary-vm
+/vm/guest/out/

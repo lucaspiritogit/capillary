@@ -1,0 +1,135 @@
+/// Passes each vsock connection from the Mac on to the engine's socket. Ends when the Mac
+/// presses the power button, and `init` then shuts the guest down.
+namespace guest
+
+const SOCK: str = "/run/capillary.sock"
+const PORT: u32 = 1024
+
+@derive(Copy) @repr(C) struct PollFd { fd: i32, events: i16, revents: i16 }
+@repr(C) struct Vsock { family: u16, pad: u16, port: u32, cid: u32, flags: u32 }
+@repr(C) struct Unix { family: u16, path: [u8; 108] }
+
+shareable extern service C {
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn exit_now(code: i32) = "_exit"
+    fn waitpid(pid: i32, status: u64, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn close(fd: i32) -> i32 = "close"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn poll(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn line(fd: i32, op: u64, ...@ptr mut req: [u32]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, at: Vsock, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn connect(fd: i32, to: Unix, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
+    fn usleep(us: u32) -> i32 = "usleep"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { C } {
+        try { serve()?; 0 } catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("capillary guest: the connection to the Mac failed, errno ${code}"); 1 },
+        }
+    }
+}
+
+fn serve() -> () needs { C, std.sys.Stdio } fails { std.os.Errno } {
+    let tries: u32 = 0
+    loop {
+        match (try engine()) {
+            .Ok(fd) => { let _ = C.close(fd); break },
+            .Err(e) => { tries = tries + 1; if tries > 1000 { fail std.os.Errno { code: e.code } } },
+        }
+        let _ = C.usleep(10000)
+    }
+    let door = C.socket(40, 1, 0)?
+    let _ = C.bind(door, Vsock { family: 40, pad: 0, port: PORT, cid: 4294967295, flags: 0 }, 16)?
+    let _ = C.listen(door, 128)?
+    // With these ignored, a lost connection is an error code, and finished children need no reaping.
+    let _ = C.signal(13, 1)
+    let _ = C.signal(17, 1)
+    let wait = [ready(door), ready(power_button())]
+    std.sys.Stdio.eprintln("capillary guest ready")
+    loop {
+        let _ = (try C.poll(mut wait, -1)).ok()
+        if wait[1].revents != 0 { return }
+        if wait[0].revents == 0 { continue }
+        let conn = C.accept(door, 0, 0) ?? -1
+        if conn < 0 { continue }
+        if (C.fork() ?? -1) == 0 {
+            let _ = C.close(door)
+            carry(conn)
+            C.exit_now(0)
+        }
+        let _ = C.close(conn)
+    }
+}
+
+fn ready(fd: i32) -> PollFd { PollFd { fd, events: 1, revents: 0 } }
+
+/// Alpine's kernel has no driver for the power button, so this watches its GPIO line directly.
+fn power_button() -> i32 needs { C } {
+    let chip = C.open(std.bytes.of_str("/dev/gpiochip0\0"), 0, 0) ?? -1
+    // struct gpio_v2_line_request: one input line, reporting both edges.
+    let req: [u32; 148] = [0; 148]
+    req[0] = 6
+    req[72] = 52
+    req[140] = 1
+    let _ = (try C.line(chip, 0xC250B407, mut req)).ok()
+    if req[147] == 0 { -1 } else { req[147].to_i32() }
+}
+
+fn engine() -> i32 needs { C } fails { std.os.Errno } {
+    let at = Unix { family: 1, path: [0; 108] }
+    let i: u64 = 0
+    for b in std.bytes.of_str(SOCK) { at.path[i] = b; i = i + 1 }
+    let fd = C.socket(1, 1, 0)?
+    try { let _ = C.connect(fd, at, 110)? } catch { std.os.Errno { code } => { let _ = C.close(fd); fail std.os.Errno { code } } }
+    fd
+}
+
+/// Copies one connection both ways, one process per direction, so a full one never blocks the other.
+fn carry(conn: i32) needs { C } {
+    let up = engine() ?? -1
+    if up < 0 { return }
+    let buf: [u8; 65536] = [0; 65536]
+    let kid = C.fork() ?? -1
+    if kid == 0 {
+        while pass(up, conn, mut buf) {}
+        C.exit_now(0)
+    }
+    // The engine's socket reports nothing here until the engine has closed it.
+    let wait = [ready(conn), PollFd { fd: up, events: 0, revents: 0 }]
+    loop {
+        let ms = if wait[0].fd < 0 { 1000 } else { -1 }
+        let _ = (try C.poll(mut wait, ms)).ok()
+        if wait[1].revents != 0 { break }
+        if wait[0].revents != 0 {
+            if !pass(conn, up, mut buf) { wait[0].fd = -1 }
+        } else if (try C.send(conn, buf[0..0], 0)) is .Err(_) {
+            // The client did not only finish sending: it left. Hanging up tells the engine.
+            let _ = (try C.kill(kid, 9)).ok()
+            return
+        }
+    }
+    let _ = (try C.waitpid(kid, 0, 0)).ok()
+}
+
+/// Moves what is ready. At the end of the data, or if `to` is gone, passes that on and returns false.
+fn pass(from: i32, to: i32, mut buf: [u8]) -> bool needs { C } {
+    let n = (C.read(from, mut buf) ?? 0).to_u64()
+    let at: u64 = 0
+    while at < n {
+        let put = C.write(to, buf[at..n]) ?? 0
+        if put <= 0 { return false }
+        at = at + put.to_u64()
+    }
+    if n == 0 { let _ = C.shutdown(to, 1) }
+    n > 0
+}

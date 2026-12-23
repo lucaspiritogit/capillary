@@ -1,0 +1,62 @@
+#!/bin/sh
+# The first process of the guest: sets up the machine, runs the engine, and shuts everything down.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+data=/var/lib/capillary
+/bin/busybox --install -s
+mount -t devtmpfs dev /dev
+exec </dev/hvc0 >/dev/hvc0 2>&1
+mkdir -p /proc /sys /run /tmp /dev/pts $data
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t cgroup2 cgroup /sys/fs/cgroup
+mount -t devpts devpts /dev/pts
+mount -t tmpfs run /run
+dmesg -n 1
+
+off() {
+    [ "$1" ] && echo "capillary guest: $1"
+    sync
+    poweroff -f
+}
+
+# The files stay in memory for as long as they exist, so what is no longer needed is removed.
+while read -r m; do insmod "/modules/$m" || echo "capillary guest: could not load $m"; done </modules/order
+rm -r /modules
+
+# Only a disk that starts with zeros is new. Anything else that does not mount is left alone.
+if ! mount -t ext4 -o discard /dev/vda $data 2>/dev/null; then
+    cmp -s -n 1048576 /dev/vda /dev/zero || off "the disk is not blank and could not be mounted as ext4. It was not changed."
+    mke2fs -q -t ext4 -m 0 /dev/vda && mount -t ext4 -o discard /dev/vda $data || off "could not format the disk"
+fi
+
+mkdir -p /Users
+mount -t virtiofs users /Users 2>/dev/null
+hostname capillary
+ip link set lo up
+ip link set eth0 up
+udhcpc -b -S -i eth0 >/dev/null
+
+# The clock is right at boot, but stands still while the Mac sleeps.
+while sleep 60; do
+    d=$(($(cat /sys/class/rtc/rtc0/since_epoch) - $(date +%s)))
+    [ ${d#-} -gt 2 ] && hwclock -u -s
+done &
+
+capillary --dashboard off &
+engine=$!
+guest &
+trap : TERM INT
+wait -n
+kill -0 $engine 2>/dev/null || echo "capillary guest: the engine stopped"
+
+# Containers get five seconds to finish while the engine can still record how they ended.
+for sig in TERM KILL; do
+    for p in $data/pids/*; do kill -$sig "${p##*/}" 2>/dev/null; done
+    n=0
+    while [ "$(ls $data/pids)" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+done
+kill -9 -1
+cd /
+n=0
+until umount $data || [ $n = 20 ]; do sleep 0.1; n=$((n + 1)); done
+off

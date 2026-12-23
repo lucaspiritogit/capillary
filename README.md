@@ -116,6 +116,7 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `sys.blood` | System calls |
 | `mac.blood` | The daemon on macOS |
 | `mac/` | Its window, a separate Blood package |
+| `vm/` | Work in progress: a small Linux VM for macOS that runs Capillary's own engine, so Docker isn't needed. `install.sh` doesn't use it yet. `vm/guest/` builds its Linux image |
 
 ## What is missing
 

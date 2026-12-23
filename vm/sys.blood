@@ -1,0 +1,171 @@
+/// The C and Objective-C calls this program makes, and the byte forwarder.
+namespace vm
+
+/// Any Objective-C object, class, selector or dispatch object.
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) pub struct PollFd { fd: i32, events: i16, revents: i16 }
+
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const POLLGONE: i16 = 24
+
+pub extern service C {
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn exit_now(code: i32) = "_exit"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn poll(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
+}
+
+pub extern service Mac {
+    fn class(@ptr name: [u8]) -> Option<Obj> = "objc_getClass"
+    fn sel(@ptr name: [u8]) -> Obj = "sel_registerName"
+    fn new_class(parent: Obj, @ptr name: [u8], extra: u64) -> Obj = "objc_allocateClassPair"
+    fn add_method1(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>, @ptr types: [u8]) -> u8 = "class_addMethod"
+    fn add_method2(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>, @ptr types: [u8]) -> u8 = "class_addMethod"
+    fn register(cls: Obj) = "objc_registerClassPair"
+    fn instance(cls: Obj, extra: u64) -> Obj = "class_createInstance"
+    fn state(me: Obj) -> Obj = "object_getIndexedIvars"
+    fn load(@ptr mut to: [u64], from: Obj, n: u64) = "memmove"
+    fn store(to: Obj, @ptr from: [u64], n: u64) = "memmove"
+
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("new") fn new(cls: Obj) -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, @ptr s: [u8]) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<str>
+    @objc("fileURLWithPath:") fn url(cls: Obj, path: Obj) -> Obj
+    @objc("arrayWithObject:") fn array(cls: Obj, item: Obj) -> Obj
+    @objc("firstObject") fn first(list: Obj) -> Obj
+    @objc("localizedDescription") fn description(error: Obj) -> Option<Obj>
+    @objc("initWithFileDescriptor:") fn init_file(o: Obj, fd: i32) -> Obj
+
+    @objc("initWithKernelURL:") fn init_kernel(o: Obj, url: Obj) -> Obj
+    @objc("setInitialRamdiskURL:") fn set_initrd(o: Obj, url: Obj)
+    @objc("setCommandLine:") fn set_command_line(o: Obj, line: Obj)
+    @objc("initWithFileHandleForReading:fileHandleForWriting:") fn init_serial(o: Obj, input: Option<Obj>, output: Obj) -> Obj
+    @objc("initWithURL:readOnly:error:") fn init_disk(o: Obj, url: Obj, read_only: bool, mut error: Option<Obj>) -> Option<Obj>
+    @objc("initWithAttachment:") fn init_attached(o: Obj, attachment: Obj) -> Obj
+    @objc("setAttachment:") fn set_attachment(o: Obj, attachment: Obj)
+    @objc("initWithURL:readOnly:") fn init_shared(o: Obj, url: Obj, read_only: bool) -> Obj
+    @objc("initWithDirectory:") fn init_share(o: Obj, dir: Obj) -> Obj
+    @objc("initWithTag:") fn init_tag(o: Obj, tag: Obj) -> Obj
+    @objc("setShare:") fn set_share(o: Obj, share: Obj)
+
+    @objc("setCPUCount:") fn set_cpus(o: Obj, n: u64)
+    @objc("setMemorySize:") fn set_memory(o: Obj, bytes: u64)
+    @objc("setBootLoader:") fn set_boot(o: Obj, loader: Obj)
+    @objc("setSerialPorts:") fn set_serial(o: Obj, list: Obj)
+    @objc("setStorageDevices:") fn set_storage(o: Obj, list: Obj)
+    @objc("setNetworkDevices:") fn set_network(o: Obj, list: Obj)
+    @objc("setSocketDevices:") fn set_sockets(o: Obj, list: Obj)
+    @objc("setDirectorySharingDevices:") fn set_shares(o: Obj, list: Obj)
+    @objc("setEntropyDevices:") fn set_entropy(o: Obj, list: Obj)
+    @objc("setMemoryBalloonDevices:") fn set_balloon(o: Obj, list: Obj)
+    @objc("validateWithError:") fn validate(o: Obj, mut error: Option<Obj>) -> bool
+
+    @objc("initWithConfiguration:") fn init_vm(o: Obj, config: Obj) -> Obj
+    @objc("setDelegate:") fn set_delegate(vm: Obj, to: Obj)
+    @objc("startWithCompletionHandler:") fn start(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
+    @objc("requestStopWithError:") fn request_stop(vm: Obj, mut error: Option<Obj>) -> bool
+    @objc("stopWithCompletionHandler:") fn stop(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
+    @objc("socketDevices") fn sockets(vm: Obj) -> Obj
+    @objc("connectToPort:completionHandler:") fn connect(dev: Obj, port: u32, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>)
+    @objc("fileDescriptor") fn descriptor(conn: Obj) -> i32
+    @objc("close") fn close(conn: Obj)
+
+    @objc_block("once") fn on_done(f: Option<Obj> -> ()) -> objc.OnceBlock<fn(Option<Obj>)>
+    @objc_block("once") fn on_connect(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>
+
+
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_read") fn readable() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_signal") fn signalled() -> std.ffi.Ptr<u8>
+    fn source(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, queue: std.ffi.Ptr<u8>) -> Obj = "dispatch_source_create"
+    fn set_context(source: Obj, me: Obj) = "dispatch_set_context"
+    fn set_handler(source: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_source_set_event_handler_f"
+    fn resume(source: Obj) = "dispatch_resume"
+    fn time(base: u64, ns: i64) -> u64 = "dispatch_time"
+    fn after(when: u64, queue: std.ffi.Ptr<u8>, me: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_after_f"
+    fn run() = "CFRunLoopRun"
+
+    @c_symbol("capillary_vm_probe") fn probe_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_late") fn late_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_accept") fn accept_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_signal") fn signal_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_force") fn force_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_stopped") fn stopped_cb() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @c_symbol("capillary_vm_failed") fn failed_cb() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>
+}
+
+/// Text as C wants it: bytes with a zero at the end.
+pub fn z(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0)
+    out
+}
+
+pub fn say(text: str) needs { C } { let _ = (try C.write(2, "capillary-vm: ${text}\n")).ok() }
+
+/// Prints why the program cannot go on, and ends it. The VM ends with it.
+pub fn die(text: str) needs { C } {
+    say(text)
+    C.exit_now(1)
+}
+
+fn pollfd(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
+
+/// Copies bytes until both sides have finished, the same way as `relay` in ../mac.blood.
+pub fn relay(conn: i32, up: i32) needs { C, std.os.Libc } {
+    let ends: [i32; 2] = [conn, up]
+    let wait: [PollFd; 2] = [pollfd(conn), pollfd(up)]
+    let held: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let buf: [u8; 65536] = [0; 65536]
+    for fd in ends { let _ = (try std.os.fcntl_nonblocking(fd, true)).ok() }
+    while wait[0].fd >= 0 || wait[1].fd >= 0 {
+        let ms: i32 = if wait[0].fd < 0 { 1000 } else { -1 }
+        let n = C.poll(mut wait, ms) ?? 0
+        if n == 0 && gone(conn) { return }
+        for i in 0..2u64 {
+            if wait[i].revents == 0 { continue }
+            let to = ends[1 - i]
+            if held[i].len() == 0 {
+                let got = C.read(ends[i], mut buf) ?? 0
+                if got > 0 {
+                    held[i].push_bytes(buf[0..got.to_u64()])
+                    wait[i] = PollFd { fd: to, events: POLLOUT, revents: 0 }
+                } else {
+                    let _ = C.shutdown(to, 1)
+                    wait[i].fd = -1
+                }
+                continue
+            }
+            let put = try { C.write(to, held[i].view_of())? } catch { std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { -1 } }
+            if put < 0 {
+                if i == 1 { return }
+                // The engine takes no more input, but its answer may still be on the way.
+                wait[i].fd = -1
+                continue
+            }
+            held[i].consume(put.to_u64())
+            if held[i].len() == 0 { wait[i] = pollfd(ends[i]) }
+        }
+    }
+}
+
+/// After the client's last byte: whether it left for good, or only finished sending.
+fn gone(conn: i32) -> bool needs { C } {
+    let set: [PollFd; 1] = [PollFd { fd: conn, events: POLLOUT, revents: 0 }]
+    let _ = (try C.poll(mut set, 0)).ok()
+    set[0].revents & POLLGONE != 0
+}
