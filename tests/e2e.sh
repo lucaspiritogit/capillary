@@ -131,6 +131,9 @@ head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$
 check "large context"        "1"         "$(b -t capillary-e2e:big "$d" | grep -c 'Successfully tagged')"
 check "large file is intact" "$(sha256sum <"$d/big")" "$(sha256sum <"$(ls -t /var/lib/capillary/layers/*/big | head -1)")"
 t docker rmi capillary-e2e:big >/dev/null
+head -c 3000 /dev/urandom | curl -s -o /dev/null --unix-socket /run/capillary.sock -X POST -H "Content-Type: application/x-tar" --data-binary @- http://x/build
+t docker pull -q mirror.gcr.io/library/busybox:latest >/dev/null; t docker rmi mirror.gcr.io/library/busybox:latest >/dev/null
+check "no leftover files"    "0"         "$(ls /var/lib/capillary/tmp | wc -l)"
 t docker image prune -f >/dev/null 2>&1
 check "clear build cache"    "0 0"       "$(t docker builder prune -af >/dev/null 2>&1; echo $? $(ls /var/lib/capillary/layers/*.built 2>/dev/null | wc -l))"
 

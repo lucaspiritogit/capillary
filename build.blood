@@ -24,7 +24,10 @@ pub fn build(conn: i32, r: Req, mut carry: std.bytes.Bytes) needs { C, std.sys.F
     let dir = "${ROOT}/tmp/build-${id}"
     let ctx = "${dir}/ctx"
     mkdirs(ctx)
-    receive(conn, r, mut carry, ctx)?
+    if (try receive(conn, r, mut carry, ctx)) is .Err(e) {
+        let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+        fail fault(e.status, e.msg)
+    }
     begin_chunks(conn, "application/json")?
     let end = try { run_build(conn, r, id, dir)?; "" } catch {
         Fault { msg, .. } => "{\"errorDetail\":{\"message\":${q(msg)}},\"error\":${q(msg)}}\r\n",

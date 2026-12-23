@@ -250,8 +250,8 @@ fn fetch_layers(layers: Vec<Layer>, base: str, token: str, conn: i32) needs { C,
             progress(conn, "Pull complete", sub(j.1, 0, 12))
         } else {
             bad = slurp("${j.2}.err") ?? "unpacking a layer failed"
-            let _ = (try C.unlink(z("${j.2}.err"))).ok()
         }
+        let _ = (try C.unlink(z("${j.2}.err"))).ok()
         let _ = (try std.sys.Fs.remove_tree(j.2)).ok()
     }
     if !bad.is_empty() { fail fault(500, bad) }
