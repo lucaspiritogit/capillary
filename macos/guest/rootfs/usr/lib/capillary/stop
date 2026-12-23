@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs on every shutdown. Gives containers 8 seconds to stop, then unmounts the data disk.
+cd /
+for p in /var/lib/capillary/containers/*/pid; do
+    [ -e "$p" ] || continue
+    id=${p%/pid}
+    curl -s -m 20 -X POST --unix-socket /run/capillary.sock "http://localhost/containers/${id##*/}/stop?t=8" &
+done
+wait
+killall capillary 2>/dev/null
+tries=0
+while grep -q ' /var/lib/capillary ' /proc/mounts; do
+    umount /var/lib/capillary 2>/dev/null && break
+    tries=$((tries + 1))
+    [ $tries -ne 20 ] || killall -9 capillary curl 2>/dev/null
+    if [ $tries -ge 40 ]; then
+        echo "capillary: the data disk is busy"
+        mount -o remount,ro /var/lib/capillary
+        break
+    fi
+    usleep 100000
+done
+sync
+echo "capillary: stopped"

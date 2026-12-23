@@ -1,0 +1,13 @@
+# busybox init runs these. A service that ends is started again.
+::sysinit:/usr/lib/capillary/boot
+::respawn:/usr/lib/capillary/log
+::respawn:/usr/lib/capillary/engine
+::respawn:/sbin/udhcpc -f -i eth0 -s /usr/lib/capillary/dhcp
+::respawn:/usr/lib/capillary/clock
+::respawn:/usr/lib/capillary/power
+# The contract with the Mac app. See macos/guest/README.md.
+::respawn:/usr/bin/socat -t 5 VSOCK-LISTEN:7117,fork,backlog=128 TCP:127.0.0.1:7117
+::respawn:/usr/bin/socat VSOCK-LISTEN:7118,fork EXEC:/usr/lib/capillary/ready
+::respawn:/usr/bin/socat VSOCK-LISTEN:7119,fork EXEC:/usr/lib/capillary/control
+::respawn:/usr/bin/socat VSOCK-LISTEN:7120,fork,backlog=128 EXEC:/usr/lib/capillary/port,nofork
+::shutdown:/usr/lib/capillary/stop

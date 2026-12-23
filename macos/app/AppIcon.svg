@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- A vessel that splits into capillaries and joins again. The tile follows Apple's icon grid: 824 of 1024. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#cf2a45"/>
+      <stop offset="1" stop-color="#7d0d21"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="12"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="edge"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)" filter="url(#shadow)"/>
+  <g clip-path="url(#edge)" fill="none" stroke="#fff3f1" stroke-linecap="round">
+    <path stroke-width="92" d="M60 512H262M762 512H964"/>
+    <path stroke-width="50" d="M286 512C376 512 362 300 512 300S648 512 738 512"/>
+    <path stroke-width="50" d="M262 512H762"/>
+    <path stroke-width="50" d="M286 512C376 512 362 724 512 724S648 512 738 512"/>
+  </g>
+</svg>

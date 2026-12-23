@@ -1,0 +1,3 @@
+#!/bin/sh
+# Copies the engine's messages to the console, without the token: the app keeps the console in a file.
+while read -r line; do echo "${line%%#token=*}"; done <>/run/engine.log

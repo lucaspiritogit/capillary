@@ -135,8 +135,8 @@ fn checked(r: Reply, digest: str, what: str) fails { Fault } {
 
 const MANIFESTS: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
-/// Read from the C library's own loader name, which differs per processor.
-pub fn arch() -> str needs { std.sys.Fs } { if exists("/lib64/ld-linux-x86-64.so.2") { "amd64" } else { "arm64" } }
+/// This machine's processor as the kernel reports it, in Docker's spelling.
+pub fn arch() -> str { if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" } }
 
 pub fn strs(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
     match c.opt_field(key)? { .Some(v) => v.decode<Vec<str>>()?, .None => [] }

@@ -1,0 +1,8 @@
+#!/bin/sh
+# The virtual power button, which is what requestStop() in the Mac app presses.
+for d in /sys/class/input/event*; do
+    [ "$(cat "$d/device/name" 2>/dev/null)" = gpio-keys ] || continue
+    head -c 1 "/dev/input/${d##*/}" >/dev/null && exec poweroff
+done
+echo "capillary: no power button"
+exec sleep 2147483647

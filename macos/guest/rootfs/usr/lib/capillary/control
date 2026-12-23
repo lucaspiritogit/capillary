@@ -1,0 +1,18 @@
+#!/bin/sh
+# Obeys one line from the app and answers with "ok" or an error.
+read -r word value
+case $word in
+time)
+    case $value in '' | *[!0-9]*) echo "error: time needs seconds since 1970"; exit ;; esac
+    date -s "@$value" >/dev/null || { echo "error: could not set the time"; exit; }
+    if read -r hard </sys/class/rtc/rtc0/since_epoch; then echo $((value - hard)) > /run/clock-offset; fi
+    echo ok
+    ;;
+shutdown)
+    echo ok
+    poweroff
+    ;;
+*)
+    echo "error: unknown command"
+    ;;
+esac

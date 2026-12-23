@@ -90,8 +90,8 @@ fn limit(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
     if s.memory > 0 {
         mkdirs(mem)
         put(if v2 { "${mem}/memory.max" } else { "${mem}/memory.limit_in_bytes" }, "${s.memory}")?
-        // Without this, version 2 lets a container swap instead of stopping at its limit. Docker allows the same amount.
-        if exists("${mem}/memory.swap.max") { put("${mem}/memory.swap.max", "${s.memory}")? }
+        // As in Docker, a container may swap as much again. Without this, cgroup v2 lets it swap without limit.
+        if v2 && exists("${mem}/memory.swap.max") { put("${mem}/memory.swap.max", "${s.memory}")? }
         put("${mem}/cgroup.procs", "${pid}")?
     }
     if s.pids > 0 {

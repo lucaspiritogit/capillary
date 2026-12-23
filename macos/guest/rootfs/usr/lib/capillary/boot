@@ -1,0 +1,43 @@
+#!/bin/sh
+# Prepares the system once, before the services start. If something is wrong, the message goes to
+# the app through the "ready" port, and the engine stays off.
+fail() {
+    echo "capillary: $1"
+    echo "$1" > /run/error
+    exit 1
+}
+
+mount -t tmpfs -o nosuid,nodev,mode=755 run /run
+mount -t tmpfs -o nosuid,nodev tmp /tmp
+mkdir -p /dev/pts /dev/shm /dev/mqueue
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs -o nosuid,nodev shm /dev/shm
+mount -t mqueue mqueue /dev/mqueue
+mount -t cgroup2 cgroup /sys/fs/cgroup
+mkfifo -m 600 /run/engine.log
+echo 0 > /run/clock-offset
+: > /run/resolv.conf
+hostname capillary
+ip link set lo up
+for m in $(cat /etc/modules); do modprobe "$m" || echo "capillary: could not load $m"; done
+
+disk=
+for d in /sys/block/vd*; do
+    d=/dev/${d##*/}
+    [ ! -b "$d" ] || [ "$(head -c 4 "$d")" = hsqs ] || disk=$d
+done
+[ -n "$disk" ] || fail "no data disk is attached"
+
+# Only an empty disk is ever formatted. mke2fs writes the start of the disk last, so one that was
+# interrupted counts as empty. It also refuses by itself if it recognises other data.
+if [ "$(hexdump -s 1080 -n 2 -e '1/2 "%04x"' "$disk")" = ef53 ]; then
+    e2fsck -p "$disk"
+    [ $? -lt 4 ] || fail "the data disk is damaged and could not be repaired automatically"
+elif [ "$(head -c 4096 "$disk" | tr -d '\0' | wc -c)" = 0 ]; then
+    echo "capillary: formatting the new data disk"
+    mke2fs -q -t ext4 -m 1 -L capillary "$disk" </dev/null || fail "the data disk could not be formatted"
+else
+    fail "the data disk holds something else, so it was left alone"
+fi
+# nodelalloc: what the engine wrote is safe after 5 seconds, not 30, if the app or the Mac crashes.
+mount -t ext4 -o noatime,nodelalloc "$disk" /var/lib/capillary || fail "the data disk could not be mounted"

@@ -3,3 +3,9 @@
 /capillary-dashboard
 /capillary-vm
 /vm/guest/out/
+/capillary-arm64
+/macos/guest/cache/
+/macos/guest/out/
+/macos/app/.build/
+/macos/app/out/
+/macos/out/

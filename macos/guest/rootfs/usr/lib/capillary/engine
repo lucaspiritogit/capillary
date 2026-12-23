@@ -1,0 +1,6 @@
+#!/bin/sh
+[ ! -e /run/error ] || exec sleep 2147483647
+# Containers inherit these limits. They are the usual ones on a Debian server.
+ulimit -Hn 524288
+ulimit -Sn 1024
+exec capillary >/run/engine.log 2>&1

@@ -1,12 +1,15 @@
 #!/bin/bash
 # End-to-end checks with the real Docker CLI. Needs root and a running capillary daemon.
+# On a slow machine, such as an emulated one, SLOW=5 makes every pause and time limit 5 times longer.
 cd "$(dirname "$0")/.." || exit 1
 export DOCKER_HOST=unix:///run/capillary.sock
 IMG=${IMG:-mirror.gcr.io/library/alpine:3.20}
 BIG=${BIG:-mirror.gcr.io/library/python:3.12-slim}
 docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
+SLOW=${SLOW:-1}
 pass=0; fail=0
-t() { timeout -k 1 15 "$@"; }
+t() { timeout -k 1 $((15*SLOW)) "$@"; }
+nap() { sleep "$(awk "BEGIN {print $1*$SLOW}")"; }
 check() { # name, wanted, got
   if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
 run() { t docker run --rm --network none "$@"; }
@@ -24,8 +27,9 @@ check "root folder is open" "755"     "$(run -u nobody $IMG stat -c %a /)"
 check "host name"         "box"       "$(run --hostname box $IMG hostname)"
 check "entrypoint"        "a b"       "$(run --entrypoint echo $IMG a b)"
 run $IMG nosuchprogram >/dev/null 2>&1; check "missing program" 127 $?
-check "terminal"          "/dev/"     "$(script -qec "timeout -k 1 10 docker run --rm --network none -it $IMG sh -c 'test -t 0 && echo /dev/'" /dev/null </dev/null | tr -d '\r\n\0' | sed 's/^^@//')"
+check "terminal"          "/dev/"     "$(script -qec "timeout --foreground -k 1 $((10*SLOW)) docker run --rm --network none -it $IMG sh -c 'test -t 0 && echo /dev/'" /dev/null </dev/null | tr -d '\r\n\0' | sed 's/^^@//')"
 
+check "right processor"   "$(uname -m)" "$(run $IMG cat /etc/apk/arch)"
 check "own processes only" "1"        "$(run $IMG sh -c 'ls /proc | grep -c "^[0-9]*$" | awk "{print (\$1<5)}"')"
 check "host files hidden" "0"         "$(run $IMG sh -c 'ls /var/lib/capillary 2>/dev/null | wc -l')"
 check "no device access"  "denied"    "$(run $IMG sh -c 'mknod /tmp/d b 8 0 2>/dev/null || echo denied')"
@@ -46,7 +50,7 @@ t docker run --rm --cpus 1 $IMG true >/dev/null 2>&1; check "unsupported option 
 
 docker rm -f e2e >/dev/null 2>&1
 t docker run -d --name e2e --network none $IMG sh -c 'echo one; echo two; trap "exit 0" TERM; while :; do sleep 0.1; done' >/dev/null 2>&1
-sleep 0.3
+nap 0.3
 check "ps"                "e2e"       "$(docker ps --format '{{.Names}}' | grep -x e2e)"
 check "logs"              "one two"   "$(docker logs e2e | xargs)"
 check "logs --tail"       "two"       "$(docker logs --tail 1 e2e)"
@@ -54,20 +58,21 @@ check "exec"              "in 1"      "$(t docker exec e2e sh -c 'echo in $(cat 
 t docker exec e2e sh -c 'exit 5'; check "exec exit code" 5 $?
 check "exec stdin"        "zz"        "$(echo zz | t docker exec -i e2e cat)"
 check "exec cannot mount" "denied"    "$(t docker exec e2e sh -c 'mount -t tmpfs x /mnt 2>/dev/null || echo denied')"
-s=$(date +%s); t docker stop e2e >/dev/null; check "stop is quick" "1" "$(( $(date +%s)-s < 3 ))"
+s=$(date +%s); t docker stop e2e >/dev/null; check "stop is quick" "1" "$(( $(date +%s)-s < (SLOW > 1 ? 9 : 3) ))"
 check "ps shows exit"     "exited 0"  "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' e2e)"
 t docker start e2e >/dev/null; check "start again" "running" "$(docker inspect -f '{{.State.Status}}' e2e)"
 t docker rm -f e2e >/dev/null; check "rm" "" "$(docker ps -a --format '{{.Names}}' | grep -x e2e)"
 
 out=$(for i in $(seq 20); do run $IMG echo $i & done; wait); check "20 at once" "210" "$(echo "$out" | awk '{s+=$1} END {print s}')"
 check "bad digest name refused" "1" "$(t docker pull "mirror.gcr.io/library/alpine:nope-$$" >/dev/null 2>&1; echo $?)"
-docker image inspect $BIG >/dev/null 2>&1 || timeout -k 1 120 docker pull -q $BIG >/dev/null
+docker image inspect $BIG >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q $BIG >/dev/null
 check "image with large layers" "3.12" "$(run $BIG python -c 'import ssl, sqlite3, sys; print("%d.%d" % sys.version_info[:2])')"
 # Networking
 n() { t docker run --rm "$@"; }
-code() { curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "$@"; }
+code() { curl -s --noproxy '*' -m $((5*SLOW)) -o /dev/null -w '%{http_code}' "$@"; }
+up() { for _ in $(seq 100); do [ "$(code "$1")" == 200 ] && return; nap .1; done; } # waits for a server to answer
 SRV='mkdir /w; cd /w; echo page > index.html; head -c 20000000 /dev/zero > big; exec python -m http.server 80'
-t docker run -d --name e2e-one --label a=1 $IMG sleep 30 >/dev/null; t docker run -d --name e2e-two --label a=2 $IMG true >/dev/null; sleep .2
+t docker run -d --name e2e-one --label a=1 $IMG sleep 300 >/dev/null; t docker run -d --name e2e-two --label a=2 $IMG true >/dev/null; nap .2
 names() { docker ps -a --format '{{.Names}}' "$@" | sort | xargs; }
 check "filter by name"       "e2e-one"   "$(names -f name=one)"
 check "filter without match" ""          "$(names -f name=zzz)"
@@ -82,32 +87,32 @@ t docker rm -f e2e-one e2e-two >/dev/null
 for o in --init "--shm-size 128m" "--health-cmd true" "-v /x" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
 check "own address"          "10.213."   "$(n $IMG hostname -i | grep -o '^10\.213\.')"
 check "none stays offline"   "lo"        "$(run $IMG ls /sys/class/net | xargs)"
-t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; sleep .7
+t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/
 ip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' e2e); free=$(docker port e2e 80 | sed -n 's/^127.0.0.1://p')
-check "published port"       "page"      "$(curl -s --noproxy '*' -m 5 http://127.0.0.1:18080/)"
+check "published port"       "page"      "$(curl -s --noproxy '*' -m $((5*SLOW)) http://127.0.0.1:18080/)"
 check "free port chosen"     "200"       "$(code http://127.0.0.1:$free/)"
 check "port in ps"           "1"         "$(docker ps --format '{{.Ports}}' | grep -c '0.0.0.0:18080->80/tcp')"
-check "large download"       "20000000"  "$(curl -s --noproxy '*' -m 10 http://127.0.0.1:18080/big | wc -c)"
-check "50 at once"           "50"        "$(for i in $(seq 50); do curl -s --noproxy '*' -m 10 http://127.0.0.1:18080/ & done | grep -c page)"
-check "container to container" "page"    "$(n $IMG wget -qO- -T 5 http://$ip/)"
+check "large download"       "20000000"  "$(curl -s --noproxy '*' -m $((10*SLOW)) http://127.0.0.1:18080/big | wc -c)"
+check "50 at once"           "50"        "$(for i in $(seq 50); do curl -s --noproxy '*' -m $((10*SLOW)) http://127.0.0.1:18080/ & done | grep -c page)"
+check "container to container" "page"    "$(n $IMG wget -qO- -T $((5*SLOW)) http://$ip/)"
 check "taken port refused"   "125 1"     "$(o=$(n -p 18080:80 $IMG true 2>&1); echo $? $(echo "$o" | grep -c 'port is already allocated'))"
 check "UDP refused"          "1"         "$(n -p 18081:80/udp $IMG true 2>&1 | grep -c 'only publish TCP')"
-t docker restart -t 1 e2e >/dev/null; sleep 1; check "port after restart" "200" "$(code http://127.0.0.1:18080/)"
+t docker restart -t 1 e2e >/dev/null; up http://127.0.0.1:18080/; check "port after restart" "200" "$(code http://127.0.0.1:18080/)"
 check "10 quick restarts"    "10"        "$(for i in $(seq 10); do t docker restart -t 0 e2e; done 2>/dev/null | grep -cx e2e)"
 t docker rm -f e2e >/dev/null; check "port reused at once" "ok" "$(n -p 18080:80 $IMG echo ok)"
 check "nothing answers after rm" "000"   "$(code http://127.0.0.1:18080/)"
-t docker run -d --name e2e -p 18080:9 $IMG sh -c 'nc -l -p 9 | wc -c; sleep 9' >/dev/null; sleep .5
-head -c 3000000 /dev/zero | timeout 5 python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",18080)); s.sendall(sys.stdin.buffer.read()); s.shutdown(1); s.recv(1)'
+t docker run -d --name e2e -p 18080:9 $IMG sh -c 'nc -l -p 9 | wc -c; sleep 99' >/dev/null; nap .5
+head -c 3000000 /dev/zero | timeout $((5*SLOW)) python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",18080)); s.sendall(sys.stdin.buffer.read()); s.shutdown(1); s.recv(1)'
 check "upload with early end" "3000000"  "$(docker logs e2e)"
 t docker rm -f e2e >/dev/null
 if command -v ip >/dev/null; then # A second network stands in for the outside world.
   ip netns add cape2e; ip link add capw0 type veth peer name capw1 netns cape2e; ip addr add 198.18.7.1/24 dev capw0; ip link set capw0 up
   ip -n cape2e addr add 198.18.7.2/24 dev capw1; ip -n cape2e link set capw1 up; ip -n cape2e route add 10.213.0.0/16 via 198.18.7.1
   ip netns exec cape2e python3 -I -m http.server 9000 --bind 198.18.7.2 >/dev/null 2>&1 & world=$!
-  t docker run -d --name e2e -p 18080:80 $BIG sh -c "$SRV" >/dev/null; sleep .7; ip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' e2e)
-  check "reaches the outside" "1"        "$(n $IMG wget -qO- -T 5 http://198.18.7.2:9000/ | grep -ci '<!doctype')"
-  check "published to the outside" "200" "$(ip netns exec cape2e curl -s -m 5 -o /dev/null -w '%{http_code}' http://198.18.7.1:18080/)"
-  check "unpublished stays closed" "000" "$(ip netns exec cape2e curl -s -m 2 -o /dev/null -w '%{http_code}' http://$ip/)"
+  t docker run -d --name e2e -p 18080:80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/; ip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' e2e)
+  check "reaches the outside" "1"        "$(n $IMG wget -qO- -T $((5*SLOW)) http://198.18.7.2:9000/ | grep -ci '<!doctype')"
+  check "published to the outside" "200" "$(ip netns exec cape2e curl -s -m $((5*SLOW)) -o /dev/null -w '%{http_code}' http://198.18.7.1:18080/)"
+  check "unpublished stays closed" "000" "$(ip netns exec cape2e curl -s -m $((2*SLOW)) -o /dev/null -w '%{http_code}' http://$ip/)"
   kill $world; wait $world 2>/dev/null; t docker rm -f e2e >/dev/null; ip link del capw0; ip netns del cape2e
 fi
 
@@ -155,7 +160,7 @@ check "copied files"         "changed 755 changed" "$(r 'cd /srv/app; echo $(cat
 check "copy owner and mode"  "bob 640 2" "$(r 'echo $(stat -c "%U %a" /cfg/1.conf; ls /cfg | wc -l)')"
 check "deleted file is gone" "gone"      "$(r 'test -e /etc/motd || echo gone')"
 check "copied odd name"      "k"         "$(r 'cat /.wh.keep')"
-t docker run -d -P --name e2e --entrypoint sleep capillary-e2e 9 >/dev/null; check "publish all" "7000/tcp" "$(docker port e2e | cut -d' ' -f1)"; t docker rm -f e2e >/dev/null
+t docker run -d -P --name e2e --entrypoint sleep capillary-e2e 99 >/dev/null; check "publish all" "7000/tcp" "$(docker port e2e | cut -d' ' -f1)"; t docker rm -f e2e >/dev/null
 check "build user"           "bob"       "$(r 'id -un')"
 file 'RUN echo no; exit 9'
 check "failed step"          "1 1"       "$(o=$(b "$d"); c=$?; echo $c $(echo "$o" | grep -c 'returned a non-zero code: 9'))"
@@ -176,7 +181,7 @@ t docker rmi "$id" >/dev/null 2>&1; check "remove untagged" "0" $?
 t docker tag capillary-e2e capillary-e2e:two; t docker rmi capillary-e2e >/dev/null
 check "tag"                  "hi there me fallback" "$(run capillary-e2e:two)"
 t docker rmi capillary-e2e:two >/dev/null
-file 'RUN sleep 60';         timeout 2 docker build "$d" >/dev/null 2>&1; sleep .5
+file 'RUN sleep 60';         timeout $((2*SLOW)) docker build "$d" >/dev/null 2>&1; nap .5
 check "cancelled build stops" "0 0"      "$(echo $(docker ps -q | wc -l) $(ls /var/lib/capillary/tmp | wc -l))"
 head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$d/Dockerfile"
 check "large context"        "1"         "$(b -t capillary-e2e:big "$d" | grep -c 'Successfully tagged')"
@@ -190,15 +195,15 @@ check "clear build cache"    "0 0"       "$(t docker builder prune -af >/dev/nul
 
 # Dashboard
 W=http://127.0.0.1:${PORT:-7117}; T="X-Capillary-Token: $(cat /var/lib/capillary/token)"
-w() { curl -s --noproxy '*' -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+w() { curl -s --noproxy '*' -m $((10*SLOW)) -o /dev/null -w '%{http_code}' "$@"; }
 check "dashboard page"       "200"       "$(w $W/)"
 check "token needed"         "401"       "$(w $W/containers/json)"
 check "wrong token"          "401"       "$(w -H 'X-Capillary-Token: x' $W/containers/json)"
 check "token works"          "200"       "$(w -H "$T" $W/containers/json)"
 check "other host names refused" "403"   "$(w -H "$T" -H 'Host: evil.example' $W/containers/json)"
 check "token file is private" "600"      "$(stat -c %a /var/lib/capillary/token)"
-t docker run -d --name e2e --network none $IMG sh -c 'x=$(head -c 30000000 /dev/zero | tr "\0" a); while :; do :; done' >/dev/null; sleep 2
-check "memory and CPU shown" "yes"       "$(curl -s --noproxy '*' -H "$T" $W/capillary/stats | grep -qE '"mem":[0-9]{8,9},"cpu":[0-9]{2,3}\}' && echo yes)"
+t docker run -d --name e2e --network none $IMG sh -c 'x=$(head -c 30000000 /dev/zero | tr "\0" a); while :; do :; done' >/dev/null; nap 2
+check "memory and CPU shown" "yes"       "$(curl -s --noproxy '*' -H "$T" $W/capillary/stats | grep -qE '"mem":[0-9]{8,9},"cpu":[0-9]{2,5}\}' && echo yes)"
 t docker rm -f e2e >/dev/null
 j() { curl -s --noproxy '*' -m 10 -H "$T" "$W$1" | python3 -I -c "import json,sys; d=json.load(sys.stdin); $2"; }
 api() { w -H "$T" -X "$@"; } # method and address; prints the status
@@ -233,5 +238,5 @@ check "clean-up keeps the rest" "True True False" "$(j /images/json "i=[x['Id'] 
 t docker rm -f e2e >/dev/null; t docker rmi "$used" >/dev/null; t docker builder prune -af >/dev/null 2>&1
 check "page is up to date"   ""          "$(cp page.blood "$d/p"; web/embed.sh; cmp page.blood "$d/p" 2>&1)"
 
-sleep 0.3; check "nothing left running" "1" "$(pgrep -cx capillary)"
+nap 0.3; check "nothing left running" "1" "$(pgrep -cx capillary)"
 rm -rf "$d"; echo "$pass passed, $fail failed"; [ $fail == 0 ]

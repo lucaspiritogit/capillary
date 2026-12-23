@@ -1,0 +1,18 @@
+#!/bin/sh
+# Answers one connection with one line of JSON, as soon as the engine can be used.
+while :; do
+    if [ -s /run/error ]; then
+        echo "{\"error\":\"$(cat /run/error)\"}"
+        exit
+    fi
+    ip=$(cat /run/ip 2>/dev/null)
+    read -r up _ </proc/uptime
+    # Without a network the dashboard still works, so do not wait for an address forever.
+    if [ -n "$ip" ] || [ "${up%.*}" -ge 30 ]; then
+        if curl -s -o /dev/null http://127.0.0.1:7117/; then
+            echo "{\"token\":\"$(cat /var/lib/capillary/token)\",\"ip\":\"$ip\"}"
+            exit
+        fi
+    fi
+    usleep 100000
+done

@@ -1,0 +1,15 @@
+#!/bin/sh
+# While a Mac sleeps, the VM's clock stands still but its hardware clock does not. This moves the
+# clock when the two differ. The offset is 0 unless the app has set another time ("control").
+rtc=/sys/class/rtc/rtc0/since_epoch
+[ -e $rtc ] || { echo "capillary: no hardware clock"; exec sleep 2147483647; }
+while sleep 5; do
+    read -r hard <$rtc
+    read -r offset </run/clock-offset
+    want=$((hard + offset))
+    off=$((want - $(date +%s)))
+    if [ $off -gt 2 ] || [ $off -lt -2 ]; then
+        date -s "@$want" >/dev/null
+        echo "capillary: moved the clock by $off seconds"
+    fi
+done

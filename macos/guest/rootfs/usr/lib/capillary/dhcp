@@ -1,0 +1,17 @@
+#!/bin/sh
+# Called by udhcpc when the network address changes.
+case $1 in
+deconfig)
+    rm -f /run/ip
+    ip addr flush dev eth0
+    ip link set eth0 up
+    ;;
+bound | renew)
+    [ "$(cat /run/ip 2>/dev/null)" = "$ip" ] || ip addr flush dev eth0
+    ip addr replace "$ip/$mask" dev eth0
+    for r in $router; do ip route replace default via "$r" dev eth0; break; done
+    for s in $dns; do echo "nameserver $s"; done > /run/resolv.conf
+    echo "$ip" > /run/ip.new
+    mv /run/ip.new /run/ip
+    ;;
+esac

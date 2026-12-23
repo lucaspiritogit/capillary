@@ -1,0 +1,8 @@
+#!/bin/sh
+# Forwards one connection from the app to a published port. Its first line names the port, such as
+# "127.0.0.1 8080". The shell reads that byte by byte, so what follows is left for socat.
+read -r ip port
+case $ip in '' | *[!0-9.]*) exit ;; esac
+case $port in '' | *[!0-9]*) exit ;; esac
+# -t: when one side has finished sending, the other may take its time to answer.
+exec socat -t 3600 FD:0 "TCP4:$ip:$port,nodelay"

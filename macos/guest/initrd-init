@@ -1,0 +1,21 @@
+#!/bin/busybox sh
+# The first program in the VM. Finds the root disk by its contents, so disk order does not matter.
+b=/bin/busybox
+$b mount -t devtmpfs dev /dev
+$b mount -t proc proc /proc
+$b mount -t sysfs sys /sys
+for m in /modules/*; do $b insmod "$m"; done
+tries=0
+while [ $tries -lt 50 ]; do
+    for d in /sys/block/vd*; do
+        disk=/dev/${d##*/}
+        [ -b "$disk" ] && [ "$($b head -c 4 "$disk")" = hsqs ] || continue
+        $b mount -t squashfs -o ro "$disk" /root || break 2
+        for m in dev proc sys; do $b mount --move /$m /root/$m; done
+        exec $b switch_root /root /sbin/init
+    done
+    tries=$((tries + 1))
+    $b usleep 100000
+done
+echo "capillary: the root disk is missing or damaged"
+$b poweroff -f
