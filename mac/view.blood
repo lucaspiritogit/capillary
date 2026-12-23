@@ -146,7 +146,7 @@ fn containers(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
                 cell(mut v, "mem", mem, CONTAINER_COLS[5], t.text, ui.FACE_REGULAR)
                 v.row("actions", ui.Box { w: CONTAINER_COLS[6], gap: 6.0, justify: .End }) { mut v =>
                     act(mut v, s, "Logs", .Secondary, false, .ShowLogs { id: c.id.clone(), name: name.clone() })
-                    if on {
+                    if c.state != "exited" && c.state != "created" {
                         act(mut v, s, "Restart", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/restart?t=5", on: c.id.clone() })
                         act(mut v, s, "Stop", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/stop?t=5", on: c.id.clone() })
                     } else {

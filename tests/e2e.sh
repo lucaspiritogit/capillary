@@ -25,6 +25,7 @@ check "env and workdir"   "x /tmp"    "$(run -e A=x -w /tmp $IMG sh -c 'echo $A 
 check "user"              "65534"     "$(run -u nobody $IMG id -u)"
 check "root folder is open" "755"     "$(run -u nobody $IMG stat -c %a /)"
 check "host name"         "box"       "$(run --hostname box $IMG hostname)"
+check "domain name"       "box.foo.com box foo.com" "$(run --hostname box --domainname foo.com $IMG sh -c 'echo $(hostname -f; hostname; cat /proc/sys/kernel/domainname)')"
 check "entrypoint"        "a b"       "$(run --entrypoint echo $IMG a b)"
 run $IMG nosuchprogram >/dev/null 2>&1; check "missing program" 127 $?
 check "terminal"          "/dev/"     "$(script -qec "timeout --foreground -k 1 $((10*SLOW)) docker run --rm --network none -it $IMG sh -c 'test -t 0 && echo /dev/'" /dev/null </dev/null | tr -d '\r\n\0' | sed 's/^^@//')"
@@ -46,7 +47,17 @@ check "read-only bind"    "denied"    "$(run -v $d:/m:ro $IMG sh -c 'touch /m/x 
 run -v e2evol:/v $IMG sh -c 'echo kept > /v/a'
 check "named volume"      "kept"      "$(run -v e2evol:/v $IMG cat /v/a)"
 check "memory limit"      "killed"    "$(run -m 20m $IMG sh -c 'head -c 60000000 /dev/zero | tail >/dev/null; [ $? -ne 0 ] && echo killed' 2>/dev/null)"
-t docker run --rm --cpus 1 $IMG true >/dev/null 2>&1; check "unsupported option is refused" 125 $?
+for o in "--pid host" "--log-opt max-size=1m" "--device /dev/fuse" "--security-opt systempaths=unconfined" "--sysctl kernel.shmmax=1 --tmpfs /x:foo"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+check "limits"            "50000 100000 0-0 31457280 1000 2000" "$(docker rm -f e2e >/dev/null 2>&1; t docker run -d --name e2e --network none --cpus .5 --cpuset-cpus 0-0 -m 20m --memory-swap 50m --ulimit nofile=1000:2000 $IMG sleep 9 >/dev/null; cat /sys/fs/cgroup/capillary-$(docker inspect -f '{{.Id}}' e2e)/{cpu.max,cpuset.cpus,memory.swap.max} | sed 's/^0$/0-0/' | xargs) $(t docker exec e2e sh -c 'ulimit -n; ulimit -Hn' | xargs)"
+check "memory folders"    "noexec,relatime,size=1024k,mode=700 exec 2048" "$(run --shm-size 2m --tmpfs /run/a:size=1m,mode=700 --mount type=tmpfs,dst=/b --tmpfs /c:exec $IMG sh -c 'mount | sed -n "s/.* .run.a .*nodev,\(.*\)).*/\1/p"; cp /bin/busybox /c/echo; /c/echo exec; df -k /dev/shm | awk "NR > 1 {print \$2}"' | xargs)"
+check "capabilities"      "0000000000000400 000001ffffdfffff" "$(cap() { run "$@" $IMG awk '/CapEff/ {print $2}' /proc/self/status; }; echo $(cap --cap-drop ALL --cap-add NET_BIND_SERVICE; cap --cap-add ALL --cap-drop cap_sys_admin))"
+check "low ports for everyone" "ok"       "$(run -u nobody $IMG sh -c 'nc -l -p 80 2>/dev/null & sleep .2; kill $! && echo ok')"
+run --init $IMG sh -c 'exit 7'; check "init: exit code" 7 $?
+run --init $IMG nosuchprogram >/dev/null 2>&1; check "init: missing program" 127 $?
+t docker rm -f e2e >/dev/null; t docker run -d --name e2e --network none --init $IMG sh -c 'trap "echo bye; exit 3" TERM; (true &); while :; do sleep .1; done' >/dev/null; nap .3
+check "init: no dead processes" "0"       "$(t docker exec e2e ps -o stat | grep -c Z)"
+t docker exec e2e cat /proc/1/exe >/dev/null 2>&1; check "init: engine cannot be opened" 1 $?
+t docker stop e2e >/dev/null;  check "init: signals are passed on" "bye 3" "$(docker logs e2e) $(docker inspect -f '{{.State.ExitCode}}' e2e)"
 
 docker rm -f e2e >/dev/null 2>&1
 t docker run -d --name e2e --network none $IMG sh -c 'echo one; echo two; trap "exit 0" TERM; while :; do sleep 0.1; done' >/dev/null 2>&1
@@ -54,14 +65,19 @@ nap 0.3
 check "ps"                "e2e"       "$(docker ps --format '{{.Names}}' | grep -x e2e)"
 check "logs"              "one two"   "$(docker logs e2e | xargs)"
 check "logs --tail"       "two"       "$(docker logs --tail 1 e2e)"
+check "logs --until refused" "1"      "$(docker logs --until 2020-01-01T00:00:00Z e2e 2>&1 | grep -c 'does not support logs --until')"
 check "exec"              "in 1"      "$(t docker exec e2e sh -c 'echo in $(cat /proc/1/comm | wc -l)')"
 t docker exec e2e sh -c 'exit 5'; check "exec exit code" 5 $?
+t docker exec -d e2e sh -c 'head -c 200000 /dev/zero; echo done > /d'; nap .2; check "exec -d" "done" "$(t docker exec e2e cat /d)"
 check "exec stdin"        "zz"        "$(echo zz | t docker exec -i e2e cat)"
 check "exec cannot mount" "denied"    "$(t docker exec e2e sh -c 'mount -t tmpfs x /mnt 2>/dev/null || echo denied')"
 s=$(date +%s); t docker stop e2e >/dev/null; check "stop is quick" "1" "$(( $(date +%s)-s < (SLOW > 1 ? 9 : 3) ))"
 check "ps shows exit"     "exited 0"  "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' e2e)"
 t docker start e2e >/dev/null; check "start again" "running" "$(docker inspect -f '{{.State.Status}}' e2e)"
+left() { ls /var/lib/capillary/execs | wc -l; }
+had=$(left); touch -d '2 minutes ago' /var/lib/capillary/execs/*.exit; t docker exec -e A=secret e2e true; check "old exec files go" "1 1" "$((had > 2)) $(($(left) <= 3))"
 t docker rm -f e2e >/dev/null; check "rm" "" "$(docker ps -a --format '{{.Names}}' | grep -x e2e)"
+check "rm takes the exec files" "0"   "$(grep -ls secret /var/lib/capillary/execs/* | wc -l)"
 
 out=$(for i in $(seq 20); do run $IMG echo $i & done; wait); check "20 at once" "210" "$(echo "$out" | awk '{s+=$1} END {print s}')"
 check "bad digest name refused" "1" "$(t docker pull "mirror.gcr.io/library/alpine:nope-$$" >/dev/null 2>&1; echo $?)"
@@ -84,11 +100,15 @@ check "filter by exact name" "e2e-two"   "$(names -f 'name=^/e2e-two$')"
 check "filter by label"      "e2e-two"   "$(names -f label=a=2)"
 check "filter by status"     "e2e-two"   "$(names -f status=exited)"
 check "filter by image"      "e2e-one e2e-two" "$(names -f ancestor=$IMG)"
-docker ps -f health=healthy >/dev/null 2>&1; check "unknown filter refused" 1 $?
+check "filter by missing network" "0"    "$(docker ps -q -f network=nosuchnet | wc -l; [ ${PIPESTATUS[0]} == 0 ] || echo failed)"
+docker ps -f before=e2e-one >/dev/null 2>&1; check "unknown filter refused" 1 $?
+check "ps -n and -l"         "2 e2e-two" "$(docker ps -q -n 2 | wc -l) $(docker ps -l --format '{{.Names}}')"
 check "images filter"        "$IMG"      "$(docker images --format '{{.Repository}}:{{.Tag}}' $IMG)"
 check "images without match" ""          "$(docker images -q nosuchimage)"
 t docker rm -f e2e-one e2e-two >/dev/null
-for o in --init "--shm-size 128m" "--health-cmd true" "-v e2evol:/x:odd" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+for o in "-v e2evol:/x:odd" "--platform linux/s390x" "--mount type=bind,src=$d/none,dst=/x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+check "missing folder is not made" "1"   "$([ -e "$d/none" ]; echo $?)"
+[ "$(uname -m)" != aarch64 ] || check "platform with v8" "ok" "$(run --platform linux/arm64/v8 $IMG echo ok)"
 check "own address"          "10.213."   "$(n $IMG hostname -i | grep -o '^10\.213\.')"
 check "none stays offline"   "lo"        "$(run $IMG ls /sys/class/net | xargs)"
 t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/
@@ -119,6 +139,151 @@ if command -v ip >/dev/null; then # A second network stands in for the outside w
   check "unpublished stays closed" "000" "$(ip netns exec cape2e curl -s -m $((2*SLOW)) -o /dev/null -w '%{http_code}' http://$ip/)"
   kill $world; wait $world 2>/dev/null; t docker rm -f e2e >/dev/null; ip link del capw0; ip netns del cape2e
 fi
+
+# Networks
+docker rm -f e2e-1 e2e-2 e2e-3 e2e-4 >/dev/null 2>&1; docker network rm e2e-a e2e-b >/dev/null 2>&1
+nets() { docker network ls --format '{{.Name}}' "$@" | sort | xargs; }
+addr() { docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1"; }
+ask() { t docker exec "$1" getent ahostsv4 "$2" | awk '/STREAM/ {print $1}' | sort | xargs; } # container and name
+reach() { t docker exec "$1" ping -c1 -W"$3" "$2" >/dev/null 2>&1 && echo open || echo closed; }
+docker network create e2e-a >/dev/null; docker network create --internal --subnet 10.99.1.0/24 --label k=v e2e-b >/dev/null
+check "networks"             "bridge e2e-a e2e-b host none" "$(nets)"
+check "network filters"      "e2e-b e2e-a e2e-a e2e-b bridge host none" "$(echo $(nets -f label=k=v) $(nets -f 'name=^e2e-a$') $(nets -f type=custom) $(nets -f type=builtin))"
+check "network inspect"      "10.99.1.0/24 10.99.1.1 true v bridge" "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}} {{.Internal}} {{.Labels.k}} {{.Driver}}' e2e-b)"
+for o in "-d overlay" --ipv6 "-o a=b" "--subnet 10.99.1.128/25" "--subnet 10.99.2.1/24" "--ip-range 10.9.0.0/25 --subnet 10.9.0.0/24"; do docker network create $o e2e-c >/dev/null 2>&1; check "refused: network $o" 1 $?; done
+check "attachable"           "true"      "$(docker network create --attachable e2e-c >/dev/null; docker network inspect -f '{{.Attachable}}' e2e-c; docker network rm e2e-c >/dev/null)"
+ip link add capd0 type dummy; ip addr add 10.214.77.1/16 dev capd0; ip link set capd0 up
+check "host routes are avoided" "192.168." "$(docker network create e2e-c >/dev/null; docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' e2e-c | grep -o '^192\.168\.'; docker network rm e2e-c >/dev/null)"
+ip link del capd0
+check "built-in networks stay" "1 1 1"   "$(for i in bridge host none; do docker network rm $i >/dev/null 2>&1; echo $?; done | xargs)"
+t docker run -d --name e2e-1 --network e2e-a --network-alias twin $IMG sleep 300 >/dev/null
+t docker run -d --name e2e-2 --network e2e-a --network-alias twin --add-host far:10.1.2.3 --add-host up:host-gateway -p 127.0.0.1:18080:80 $BIG sh -c "$SRV" >/dev/null
+t docker run -d --name e2e-3 --network e2e-b --ip 10.99.1.77 $IMG sleep 300 >/dev/null
+one=$(addr e2e-1 e2e-a); two=$(addr e2e-2 e2e-a)
+check "names"                "$two $two $one" "$(ask e2e-1 e2e-2) $(ask e2e-1 "$(docker ps -qf name=e2e-2)") $(ask e2e-2 E2E-1.e2e-a)"
+check "one alias for two"    "$(printf '%s\n' $one $two | sort | xargs)" "$(ask e2e-1 twin)"
+check "reverse lookup"       "e2e-2.e2e-a" "$(t docker exec e2e-1 nslookup $two | sed -n 's/.*name = //p')"
+check "extra hosts"          "10.1.2.3 $(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' e2e-a)" "$(ask e2e-2 far) $(ask e2e-2 up)"
+check "fixed address"        "10.99.1.77 refused" "$(addr e2e-3 e2e-b) $(n --network e2e-b --ip 10.99.1.77 $IMG true 2>&1 | grep -q 'already in use' && echo refused)"
+check "outside names"        "yes no"    "$(for c in e2e-1 e2e-3; do [ "$(ask $c mirror.gcr.io)" ] && echo yes || echo no; done | xargs)"
+up http://127.0.0.1:18080/;  check "port on a network" "page" "$(curl -s --noproxy '*' -m $((5*SLOW)) http://127.0.0.1:18080/)"
+check "networks are apart"   "open closed closed" "$(reach e2e-1 $two $((5*SLOW))) $(reach e2e-1 10.99.1.77 1) $(reach e2e-3 $one 1)"
+check "names are apart"      ""          "$(ask e2e-1 e2e-3)"
+out=$(t docker run -d --name e2e-4 --network e2e-b -p 127.0.0.1:18081:80 $BIG python -m http.server 80 2>&1 >/dev/null); nap .5
+check "internal publishes nothing" "1 000" "$(echo "$out" | grep -c 'ignored with an internal network') $(docker port e2e-4)$(code http://127.0.0.1:18081/)"
+t docker rm -f e2e-4 >/dev/null
+# One container keeps far more connections to the name server than it may
+t docker run -d --name e2e-4 --network e2e-a -u nobody $BIG python -c '
+import socket, threading, time
+def hold():
+    while True:
+        try: s = socket.create_connection(("127.0.0.11", 53)); s.recv(1); s.close()
+        except OSError: time.sleep(.05)
+for _ in range(400): threading.Thread(target=hold).start()' >/dev/null; nap 1.5
+check "one cannot block the names of others" "10.99.1.77 10.99.1.77 10.99.1.77" "$(for i in 1 2 3; do timeout $((2*SLOW)) docker exec e2e-3 getent hosts e2e-3.e2e-b | cut -d' ' -f1; done | xargs)"
+t docker rm -f e2e-4 >/dev/null
+check "internal has no way out" "0"      "$(t docker exec e2e-3 ip route | grep -c default)"
+docker network connect --alias late e2e-b e2e-1
+check "connect while running" "10.99.1.77 $(addr e2e-1 e2e-b) open" "$(ask e2e-1 e2e-3) $(ask e2e-3 late) $(reach e2e-3 late $((5*SLOW)))"
+check "network in use is kept" "1 e2e-1 e2e-3" "$(docker network rm e2e-b >/dev/null 2>&1; echo $? $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' e2e-b | xargs -n1 | sort))"
+docker network disconnect e2e-a e2e-1
+check "disconnect"           "e2e-b 0"   "$(docker ps -f name=e2e-1 --format '{{.Networks}}') $(t docker exec e2e-1 ip route | grep -c default)"
+docker network connect e2e-a e2e-1; t docker rm -f e2e-2 >/dev/null
+check "names follow"         "$(addr e2e-1 e2e-a) none" "$(n --network e2e-a $IMG sh -c 'echo $(getent hosts e2e-1 | cut -d" " -f1) $(getent hosts twin || echo none)')"
+check "shared network"       "$(addr e2e-1 e2e-b)" "$(n --network container:e2e-3 $IMG sh -c 'getent hosts late | cut -d" " -f1')"
+t docker create --name e2e-2 --network e2e-a $IMG sleep 300 >/dev/null; docker network connect --alias early e2e-b e2e-2; t docker start e2e-2 >/dev/null
+check "connect before start" "$(addr e2e-2 e2e-b)" "$(ask e2e-3 early)"
+id=$(docker network inspect -f '{{.Id}}' e2e-b)
+check "networks in inspect and ps" "$id e2e-a 1" "$(docker inspect -f '{{(index .NetworkSettings.Networks "e2e-b").NetworkID}} {{.HostConfig.NetworkMode}}' e2e-2) $(curl -s --unix-socket /run/capillary.sock http://x/containers/json | grep -c "\"NetworkID\":\"$id\"")"
+docker rename e2e-2 e2e-4;   check "rename"  "$(addr e2e-4 e2e-b)" "$(ask e2e-1 e2e-4)"
+t docker rm -f e2e-1 e2e-3 e2e-4 >/dev/null
+# A connection to the name server that outlives its container must not hold up the next start
+t docker run -d --name e2e-1 --network e2e-a $IMG sleep 300 >/dev/null
+t docker run -d --name e2e-2 --network container:e2e-1 $BIG python -c 'import socket, time; s = socket.create_connection(("127.0.0.11", 53)); time.sleep(300)' >/dev/null; nap .5
+t docker rm -f e2e-1 >/dev/null; s=$(date +%s)
+check "start after the last named one" "ok 1" "$(n --network e2e-a $IMG echo ok) $(( $(date +%s)-s < 2*SLOW ))"
+t docker rm -f e2e-2 >/dev/null
+# The first containers on networks, all at once: the name server starts while others are half ready
+check "names right after a start" "20" "$(for i in 1 2 3 4; do for j in 1 2 3 4 5; do n --network e2e-a $IMG sh -c 'nslookup -timeout=2 $(hostname) | grep -c "^Address: *10"' 2>/dev/null & done; wait; done | grep -c 1)"
+if docker compose version >/dev/null 2>&1; then
+  c=$(mktemp -d) || exit 1
+  cat >"$c/compose.yaml" <<EOF
+services:
+  web: {image: "$IMG", command: sleep 300, networks: [front, back], depends_on: [db], links: ["db:database"]}
+  db: {image: "$IMG", command: sleep 300, networks: {back: {aliases: [store]}}}
+  side: {image: "$IMG", command: sleep 300, network_mode: "service:db"}
+networks: {front: {}, back: {internal: true}}
+EOF
+  dc() { t docker compose --project-directory "$c" -p e2ec "$@" 2>/dev/null; }
+  look() { dc exec -T $1 getent ahostsv4 $2 | grep -c STREAM; }
+  dc up -d; check "compose up" "3"       "$(dc ps -q | wc -l)"
+  check "compose names"      "1 1 1 1"   "$(echo $(look web db) $(look web store) $(look web database) $(look side web))"
+  was=$(dc ps -q | sort); dc up -d; check "compose keeps what fits" "$was" "$(dc ps -q | sort)"
+  sed -i '/web:/s/300/301/' "$c/compose.yaml"; dc up -d -t 0
+  check "compose replaces one" "1 e2ec-web-1" "$(comm -13 <(echo "$was") <(dc ps -q | sort) | wc -l) $(dc ps --format '{{.Name}}' web)"
+  dc down -t 0; check "compose down" "0 0" "$? $(docker ps -aq -f name=e2ec | wc -l)"
+  rm -rf "${c:?}"
+  dk() { t docker "$@"; }; dc() { timeout $((300*SLOW)) docker compose "$@"; }; WEB=18082
+  . tests/compose.sh
+else echo "skipped: the docker compose plugin is not installed"; fi
+check "network prune"        "bridge host none" "$(docker network prune -f >/dev/null; nets)"
+check "bridges and rules are gone" "0 0" "$(ls /sys/class/net | grep -c '^capn-') $( (iptables -S; iptables -t nat -S) | grep -c 'capn-')"
+
+# Life cycle
+up_() { t docker run -d --network none "$@" >/dev/null; }
+is() { docker inspect -f "$1" "$2"; }
+until_() { for _ in $(seq 100); do [ "$(is "$1" "$2")" == "$3" ] && break; nap .05; done; is "$1" "$2"; } # waits for a value
+docker events -f container=e2e --format '{{.Action}}' >/tmp/e2e-events & ev=$!
+H='--health-interval 100ms --health-timeout 300ms --health-retries 2'; L='while :; do sleep .1; done'
+up_ --name patient --stop-timeout -1 $IMG sh -c "trap 'sleep 11; exit 5' TERM; $L"; nap .2; docker stop patient >/dev/null & patient=$!
+up_ --name e2e --health-cmd 'echo looked; test -f /ok' $H $IMG sh -c "$L"
+check "health is starting"   "starting (health: starting)" "$(is '{{.State.Health.Status}}' e2e) $(docker ps -f name=e2e --format '{{.Status}}' | grep -o '(.*')"
+check "failed checks"        "unhealthy" "$(until_ '{{.State.Health.Status}}' e2e unhealthy)"
+check "health log"           "1 looked"  "$(is '{{(index .State.Health.Log 0).ExitCode}} {{(index .State.Health.Log 0).Output}}' e2e | xargs)"
+t docker exec e2e touch /ok
+check "healthy again"        "healthy 0" "$(until_ '{{.State.Health.Status}} {{.State.Health.FailingStreak}}' e2e 'healthy 0')"
+check "health filter"        "e2e (healthy)" "$(docker ps -f health=healthy --format '{{.Names}} {{.Status}}' | sed 's/ Up.*(/ (/')"
+t docker pause e2e >/dev/null;  check "pause" "paused true 1" "$(is '{{.State.Status}} {{.State.Paused}}' e2e) $(t docker exec e2e true 2>/dev/null; echo $?)"
+t docker unpause e2e >/dev/null; r=/var/lib/capillary/containers/$(is '{{.Id}}' e2e)/ready; mv $r $r.off
+check "exec waits for the start" "1"     "$(t docker exec e2e true 2>&1 | grep -c 'starting or stopping')"; mv $r.off $r
+check "unpause" "running ok" "$(is '{{.State.Status}}' e2e) $(t docker exec e2e echo ok)"
+t docker rename e2e e2e-new; check "rename" "/e2e-new 1" "$(is '{{.Name}}' e2e-new) $(docker inspect e2e >/dev/null 2>&1; echo $?)"
+t docker rename e2e-new e2e; t docker rm -f e2e >/dev/null
+nap .1; kill $ev; wait $ev 2>/dev/null
+check "events"               "create start health_status: unhealthy health_status: healthy pause unpause rename die destroy" "$(grep -v '^exec\|^kill' /tmp/e2e-events | xargs)"; rm -f /tmp/e2e-events
+up_ --name e2e --health-cmd 'sleep 76 & sleep 77' $H $IMG sh -c "$L"
+check "hanging check is ended" "-1 true" "$(until_ '{{len .State.Health.Log}}' e2e 2 >/dev/null; is '{{(index .State.Health.Log 0).ExitCode}}' e2e) $([ "$(pgrep -cf '^sleep 7[67]')" -le 2 ] && echo true)"
+t docker rm -f e2e >/dev/null
+check "restart on failure"   "2 exited 4" "$(up_ --name e2e --restart on-failure:2 $IMG sh -c 'echo ran; exit 4'; docker wait e2e >/dev/null; is '{{.RestartCount}} {{.State.Status}} {{.State.ExitCode}}' e2e)"
+check "every run is logged"  "3 1"       "$(docker logs e2e | wc -l) $(docker logs --since "$(is '{{.State.StartedAt}}' e2e)" e2e | tail -1 | wc -l)"
+t docker update --restart always e2e >/dev/null; t docker start e2e >/dev/null
+check "update --restart"     "always restarting" "$(is '{{.HostConfig.RestartPolicy.Name}}' e2e) $(until_ '{{.State.Status}}' e2e restarting)"
+for o in --memory --pids-limit; do t docker update $o 0 e2e >/dev/null 2>&1; check "update refuses $o 0" "1 always" "$? $(is '{{.HostConfig.RestartPolicy.Name}}' e2e)"; done
+t docker rm e2e >/dev/null 2>&1; c=$?; t docker stop e2e >/dev/null; nap .5
+check "stop ends the restarts" "1 exited" "$c $(is '{{.State.Status}}' e2e)"; t docker rm e2e >/dev/null
+u() { curl -s -o /dev/null -w '%{http_code}' -m 10 --unix-socket /run/capillary.sock -H 'Content-Type: application/json' "$@"; }
+check "--rm with --restart refused" "400" "$(u -d "{\"Image\":\"$IMG\",\"HostConfig\":{\"AutoRemove\":true,\"RestartPolicy\":{\"Name\":\"always\"}}}" http://x/containers/create)"
+for o in "--memory 9m" "--cpus 1"; do t docker create --name e2e $IMG >/dev/null; t docker update $o e2e >/dev/null 2>&1; check "update refuses $o" 1 $?; t docker rm e2e >/dev/null; done
+up_ --name e2e --stop-signal USR1 --stop-timeout 1 $IMG sh -c "trap 'exit 9' USR1; $L"; nap .2
+docker wait e2e >/tmp/e2e-wait & w=$!; nap .1; t docker restart e2e >/dev/null; wait $w
+check "wait sees a quick restart" "9 running" "$(cat /tmp/e2e-wait) $(is '{{.State.Status}}' e2e)"; rm -f /tmp/e2e-wait; nap .2
+t docker stop e2e >/dev/null;  check "stop signal" "9 USR1 1" "$(is '{{.State.ExitCode}} {{.Config.StopSignal}} {{.Config.StopTimeout}}' e2e)"
+t docker start -a e2e & w=$!; nap .4; t docker kill -s USR1 e2e >/dev/null; wait $w; check "start -a" 9 $?
+t docker rm e2e >/dev/null
+check "no signal is ignored" "0000000000000000" "$(run $IMG awk '/^SigIgn/ {print $2}' /proc/self/status)"
+up_ --name e2e --restart always $IMG sh -c "trap 'exit 6' INT; $L"; nap .2; t docker kill -s INT e2e >/dev/null; nap .5
+check "kill ends the restarts" "exited 6 0" "$(is '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' e2e)"; t docker rm -f e2e >/dev/null
+up_ --name e2e --privileged $IMG unshare -pf sh -c 'while :; do echo >>/x; sleep .05; done'; nap .2; t docker pause e2e >/dev/null
+x=/proc/$(is '{{.State.Pid}}' e2e)/root/x; a=$(stat -c %s $x); nap .4; check "pause reaches nested namespaces" "$a" "$(stat -c %s $x)"; t docker rm -f e2e >/dev/null
+t docker run -d --rm --name e2e --network none $IMG sh -c "$L" >/dev/null; t docker restart -s BOGUS e2e >/dev/null 2>&1; t docker kill e2e >/dev/null; nap .5
+check "failed restart keeps --rm" "0"    "$(docker ps -aq -f name=e2e | wc -l)"; t docker rm -f e2e >/dev/null 2>&1
+t docker run -d --rm --name e2e --network none $IMG sh -c "$L" >/dev/null; t docker restart -t 0 e2e >/dev/null
+check "restart keeps a --rm container" "running" "$(is '{{.State.Status}}' e2e)"
+check "wait for removal"     "137"       "$(curl -s -m $((10*SLOW)) --unix-socket /run/capillary.sock -X POST 'http://x/containers/e2e/wait?condition=removed' | grep -o '[0-9]*' & nap .2; docker kill e2e >/dev/null; wait)"
+check "removed after its end" "0"        "$(docker ps -aq -f name=e2e | wc -l)"
+wait $patient; check "stop without a time limit" "5 -1" "$(is '{{.State.ExitCode}} {{.Config.StopTimeout}}' patient)"; t docker rm patient >/dev/null
+check "past events"          "start"     "$(docker events --since $((SLOW*10))s --until 0s -f event=start -f container=e2e --format '{{.Action}}' | head -1)"
+check "nothing is left planned" "0"      "$(nap .3; ls /var/lib/capillary/due | wc -l)"
 
 # Image builds
 export DOCKER_BUILDKIT=0
@@ -166,6 +331,8 @@ check "deleted file is gone" "gone"      "$(r 'test -e /etc/motd || echo gone')"
 check "copied odd name"      "k"         "$(r 'cat /.wh.keep')"
 t docker run -d -P --name e2e --entrypoint sleep capillary-e2e 99 >/dev/null; check "publish all" "7000/tcp" "$(docker port e2e | cut -d' ' -f1)"; t docker rm -f e2e >/dev/null
 check "build user"           "bob"       "$(r 'id -un')"
+file 'WORKDIR /srv/w\nCOPY 1.conf /srv/w\nCOPY 2.conf /srv\nRUN cat /srv/w/1.conf /srv/2.conf'
+check "copy into WORKDIR"     "one two"   "$(b --no-cache "$d" | grep -x 'one\|two' | xargs)"
 file 'RUN echo no; exit 9'
 check "failed step"          "1 1"       "$(o=$(b "$d"); c=$?; echo $c $(echo "$o" | grep -c 'returned a non-zero code: 9'))"
 file 'RUN echo 127.0.0.9 leak >> /etc/hosts\nRUN grep -c leak /etc/hosts || true'
@@ -178,6 +345,16 @@ check "links cannot reach the host" "$(run $IMG sh -c 'wc -l < /etc/passwd')" "$
 file 'COPY secret /';        check "dockerignore" "1" "$(b "$d" | grep -c 'no such file')"
 file 'RUN --mount=type=cache,target=/x true'
 check "unsupported is refused" "1"       "$(b "$d" | grep -c 'does not support RUN --mount')"
+file 'RUN true'
+for o in "--add-host a:1.2.3.4" "--platform linux/s390x" "--ulimit nofile=77" "--cpuset-cpus 0" "--cgroup-parent x" "--cache-from x"; do out=$(b $o "$d"); check "build refused: $o" "1 1" "$? $(echo "$out" | grep -c 'capillary .*support')"; done
+check "build --pull"         "1"         "$(b --pull "$d" | grep -c "^Pulling $IMG")"
+file 'HEALTHCHECK --interval=1m30s --retries=5 CMD ["true"]\nSTOPSIGNAL SIGQUIT'; b -t capillary-e2e:h "$d" >/dev/null
+t docker create --name e2e --health-timeout 2s capillary-e2e:h true >/dev/null
+check "HEALTHCHECK and STOPSIGNAL" "[CMD true] 1m30s 2s 5 SIGQUIT" "$(docker inspect -f '{{with .Config.Healthcheck}}{{.Test}} {{.Interval}} {{.Timeout}} {{.Retries}}{{end}} {{.Config.StopSignal}}' e2e)"
+t docker rm e2e >/dev/null; t docker rmi capillary-e2e:h >/dev/null
+file 'RUN echo aaa\nFROM '"$IMG"'\nRUN <<EOF\necho bbb\nEOF'
+check "heredoc is refused"   "1"         "$(b "$d" | grep -c 'does not support heredocs')"
+check "heredoc in a later stage" "0"     "$(b --target 0 "$d" >/dev/null; echo $?)"
 file 'RUN echo aaa\nFROM '"$IMG"'\nRUN echo bbb'
 check "target"               "1 0"       "$(b --no-cache --target 0 "$d" | awk '/^aaa/{a++} /^bbb/{b++} END{print a+0, b+0}')"
 id=$(b -q "$d" | tail -1);            check "untagged image runs" "ok" "$(run "$id" echo ok)"
@@ -264,6 +441,7 @@ check "clear build cache"    "0 0"       "$(t docker builder prune -af >/dev/nul
 t docker run -d --name e2e -m 100m $IMG sh -c 'while :; do :; done' >/dev/null
 check "stats"                "busy 100MiB 1" "$(t docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' e2e | awk '{print ($1+0 > 30 ? "busy" : $1), $4, $5}')"
 check "stats keep coming"    "yes"       "$(curl -s -m $((5*SLOW)) --unix-socket /run/capillary.sock http://x/containers/e2e/stats | awk 'END {print (NR > 1 ? "yes" : NR)}')"
+check "stats without names"  "e2e"       "$(timeout $((4*SLOW)) script -qec 'docker stats --format "{{.Name}}"' /dev/null </dev/null 2>/dev/null | grep -ao e2e | head -1)"
 t docker rm -f e2e >/dev/null; t docker create --name e2e -v e2evol:/v $IMG true >/dev/null
 check "system df"            "0/1 1/$(docker volume ls -q | wc -l)" "$(t docker system df --format '{{.Type}} {{.Active}}/{{.TotalCount}}' | awk '/^Containers|^Local/ {print $NF}' | xargs)"
 t docker rm e2e >/dev/null

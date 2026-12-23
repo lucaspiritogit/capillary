@@ -5,27 +5,40 @@ pub const SYS_OPEN_TREE: i64 = 428
 const SYS_MOVE_MOUNT: i64 = 429
 const NS_NET: i32 = 0x40000000
 /// Docker's default capability set without MKNOD, so a container cannot make device files.
-const CAPS: u64 = 0xa00425fb
+pub const CAPS: u64 = 0xa00425fb
 
 /// Keeps a container from being started twice, and from being started or removed while its files are being copied.
 pub fn lock_container(s: Spec) -> i32 needs { C, std.sys.Fs } fails { Fault } {
-    let lock = must(try C.open(z("${cdir(s.id)}/spec.json"), O_RDONLY | O_CLOEXEC, 0), "open container lock")?
+    let lock = try { C.open(z(cdir(s.id)), O_RDONLY | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail fault(404, "No such container: ${s.name}") }
     let _ = must(try C.flock(lock, 2), "container lock")?
     // It may have been removed while this waited.
     if !exists("${cdir(s.id)}/spec.json") { let _ = C.close(lock); fail fault(404, "No such container: ${s.name}") }
     lock
 }
 
-/// Starts a created container. Returns once its program is running, or fails with the reason.
-pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+/// Starts a container for a user. Returns once its program is running, or fails with the reason.
+pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } { launch(s, false)? }
+
+/// `again` is a start by the restart policy, which only happens if nobody stopped the container since.
+pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
     if pid_of(s.id) > 0 { return }
     let lock = lock_container(s)?
     // Unlocked by hand, because the processes started here hold copies of the file.
     defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
     if pid_of(s.id) > 0 { return }
-    let _ = (try C.unlink(z(exit_path(s.id)))).ok()
+    // The daemon may still be writing down how the last run ended.
+    for _ in 0..1000u32 { if settled(s.id) { break }; let _ = C.usleep(1000) }
+    let shared = net_owner(s)
+    // If the owner of the network is about to restart too, `run_due` starts this one after it. The lock is for
+    // an owner that is just starting.
+    if again && shared != s.id { if load_spec(shared) is .Some(o) {
+        let hold = lock_container(o)?
+        let later = pid_of(shared) <= 0 && restarting(shared)
+        let _ = C.close(hold)
+        if later { return }
+    } }
+    if !begin(s.id, again) { return }
     let dir = cdir(s.id)
-    for f in ["ready", "drained"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
     for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
     let go = Pair { r: 0, w: 0 }
     let up = Pair { r: 0, w: 0 }
@@ -33,6 +46,11 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.pipe2(mut go, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut bad, O_CLOEXEC), "pipe")?
+    let joined: i32 = -1
+    if shared != s.id {
+        if pid_of(shared) <= 0 { fail fault(409, "cannot use the network of container ${sub(shared, 0, 12)}: it is not running") }
+        joined = must(try C.open(z("/proc/${pid_of(shared)}/ns/net"), O_RDONLY | O_CLOEXEC, 0), "open the other container's network")?
+    }
     let pty: i32 = -1
     if s.tty {
         pty = must(try C.openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), "open terminal")?
@@ -43,7 +61,8 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     // When the helper exits, the daemon adopts that process, so no helper stays in memory.
     let helper = must(try C.fork(), "fork")?
     if helper == 0 {
-        let flags = 0x00020000i32 | 0x20000000i32 | 0x04000000i32 | 0x08000000i32 | 0x02000000i32 | (if s.net == "host" { 0i32 } else { NS_NET })
+        let flags = 0x00020000i32 | 0x20000000i32 | 0x04000000i32 | 0x08000000i32 | 0x02000000i32 | (if own_net(s) { NS_NET } else { 0i32 })
+        if joined >= 0 { if (try C.setns(joined, NS_NET)) is .Err(_) { let _ = (try write_all(bad.w, "could not join the network of the other container")).ok(); C.exit_now(1) } }
         let r = try C.unshare(flags)
         if r is .Err(e) { let _ = (try write_all(bad.w, "could not create namespaces: errno ${e.code}")).ok(); C.exit_now(1) }
         let kid = C.fork() ?? -1
@@ -54,6 +73,9 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
             let _ = C.close(bad.r)
             let why = try { first_process(s, go.r, pty)?; "" } catch { Fault { msg, .. } => msg }
             let _ = (try write_all(bad.w, why)).ok()
+            // Ends only once the reason is on disk, so the daemon knows that the program never ran.
+            let _ = C.close(bad.w)
+            let _ = read_fd(go.r)
             C.exit_now(127)
         }
         let _ = (try write_all(up.w, "${kid}")).ok()
@@ -62,6 +84,7 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = C.close(up.w)
     let _ = C.close(bad.w)
     let _ = C.close(go.r)
+    if joined >= 0 { let _ = C.close(joined) }
     let _ = finish(helper)
     let pid = (std.num.parse_i64(read_fd(up.r).to_str() ?? "0") ?? 0).to_i32()
     let _ = C.close(up.r)
@@ -70,11 +93,14 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     if pid > 0 {
         limit(s, pid)?
         spit("${ROOT}/pids/${pid}", s.id)?
-        spit("${dir}/pid", "${pid}")?
         spit("${dir}/ident", identity(pid))?
+        spit("${dir}/unborn", "1")?
         spit("${dir}/started", "${C.time(0)}")?
+        let sizes = [if (try std.sys.Fs.lstat("${dir}/${l}")) is .Ok(st) { "${st.len}" } else { "0" } for l in ["stdout.log", "stderr.log"]]
+        spit("${dir}/log-start", std.text.join(sizes, " "))?
+        spit("${dir}/pid", "${pid}")?
         if bridged(s) {
-            blocked = try { doors = open_ports(s)?; connect(s, pid)?; "" } catch { Fault { msg, .. } => msg }
+            blocked = try { doors = open_ports(s)?; connect(s, endpoints(s), pid)?; "" } catch { Fault { msg, .. } => msg }
         }
         if s.tty {
             if must(try C.fork(), "fork")? == 0 { pump(s, pty) }
@@ -83,19 +109,21 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
         if blocked.is_empty() { let _ = (try write_all(go.w, "1")).ok() }
     }
     if pty >= 0 { let _ = C.close(pty) }
-    let _ = C.close(go.w)
-    let why = read_fd(bad.r).to_str() ?? ""
+    let why = if blocked.is_empty() { read_fd(bad.r).to_str() ?? "" } else { blocked }
     let _ = C.close(bad.r)
-    if !blocked.is_empty() { why = blocked }
+    if !why.is_empty() { spit("${dir}/failed", "1")? }
+    let _ = C.close(go.w)
     if pid > 0 && why.is_empty() && doors.len() > 0 { if must(try C.fork(), "fork")? == 0 { forward(s, doors, pid) } }
     for d in doors { let _ = C.close(d) }
     if pid <= 0 || !why.is_empty() { fail fault(400, if why.is_empty() { "could not start the container" } else { why }) }
     spit("${dir}/ready", "1")?
+    emit_start(s)
+    begin_checks(s)?
 }
 
-/// Applies memory and process limits through whichever cgroup version the host uses.
+/// Applies limits through whichever cgroup version the host uses.
 fn limit(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
-    if s.memory == 0 && s.pids == 0 { return }
+    if s.memory == 0 && s.pids == 0 && s.groups.is_empty() { return }
     let v2 = exists("/sys/fs/cgroup/cgroup.controllers")
     if v2 { let _ = (try put("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids")).ok() }
     let mem = if v2 { "/sys/fs/cgroup/capillary-${s.id}" } else { "/sys/fs/cgroup/memory/capillary-${s.id}" }
@@ -111,6 +139,13 @@ fn limit(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
         mkdirs(pids)
         put("${pids}/pids.max", "${s.pids}")?
         put("${pids}/cgroup.procs", "${pid}")?
+    }
+    for g in s.groups {
+        let cut = g.find(" ") ?? g.len()
+        let _ = (try put("/sys/fs/cgroup/cgroup.subtree_control", "+${sub(g, 0, g.find(".") ?? 0)}")).ok()
+        mkdirs(mem)
+        put("${mem}/${sub(g, 0, cut)}", sub(g, cut + 1, g.len()))?
+        put("${mem}/cgroup.procs", "${pid}")?
     }
 }
 
@@ -138,9 +173,13 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     let _ = C.umask(18)
     let _ = must(try C.setsid(), "setsid")?
     streams(s, pty)?
-    file("${cdir(s.id)}/resolv.conf", resolvers(s))?
-    file("${cdir(s.id)}/hostname", "${s.hostname}\n")?
-    file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n${if bridged(s) { ip_of(s.id) } else { "127.0.0.1" }}\t${s.hostname}\n")?
+    // Containers that share a network also share these files.
+    let names = cdir(net_owner(s))
+    if net_owner(s) == s.id {
+        file("${names}/resolv.conf", resolv_conf(s))?
+        file("${names}/hostname", "${s.hostname}\n")?
+        file("${names}/hosts", hosts_file(s))?
+    }
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
 
     let held = hold(s.binds)?
@@ -148,7 +187,7 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     // Name lookup files are attached from outside, so they never become part of the image.
     let extra: Vec<i64> = []
     for f in ["resolv.conf", "hostname", "hosts"] {
-        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${cdir(s.id)}/${f}"), 524289), "open ${f}")?)
+        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${names}/${f}"), 524289), "open ${f}")?)
     }
 
     enter_root(s)?
@@ -156,8 +195,14 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     mnt("proc", "/proc", "proc", 14, "")?
     mnt("sysfs", "/sys", "sysfs", 15, "")?
     mnt("tmpfs", "/dev", "tmpfs", 2, "mode=755,size=65536k")?
-    devices(pty)?
-    if s.net != "host" { loopback()? }
+    devices(pty, s.shm)?
+    if own_net(s) {
+        loopback()?
+        // As in Docker, every user can open ports below 1024 and send a ping.
+        put("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")?
+        put("/proc/sys/net/ipv4/ping_group_range", "0 2147483647")?
+    }
+    for v in s.sysctls { let cut = v.find("=") ?? v.len(); put("/proc/sys/${sub(v, 0, cut).replace(".", "/")}", sub(v, cut + 1, v.len()))? }
     place(extra[0], Bind { src: "", dst: "/etc/resolv.conf", ro: false })?
     place(extra[1], Bind { src: "", dst: "/etc/hostname", ro: false })?
     place(extra[2], Bind { src: "", dst: "/etc/hosts", ro: false })?
@@ -169,13 +214,15 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     if !s.privileged { mask()? }
     if s.readonly { mnt("", "/", "", 4133, "")? }
     let _ = must(try C.sethostname(s.hostname), "set host name")?
-    become(s.user, s.privileged, s.cwd, s.argv, s.env)?
+    if !s.domainname.is_empty() { let _ = must(try C.setdomainname(s.domainname), "set domain name")? }
+    become(program(s, s.argv), s.init)?
 }
 
 /// Takes hold of host folders before leaving the host's file system.
 pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
     let held: Vec<i64> = []
     for b in binds {
+        if b.src == "tmpfs" { held.push(-1); continue }
         held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
     }
     held
@@ -229,7 +276,7 @@ pub fn use_terminal(tty: i32) needs { C } fails { Fault } {
     for fd in 0..3i32 { let _ = must(try C.dup2(tty, fd), "terminal")? }
 }
 
-fn devices(pty: i32) needs { C } fails { Fault } {
+fn devices(pty: i32, shm: i64) needs { C } fails { Fault } {
     let nodes: Vec<(str, u64)> = [("null", 259), ("zero", 261), ("full", 263), ("random", 264), ("urandom", 265), ("tty", 1280)]
     let old = C.umask(0)
     for n in nodes { let _ = must(try C.mknod(z("/dev/${n.0}"), 8630, n.1), "make /dev/${n.0}")? }
@@ -239,7 +286,7 @@ fn devices(pty: i32) needs { C } fails { Fault } {
     mkdirs("/dev/pts")
     mkdirs("/dev/shm")
     mnt("devpts", "/dev/pts", "devpts", 10, "newinstance,ptmxmode=0666,mode=0620,gid=5")?
-    mnt("shm", "/dev/shm", "tmpfs", 14, "mode=1777,size=65536k")?
+    mnt("shm", "/dev/shm", "tmpfs", 14, "mode=1777,size=${if shm > 0 { shm } else { 67108864 }}")?
 }
 
 fn loopback() needs { C } fails { Fault } {
@@ -251,6 +298,9 @@ fn loopback() needs { C } fails { Fault } {
     let _ = C.close(fd)
 }
 
+/// The container whose network this one uses, usually itself.
+fn net_owner(s: Spec) -> str { if s.net.starts_with("container:") { sub(s.net, 10, s.net.len()) } else { s.id.clone() } }
+
 fn file(path: str, text: str) needs { C } fails { Fault } {
     let _ = (try C.unlink(z(path))).ok()
     let fd = must(try C.open(z(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420), "write ${path}")?
@@ -260,6 +310,12 @@ fn file(path: str, text: str) needs { C } fails { Fault } {
 
 /// Attaches a held host folder or file at its place inside the container.
 pub fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
+    if b.src == "tmpfs" {
+        mkdirs(b.dst)
+        let (flags, data) = tmpfs(b.opts)?
+        mnt("tmpfs", b.dst, "tmpfs", flags, data)?
+        return
+    }
     let fd = tree.to_i32()
     let is_dir = exists_in(fd)
     if is_dir { mkdirs(b.dst) } else {
@@ -318,10 +374,16 @@ pub fn number(s: str) -> Option<u32> {
     if n <= 2147483647 { .Some(n.to_u32()) } else { .None }
 }
 
-/// Switches to the container's user with reduced privileges and runs the program.
-pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<str>) needs { C } fails { Fault } {
-    let parts = user.split(":")
-    let name = if user.is_empty() { "0" } else { parts[0].clone() }
+/// A program to run in a container, with the container's own settings.
+pub fn program(s: Spec, argv: Vec<str>) -> Exec {
+    Exec { id: "", container: s.id.clone(), argv: argv.clone(), env: s.env.clone(), cwd: s.cwd.clone(), user: s.user.clone(), tty: false, stdin: false, privileged: s.privileged, caps: s.caps, limits: s.limits.clone() }
+}
+
+/// Switches to the container's user with reduced privileges and runs the program. With `init`, this process
+/// stays and the program becomes its child.
+pub fn become(x: Exec, init: bool) needs { C } fails { Fault } {
+    let parts = x.user.split(":")
+    let name = if x.user.is_empty() { "0" } else { parts[0].clone() }
     let uid = match lookup("/etc/passwd", name, 2) {
         .Some(n) => n,
         .None => match number(name) { .Some(n) => n, .None => fail fault(400, "unable to find user ${name}") },
@@ -339,22 +401,26 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
             if f.len() > 5 && f[2] == "${uid}" { home = f[5].clone(); break }
         }
     }
-    let where = if cwd.is_empty() { "/" } else { cwd.clone() }
+    let where = if x.cwd.is_empty() { "/" } else { x.cwd.clone() }
     mkdirs(where)
     let _ = must(try C.chdir(z(where)), "enter ${where}")?
-    if !privileged {
+    let all: u64 = 0xffffffffffffffff
+    for l in x.limits { let _ = must(try C.setrlimit(l.what, Rlimit { soft: if l.soft < 0 { all } else { l.soft.to_u64() }, hard: if l.hard < 0 { all } else { l.hard.to_u64() } }), "set limit ${LIMITS[l.what.to_u64()]}")? }
+    if !x.privileged {
         for cap in 0..64u64 {
-            if (CAPS >> cap) & 1 == 0 { let _ = (try C.prctl(24, cap, 0, 0, 0)).ok() }
+            if (x.caps >> cap) & 1 == 0 { let _ = (try C.prctl(24, cap, 0, 0, 0)).ok() }
         }
     }
     let _ = must(try C.setgroups(0, 0), "set groups")?
     let _ = must(try C.setgid(gid), "set group")?
-    if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !privileged {
-        drop_rights()?
+    if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !x.privileged {
+        drop_rights(x.caps)?
     }
-    if !privileged { let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
-    if argv.is_empty() { fail fault(400, "no command specified") }
-    let full = env.clone()
+    if !x.privileged { let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
+    if x.argv.is_empty() { fail fault(400, "no command specified") }
+    if init { stay_first()? }
+    let argv = x.argv.clone()
+    let full = x.env.clone()
     if !has(full, "HOME=") { full.push("HOME=${home}") }
     let prog = argv[0].clone()
     let e: i32 = 2
@@ -369,10 +435,43 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
     fail fault(400, if e == 2 { "exec: \"${prog}\": executable file not found in $$PATH" } else if e == 13 { "exec: \"${prog}\": permission denied" } else { "exec: \"${prog}\": errno ${e}" })
 }
 
-/// Leaves this process only the capabilities of a container's root.
-pub fn drop_rights() needs { C } fails { Fault } {
-    let c = CAPS.to_u32()
-    let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: c, perm0: c, inh0: 0, eff1: 0, perm1: 0, inh1: 0 }), "drop capabilities")?
+/// Continues in a child and leaves this process as the container's first one, which passes on signals and
+/// collects every process that ends.
+fn stay_first() needs { C } fails { Fault } {
+    let every = Sigs { words: [0xffffffffffffffff; 16] }
+    let _ = must(try C.sigprocmask(2, every, 0), "block signals")?
+    let kid = must(try C.fork(), "fork")?
+    if kid == 0 {
+        // With a terminal, Ctrl-C then only reaches the program. The signal is for taking the terminal from behind.
+        let _ = C.signal(22, 1)
+        let _ = (try C.setpgid(0, 0)).ok()
+        let _ = (try C.ioctl_word(0, 0x5410, Word { v: C.getpid() })).ok()
+        reset_signals()
+        return
+    }
+    close_rest(-1, -1, -1)
+    // This is still the engine's program, which nobody in the container may open.
+    let _ = (try C.prctl(4, 0, 0, 0, 0)).ok()
+    let bell = C.signalfd(-1, every, O_CLOEXEC) ?? -1
+    let info: [u8; 128] = [0; 128]
+    while (C.read(bell, mut info) ?? 0) > 0 {
+        if info[0] != 17 { let _ = (try C.kill(kid, info[0].to_i32())).ok(); continue }
+        loop {
+            let st = Word { v: 0 }
+            let gone = C.waitpid(-1, mut st, 1) ?? 0
+            if gone <= 0 { break }
+            let sig = st.v & 127
+            if gone == kid { C.exit_now(if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }) }
+        }
+    }
+    C.exit_now(1)
+}
+
+/// Leaves this process, which is root, only these capabilities.
+pub fn drop_rights(caps: u64) needs { C } fails { Fault } {
+    let lo = (caps & 0xffffffff).to_u32()
+    let hi = (caps >> 32).to_u32()
+    let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: lo, perm0: lo, inh0: 0, eff1: hi, perm1: hi, inh1: 0 }), "drop capabilities")?
 }
 
 pub fn has(list: Vec<str>, prefix: str) -> bool {
@@ -404,7 +503,7 @@ fn pump(s: Spec, pty: i32) needs { C, std.sys.Fs } {
             let _ = (try write_all(log, buf[0..got.to_u64()])).ok()
         } else if set.a.revents & POLLGONE != 0 {
             // Before the program opens the terminal, the kernel also reports it as closed.
-            if seen || exists(exit_path(s.id)) { break }
+            if seen || pid_of(s.id) <= 0 { break }
             let _ = C.usleep(2000)
         }
     }
@@ -423,45 +522,30 @@ pub fn reap() needs { C, std.sys.Fs } {
         let sig = st.v & 127
         let code = if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }
         let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
-        let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
         for f in ["ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
         drop_groups(id)
         let _ = (try spit("${cdir(id)}/finished", "${C.time(0)}")).ok()
         let spec = load_spec(id)
-        let _ = (try spit(exit_path(id), "${code}")).ok()
-        if spec is .Some(s) { if s.auto_remove { discard(s, true) } }
+        let again: Option<i64> = if spec is .Some(s) { again_after(s, code) } else { .None }
+        let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
+        if spec is .Some(s) { announce_end(s, code) }
+        // Last, because this is what others wait for.
+        let _ = (try spit(exit_path(id), "${code} ${slurp("${cdir(id)}/ident") ?? ""}")).ok()
+        if spec is .Some(s) { ended(s, again) }
     }
 }
 
-/// Asks a container to stop, then forces it after `wait` seconds.
+/// Asks a container to stop, then forces it after `wait` seconds. A negative time waits forever.
 pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
+    let old = slurp(exit_path(s.id)) ?? ""
     let pid = pid_of(s.id)
     if pid <= 0 { return }
+    let _ = (try spit("${cdir(s.id)}/manual", "1")).ok()
     let _ = (try C.kill(pid, sig)).ok()
-    if wait_exit(s.id, wait * 1000, -1) { return }
+    thaw(s.id)
+    if wait_for(s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_some() { return }
     let _ = (try C.kill(pid, 9)).ok()
-    let _ = wait_exit(s.id, 10000, -1)
-}
-
-/// Sleeps until the container's exit is recorded. A negative time waits forever,
-/// or until the client on `client` leaves.
-pub fn wait_exit(id: str, ms: i64, client: i32) -> bool needs { C, std.sys.Fs } {
-    let ino = C.inotify_init(O_CLOEXEC) ?? -1
-    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
-    let buf: [u8; 4096] = [0; 4096]
-    let end = C.time(0) + ms / 1000
-    let done = false
-    loop {
-        if exists(exit_path(id)) { done = true; break }
-        let left: i64 = if ms < 0 { -1 } else { (end - C.time(0)) * 1000 }
-        if ms >= 0 && left <= 0 { break }
-        let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
-        if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
-        if set.b.revents != 0 && (C.read(client, mut buf) ?? 0) <= 0 { break }
-    }
-    let _ = C.close(ino)
-    done
+    let _ = wait_for(s.id, "next-exit", old, 10000, -1)
 }
 
 /// Tells a process apart from a later one that happens to reuse its number.
@@ -470,5 +554,5 @@ pub fn identity(pid: i32) -> str needs { C } {
     let end = stat.find(") ") ?? stat.len()
     let rest = sub(stat, end, stat.len()).split(" ")
     let since = if rest.len() > 20 { rest[20].clone() } else { "gone" }
-    "${(slurp("/proc/sys/kernel/random/boot_id") ?? "").trim()} ${since}"
+    "${(slurp("/proc/sys/kernel/random/boot_id") ?? "").trim()} ${since} ${pid}"
 }

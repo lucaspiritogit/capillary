@@ -1,0 +1,285 @@
+/// A container's life around its runs: restart policies, waiting for its end, pausing, and changes to it.
+/// The files that say how it goes on are in its folder:
+/// `manual`      someone stopped it, so its restart policy rests
+/// `restarting`  it starts again soon, unless `manual` appears first
+/// `restarts`    how often the policy started it, and `delay` the last wait before that in milliseconds
+/// `unborn`      its program started, but there is no `start` event yet
+/// `failed`      its program never ran
+/// `keep`        `docker restart` is at work, so `--rm` does not apply to this end
+namespace capillary
+
+/// While this is there, containers that end stay down. The Mac app's VM uses it to shut down.
+pub const STOPPING: str = "/run/capillary.stopping"
+
+fn count_in(path: str) -> i64 needs { C } { std.num.parse_i64(slurp(path) ?? "") ?? 0 }
+
+pub fn restarting(id: str) -> bool needs { std.sys.Fs } { exists("${cdir(id)}/restarting") && !exists("${cdir(id)}/manual") }
+
+/// Clears what the last run left. False if a start by the restart policy is no longer wanted.
+pub fn begin(id: str, again: bool) -> bool needs { C, std.sys.Fs } {
+    if again && !restarting(id) { return false }
+    let old: Vec<str> = ["restarting", "ready", "drained", "failed", "keep", "ip"]
+    if !again { for f in ["manual", "restarts", "delay"] { old.push(f.clone()) } }
+    for f in old { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
+    true
+}
+
+/// True if the restart policy wants a container to run that ended with this exit code.
+fn wants(s: Spec, code: i64) -> bool needs { C } {
+    s.restart == "always" || s.restart == "unless-stopped"
+        || (s.restart == "on-failure" && code != 0 && (s.tries == 0 || count_in("${cdir(s.id)}/restarts") < s.tries.to_i64()))
+}
+
+/// Decides whether a container that just ended starts again, and after how many milliseconds: 100 at first,
+/// then twice as long each time up to a minute. A run of 10 seconds or more resets this.
+pub fn again_after(s: Spec, code: i32) -> Option<i64> needs { C, std.sys.Fs } {
+    let dir = cdir(s.id)
+    if !wants(s, code.to_i64()) || exists("${dir}/manual") || exists("${dir}/failed") || exists(STOPPING) { return .None }
+    let last = count_in("${dir}/delay")
+    let wait: i64 = if last == 0 || C.time(0) - count_in("${dir}/started") >= 10 { 100 } else { std.num.min<i64>(last * 2, 60000) }
+    try {
+        spit("${dir}/delay", "${wait}")?
+        spit("${dir}/restarts", "${count_in("${dir}/restarts") + 1}")?
+        spit("${dir}/restarting", "1")?
+        .Some(wait)
+    } catch { Fault { .. } => .None }
+}
+
+/// Records the event for the end of a run, unless the program never ran.
+pub fn announce_end(s: Spec, code: i32) needs { C, std.sys.Fs } {
+    if exists("${cdir(s.id)}/failed") { return }
+    emit_start(s)
+    emit_container(s, "die", [("exitCode", "${code}"), ("execDuration", "${C.time(0) - count_in("${cdir(s.id)}/started")}")])
+}
+
+/// True if a file is more than a minute old.
+pub fn aged(st: std.sys.Stat) -> bool needs { C } { now_ns() - st.modified.ns > 60000000000 }
+
+/// Follows up on the end of a run, once that is recorded.
+pub fn ended(s: Spec, again: Option<i64>) needs { C, std.sys.Fs } {
+    let dir = cdir(s.id)
+    if again is .Some(ms) { let _ = (try plan("start", s.id, ms)).ok() }
+    // Not by the daemon itself, because it can take long and has to wait for a `docker cp`.
+    if s.auto_remove && !exists("${dir}/keep") && (C.fork() ?? -1) == 0 {
+        close_rest(-1, -1, -1)
+        // The last output of a terminal may still be on its way to the log.
+        for _ in 0..1000u32 { if !s.tty || exists("${dir}/drained") { break }; let _ = C.usleep(1000) }
+        if (try lock_container(s)) is .Ok(_) { if pid_of(s.id) <= 0 { discard(s, true); emit_container(s, "destroy", []) } }
+        // Whoever waits for an exit code may read it a little after the container is gone, so it stays for a minute.
+        for e in (try std.sys.Fs.list("${ROOT}/exits")).ok() ?? [] {
+            if (try std.sys.Fs.lstat(exit_path(e.name))) is .Ok(st) { if aged(st) && !exists(cdir(e.name)) { let _ = (try C.unlink(z(exit_path(e.name)))).ok() } }
+        }
+        C.exit_now(0)
+    }
+}
+
+/// Lets the restart policy start a container again after the engine itself started.
+/// As in Docker, only `always` overrules that someone stopped it.
+pub fn resume(s: Spec) needs { C, std.sys.Fs } {
+    let dir = cdir(s.id)
+    let _ = (try C.unlink(z("${dir}/restarting"))).ok()
+    if !exists("${dir}/started") || !wants(s, exit_of(s.id) ?? 0) || (s.restart != "always" && exists("${dir}/manual")) { return }
+    for f in ["manual", "delay"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
+    let _ = (try { spit("${dir}/restarting", "1")?; plan("start", s.id, 0)? }).ok()
+}
+
+/// Has the daemon `start` a container or `check` its health in `ms` milliseconds.
+pub fn plan(what: str, id: str, ms: i64) needs { C, std.sys.Fs } fails { Fault } { spit("${ROOT}/due/${what}-${id}", "${now_ms() + ms}")? }
+
+/// Does what is due, each in a process of its own. Returns when the next is, on the clock of `now_ms`, or -1.
+pub fn run_due() -> i64 needs { C, std.sys.Fs } {
+    let next: i64 = -1
+    let now = now_ms()
+    let me = C.getpid()
+    for e in (try std.sys.Fs.list("${ROOT}/due")).ok() ?? [] {
+        // A name with a dot is a file that is still being written.
+        if e.name.contains(".") { continue }
+        let at = count_in("${ROOT}/due/${e.name}")
+        if at > now {
+            if next < 0 || at < next { next = at }
+            continue
+        }
+        let _ = (try C.unlink(z("${ROOT}/due/${e.name}"))).ok()
+        if (C.fork() ?? -1) != 0 { continue }
+        end_with(me)
+        close_rest(-1, -1, -1)
+        let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
+        if load_spec(sub(e.name, 6, e.name.len())) is .Some(s) {
+            if e.name.starts_with("start-") {
+                // A container that cannot start again stays down, as in Docker.
+                if (try launch(s, true)) is .Err(f) { let _ = (try write_all(2, "capillary: could not restart ${s.name}: ${f.msg}\n")).ok(); let _ = (try C.unlink(z("${cdir(s.id)}/restarting"))).ok() }
+            } else { let _ = (try check(s)).ok() }
+        }
+        // Those that share its network may be waiting for it.
+        if e.name.starts_with("start-") { for s in all_specs() { if s.net == "container:${sub(e.name, 6, e.name.len())}" && restarting(s.id) { let _ = (try plan("start", s.id, 0)).ok() } } }
+        C.exit_now(0)
+    }
+    next
+}
+
+/// Sleeps until a container has ended for good (`not-running`), has ended once more since its exit file held
+/// `old` (`next-exit`), or is `removed`. Returns its exit code, or nothing after `ms` milliseconds or when
+/// the client leaves. A negative time waits forever.
+pub fn wait_for(id: str, what: str, old: str, ms: i64, client: i32) -> Option<i64> needs { C, std.sys.Fs } {
+    let ino = C.inotify_init(O_CLOEXEC) ?? -1
+    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
+    let _ = (try C.inotify_add(ino, z("${ROOT}/containers"), 512)).ok()
+    defer { let _ = C.close(ino) }
+    let buf: [u8; 4096] = [0; 4096]
+    let end = now_ms() + ms
+    let code: i64 = 0
+    loop {
+        let gone = !exists(cdir(id))
+        let text = slurp(exit_path(id)) ?? ""
+        // Someone who removes the container also removes this file, so the code is remembered.
+        if !text.is_empty() { code = std.num.parse_i64(text.split(" ")[0]) ?? 0 }
+        if gone || (what == "next-exit" && text != old) || (what == "not-running" && pid_of(id) <= 0 && settled(id) && !restarting(id)) { return .Some(code) }
+        let left: i64 = if ms < 0 { -1 } else { std.num.min<i64>(end - now_ms(), 2147483647) }
+        if ms >= 0 && left <= 0 { return .None }
+        let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
+        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
+        if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
+        if set.b.revents != 0 && (C.read(client, mut buf) ?? 0) <= 0 { return .None }
+    }
+}
+
+/// Keeps the restart policy from starting a container. If it has already begun to, this waits for that start.
+/// Returns true if the container was waiting for its restart.
+fn hold_down(s: Spec) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    let was = restarting(s.id)
+    spit("${cdir(s.id)}/manual", "1")?
+    if pid_of(s.id) > 0 { return was }
+    let _ = C.close(lock_container(s)?)
+    // Whoever waits for the end looks again when this file is written.
+    if was { if slurp(exit_path(s.id)) is .Some(t) { spit(exit_path(s.id), t)? } }
+    was
+}
+
+/// `docker stop`. Returns false if the container was not running.
+pub fn halt(s: Spec, sig: str, wait: str) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    let by = signal_number(if !sig.is_empty() { sig } else if !s.stop_signal.is_empty() { s.stop_signal } else { "TERM" })?
+    let was = hold_down(s)?
+    if pid_of(s.id) <= 0 { return was }
+    emit_container(s, "kill", [("signal", "${by}")])
+    stop(s, by, std.num.parse_i64(wait) ?? s.stop_timeout ?? 10)
+    emit_container(s, "stop", [])
+    true
+}
+
+/// `docker kill`. As in Docker, any signal also ends the restarts, unless the container has a stop signal of its own.
+pub fn send_signal(s: Spec, name: str) needs { C, std.sys.Fs } fails { Fault } {
+    let sig = signal_number(if name.is_empty() { "KILL" } else { name })?
+    let ends = sig == 9 || s.stop_signal.is_empty() || sig == signal_number(s.stop_signal)?
+    if pid_of(s.id) <= 0 && !restarting(s.id) { fail fault(409, "container ${s.name} is not running") }
+    if ends { let _ = hold_down(s)? }
+    let pid = pid_of(s.id)
+    if pid <= 0 { return }
+    let _ = must(try C.kill(pid, sig), "kill")?
+    if ends { thaw(s.id) }
+    emit_container(s, "kill", [("signal", "${sig}")])
+}
+
+/// Reads `--restart`, for `docker create` and `docker update`.
+pub fn set_restart(mut s: Spec, h: std.json.Cursor) fails { Fault, std.json.Bad } {
+    let .Some(p) = h.opt_field("RestartPolicy")? else { return }
+    if p.kind()? is .Null { return }
+    let name = p.str_or("Name", "")?
+    let tries = p.i64_or("MaximumRetryCount", 0)?
+    if name.is_empty() { name = "no" }
+    if !" no always unless-stopped on-failure ".contains(" ${name} ") { fail fault(400, "invalid restart policy: unknown policy '${name}'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'") }
+    if tries < 0 { fail fault(400, "invalid restart policy: maximum retry count cannot be negative") }
+    if tries > 0 && name != "on-failure" { fail fault(400, "invalid restart policy: maximum retry count can only be used with 'on-failure'") }
+    if s.auto_remove && name != "no" { fail fault(400, "can't create 'AutoRemove' container with restart policy") }
+    s.restart = name
+    s.tries = tries.to_u64()
+}
+
+/// `docker update`, which can only change the restart policy.
+pub fn update(old: Spec, body: [u8]) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let key = f.key_str()?
+        if key != "RestartPolicy" && !" 0 null \"\" false [] {} ".contains(" ${std.text.from_utf8_lossy(f.value.raw()?).trim()} ") { fail fault(501, "capillary does not support changing ${key} yet") }
+    }
+    // Without this option the name is empty. A limit of 0 then looks the same as one that was not given.
+    let policy = if std.json.Cursor.new(body).opt_field("RestartPolicy")? is .Some(p) { p.str_or("Name", "")? } else { "" }
+    if policy.is_empty() { fail fault(501, "capillary can only change the restart policy with docker update, and not remove limits") }
+    let lock = lock_container(old)?
+    defer { let _ = C.close(lock) }
+    let .Some(s) = load_spec(old.id) else { fail fault(404, "No such container: ${old.name}") }
+    set_restart(mut s, std.json.Cursor.new(body))?
+    save("${cdir(s.id)}/spec.json", std.json.encode<Spec>(s))?
+    emit_container(s, "update", [])
+}
+
+/// Checks a new container's name. The caller holds the volume lock until the container is on disk.
+pub fn free_name(name: str) needs { C, std.sys.Fs } fails { Fault } {
+    let ok = !name.is_empty()
+    for b in std.bytes.of_str(name) { ok = ok && (std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) }
+    if !ok { fail fault(400, "invalid container name") }
+    for s in all_specs() { if s.name == name { fail fault(409, "the name ${name} is already used by container ${s.id}") } }
+}
+
+pub fn rename(old: Spec, name: str) needs { C, std.sys.Fs } fails { Fault } {
+    let names = lock_volumes()?
+    defer { let _ = C.close(names) }
+    let to = if name.starts_with("/") { sub(name, 1, name.len()) } else { name.clone() }
+    free_name(to)?
+    let lock = lock_container(old)?
+    defer { let _ = C.close(lock) }
+    let .Some(s) = load_spec(old.id) else { fail fault(404, "No such container: ${old.name}") }
+    s.name = to
+    save("${cdir(s.id)}/spec.json", std.json.encode<Spec>(s))?
+    emit_container(s, "rename", [("oldName", "/${old.name}")])
+}
+
+fn freezer(id: str) -> str { "/sys/fs/cgroup/capillary-${id}/cgroup.freeze" }
+
+pub fn paused(id: str) -> bool needs { C } { (slurp(freezer(id)) ?? "").starts_with("1") }
+
+pub fn thaw(id: str) needs { C } { if paused(id) { let _ = (try put(freezer(id), "0")).ok() } }
+
+/// True if a process is in this PID namespace or in one made inside it.
+fn within(pid: str, space: str) -> bool needs { C, std.sys.Fs } {
+    let ns = C.open(z("/proc/${pid}/ns/pid"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    while ns >= 0 {
+        let hit = (std.sys.Fs.read_link("/proc/self/fd/${ns}") ?? "") == space
+        // The namespace around this one. There is none that this process may see around its own.
+        let up = if hit { -1 } else { C.ioctl(ns, 0xb702, 0) ?? -1 }
+        let _ = C.close(ns)
+        if hit { return true }
+        ns = up
+    }
+    false
+}
+
+/// Freezes every process of a container. Only cgroup v2 has one freezer for all.
+pub fn pause(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let pid = pid_of(s.id)
+    if pid <= 0 || !exists("${cdir(s.id)}/ready") { fail fault(409, "container ${s.name} is not running") }
+    if paused(s.id) { fail fault(409, "container ${s.name} is already paused") }
+    if !exists("/sys/fs/cgroup/cgroup.controllers") { fail fault(501, "capillary can only pause containers on a system with cgroup v2") }
+    let dir = "/sys/fs/cgroup/capillary-${s.id}"
+    mkdirs(dir)
+    put(freezer(s.id), "1")?
+    // A process freezes as it is moved in, so once a look finds none outside, there can be no new ones.
+    let space = std.sys.Fs.read_link("/proc/${pid}/ns/pid") ?? "gone"
+    loop {
+        let inside = (slurp("${dir}/cgroup.procs") ?? "").lines()
+        let moved = false
+        for e in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+            if !std.text.is_ascii_digit(e.name.byte(0)) || inside.contains(e.name) || !within(e.name, space) { continue }
+            if (try put("${dir}/cgroup.procs", e.name)).is_ok() { moved = true }
+        }
+        if !moved { break }
+    }
+    emit_container(s, "pause", [])
+}
+
+pub fn unpause(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    if !paused(s.id) { fail fault(409, "container ${s.name} is not paused") }
+    put(freezer(s.id), "0")?
+    emit_container(s, "unpause", [])
+    plan_check(s)?
+}

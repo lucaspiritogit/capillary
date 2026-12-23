@@ -2,7 +2,7 @@
 namespace capillary
 
 @derive(std.Json)
-pub struct Exec { id: str, container: str, argv: Vec<str>, env: Vec<str>, cwd: str, user: str, tty: bool, stdin: bool, privileged: bool }
+pub struct Exec { id: str, container: str, argv: Vec<str>, env: Vec<str>, cwd: str, user: str, tty: bool, stdin: bool, privileged: bool, caps: u64 = CAPS, limits: Vec<Limit> = [] }
 
 /// Serves requests on one connection until the client leaves.
 /// With a `token`, the connection came over TCP and every call must carry it.
@@ -49,13 +49,16 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         stats(conn)?
     } else if get && a == "system" && b == "df" {
         disk_use(conn)?
+    } else if get && a == "events" {
+        events(conn, r)?
     } else if get && a == "info" {
         send(conn, 200, json, "{\"ID\":\"capillary\",\"Name\":\"capillary\",\"ServerVersion\":\"0.0.1\",\"Containers\":${all_specs().len()},\"Images\":${all_images().len()},\"Driver\":\"overlayfs\",\"OSType\":\"linux\",\"Architecture\":${q(arch())}}")?
     } else if post && a == "images" && b == "create" {
         let tag = param(r, "tag")
         let from = param(r, "fromImage")
-        if from.contains("moby/buildkit") { fail fault(501, "capillary has its own builder: run export DOCKER_BUILDKIT=0 first, then docker build again") }
+        if from.contains("moby/buildkit") { fail fault(501, "capillary has its own builder: run export DOCKER_BUILDKIT=0 first, then the same command again") }
         let name = if tag.is_empty() { from } else if tag.contains(":") { "${from}@${tag}" } else { "${from}:${tag}" }
+        check_platform(param(r, "platform"))?
         begin_chunks(conn, json)?
         progress(conn, "Pulling from ${name}", "")
         let end = try { let i = pull(name, conn)?; "{\"status\":${q("Digest: ${i.digest}")}}\r\n" } catch {
@@ -66,18 +69,18 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
     } else if get && a == "images" && b == "json" {
         let out: Vec<str> = []
         let want = filters(r)?
-        for f in want { if f.0 != "reference" && f.0 != "dangling" { fail fault(501, "capillary does not support the image filter ${f.0} yet") } }
+        for f in want { if f.0 != "reference" && f.0 != "dangling" && f.0 != "label" { fail fault(501, "capillary does not support the image filter ${f.0} yet") } }
         for i in all_images() {
             let ok = true
             for f in want {
                 if f.0 == "dangling" { ok = ok && f.1.contains("true") == i.name.is_empty() } else {
-                    let hit = false
-                    for v in f.1 { if refers(i.name, v)? { hit = true } }
+                    let hit = f.0 == "label"
+                    for v in f.1 { if hit { ok = ok && labelled(i.labels, v) } else if refers(i.name, v)? { hit = true } }
                     ok = ok && hit
                 }
             }
             if !ok { continue }
-            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":{}}")
+            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":${i.labels}}")
         }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "build" && b == "prune" {
@@ -102,27 +105,35 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         let out: Vec<str> = []
         let want = filters(r)?
         for f in want { if f.0 == "status" { all = true } }
-        for s in all_specs() { if (all || pid_of(s.id) > 0) && wanted(s, want)? { out.push(row(s)) } }
+        if flag(r, "size") { fail fault(501, "capillary does not support the size of containers yet") }
+        let limit = std.num.parse_u64(param(r, "limit")) ?? 0
+        if limit > 0 { all = true }
+        for s in all_specs() { if (limit == 0 || out.len() < limit) && (all || pid_of(s.id) > 0 || restarting(s.id)) && wanted(s, want)? { out.push(row(s)) } }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "containers" && b == "create" {
         let s = create(param(r, "name"), param(r, "platform"), r.body.view_of())?
-        let warn = if bridged(s) || s.publish.is_empty() { "" } else { q("Published ports are ignored with --network ${s.net}.") }
+        let warn = if leads_out(s) || s.publish.is_empty() { "" } else { q("Published ports are ignored with ${if bridged(s) { "an internal network" } else { "--network ${s.net}" }}.") }
         send(conn, 201, json, "{\"Id\":${q(s.id)},\"Warnings\":[${warn}]}")?
     } else if a == "containers" && r.method == "DELETE" {
         let s = find(b)?
         let lock = lock_container(s)?
         defer { let _ = C.close(lock) }
-        if pid_of(s.id) > 0 {
+        if pid_of(s.id) > 0 || restarting(s.id) {
             if !flag(r, "force") { fail fault(409, "container ${s.name} is running: stop it first or use force") }
+            // With `keep`, the daemon leaves the files of a `--rm` container to this.
+            spit("${cdir(s.id)}/keep", "1")?
             stop(s, 9, 10)
         }
         discard(s, flag(r, "v"))
+        emit_container(s, "destroy", [])
         let _ = (try C.unlink(z(exit_path(s.id)))).ok()
         send(conn, 204, json, "")?
     } else if a == "containers" && p.len() == 3 {
         return container_call(conn, r, find(b)?, c, mut carry)?
     } else if a == "volumes" {
         volume_call(conn, r, b)?
+    } else if a == "networks" && p.len() < 4 {
+        network_call(conn, r, b, c)?
     } else if a == "exec" && p.len() == 3 {
         return exec_call(conn, r, b, c, mut carry)?
     } else {
@@ -139,17 +150,21 @@ fn image_call(conn: i32, r: Req, p: Vec<str>, get: bool) needs { C, std.sys.Fs }
     let name = std.text.join(parts, "/")
     let .Some(i) = load_image(name) else { fail fault(404, "No such image: ${name}") }
     if get && last == "json" {
-        send(conn, 200, "application/json", "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(arch())},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"Volumes\":${paths(i.volumes)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":[]}}")?
+        send(conn, 200, "application/json", "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(arch())},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":[]}}")?
     } else if r.method == "DELETE" {
-        for s in all_specs() { if s.image_id == i.id { fail fault(409, "image is used by container ${s.name}") } }
+        // As in Docker, one name of several can always go, because the image stays.
+        let twin = false
+        for o in all_images() { if o.id == i.id && o.name != i.name { twin = true } }
+        if !twin { for s in all_specs() { if s.image_id == i.id { fail fault(409, "image is used by container ${s.name}") } } }
         drop_image(i)
-        send(conn, 200, "application/json", "[{\"Untagged\":${q(i.name)}},{\"Deleted\":${q(i.id)}}]")?
+        send(conn, 200, "application/json", "[{\"Untagged\":${q(i.name)}}${if twin { "" } else { ",{\"Deleted\":${q(i.id)}}" }}]")?
     } else if r.method == "POST" && last == "tag" {
         let parts2 = "${param(r, "repo")}:${if param(r, "tag").is_empty() { "latest" } else { param(r, "tag") }}"
         let _ = parse_ref(parts2)?
         let copy = i.clone()
         copy.name = canonical(parts2)
-        spit(image_path(copy.name), std.json.encode<Image>(copy))?
+        save(image_path(copy.name), std.json.encode<Image>(copy))?
+        emit_image("tag", copy.id, copy.name)
         send(conn, 201, "application/json", "")?
     } else { fail fault(501, "capillary does not support this image call yet") }
 }
@@ -157,6 +172,8 @@ fn image_call(conn: i32, r: Req, p: Vec<str>, get: bool) needs { C, std.sys.Fs }
 /// Deletes an image, and the layers that nothing else uses.
 fn drop_image(i: Image) needs { C, std.sys.Fs } {
     let _ = (try C.unlink(z(if i.name.is_empty() { "${ROOT}/images/${sub(i.id, 7, 71)}.json" } else { image_path(i.name) }))).ok()
+    if !i.name.is_empty() { emit_image("untag", i.id, i.name) }
+    if load_image(i.id).is_none() { emit_image("delete", i.id, i.id) }
     // Layers that nothing else uses can go too.
     let used = used_layers()
     for l in i.layers {
@@ -195,40 +212,20 @@ fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
     match c.opt_field(key)? { .Some(v) => v.decode<Vec<str>>()?, .None => [] }
 }
 
-/// Settings that change what a container may do or where it can be reached must never be
-/// dropped silently, so anything unsupported is refused by name.
-fn refuse(h: std.json.Cursor) fails { Fault, std.json.Bad } {
-    for k in ["CapAdd", "CapDrop", "Devices", "SecurityOpt", "VolumesFrom", "Links", "DeviceRequests", "Sysctls", "Tmpfs", "Ulimits", "GroupAdd", "ExtraHosts", "Dns"] {
-        if h.opt_field(k)? is .Some(v) {
-            let raw = v.raw()?
-            if raw.len() > 2 { fail fault(501, "capillary does not support ${k} yet") }
-        }
-    }
-    for k in ["PidMode", "UsernsMode", "UTSMode", "Runtime"] {
-        let v = h.str_or(k, "")?
-        if !v.is_empty() && v != "runc" { fail fault(501, "capillary does not support ${k} yet") }
-    }
-    if h.bool_or("Init", false)? { fail fault(501, "capillary does not support --init yet") }
-    if h.i64_or("ShmSize", 0)? != 0 { fail fault(501, "capillary does not support --shm-size yet") }
-    if h.i64_or("NanoCpus", 0)? != 0 || h.i64_or("CpuQuota", 0)? != 0 || !h.str_or("CpusetCpus", "")?.is_empty() { fail fault(501, "capillary does not support CPU limits yet") }
-    if h.opt_field("RestartPolicy")? is .Some(v) {
-        let n = v.str_or("Name", "")?
-        if !n.is_empty() && n != "no" { fail fault(501, "capillary does not support restart policies yet") }
-    }
+/// There is no emulation, so only this computer's own platform will do. Any 64-bit Arm is `v8`.
+pub fn check_platform(p: str) fails { Fault } {
+    let mine = "linux/${arch()}"
+    if !p.is_empty() && p != mine && !(mine == "linux/arm64" && p == "${mine}/v8") { fail fault(501, "capillary only supports the platform ${mine} here, not ${p}") }
 }
 
 fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
     let c = std.json.Cursor.new(body)
     let image = c.str_or("Image", "")?
     let .Some(i) = load_image(image) else { fail fault(404, "No such image: ${canonical(image)}") }
-    if !platform.is_empty() && platform != "linux/${arch()}" { fail fault(501, "capillary can only run linux/${arch()} images here") }
-    if c.opt_field("Healthcheck")? is .Some(v) { if v.raw()?.len() > 4 { fail fault(501, "capillary does not support health checks yet") } }
+    check_platform(platform)?
+    refuse(c, " Image Entrypoint Cmd Env Hostname Domainname MacAddress Tty WorkingDir User Labels OpenStdin AttachStdin AttachStdout AttachStderr StdinOnce StopSignal StopTimeout Healthcheck Volumes ExposedPorts HostConfig NetworkingConfig ")?
     let id = new_id()?
     let name = if want.is_empty() { "capillary-${sub(id, 0, 8)}" } else { want.clone() }
-    for b in std.bytes.of_str(name) {
-        if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) { fail fault(400, "invalid container name") }
-    }
-    for s in all_specs() { if s.name == name { fail fault(409, "the name ${name} is already used by container ${s.id}") } }
 
     let entry = strings(c, "Entrypoint")?
     let cmd = strings(c, "Cmd")?
@@ -251,20 +248,30 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     let labels = match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }
 
     let s = Spec {
-        id, name, image: canonical(image), image_id: i.id.clone(), created: C.time(0), layers: i.layers.clone(),
-        argv, env, cwd, user, hostname: host, labels, tty,
+        id, name, image: canonical(image), image_id: i.id.clone(), created: C.time(0), born: now_ns(), layers: i.layers.clone(),
+        argv, env, cwd, user, hostname: host, domainname: c.str_or("Domainname", "")?, labels, tty,
         open_stdin: c.bool_or("OpenStdin", false)?, attach_stdin: c.bool_or("AttachStdin", false)?,
         auto_remove: false, privileged: false, readonly: false, net: "bridge", binds: [], memory: 0, pids: 0, publish: [],
+        health: health_for(health_in(c, [])?, i.health)?, stop_signal: c.str_or("StopSignal", "")?, stop_timeout: c.opt_i64("StopTimeout")?,
     }
+    if s.stop_signal.is_empty() { s.stop_signal = i.stop_signal.clone() }
+    let _ = signal_number(s.stop_signal)?
     let bare: Vec<str> = []
     if c.opt_field("HostConfig")? is .Some(h) {
-        refuse(h)?
+        refuse(h, " AutoRemove RestartPolicy Privileged ReadonlyRootfs NetworkMode PublishAllPorts PortBindings Dns DnsSearch DnsOptions ExtraHosts Links Memory PidsLimit Binds Mounts ConsoleSize ${ADJUSTED}")?
+        adjust(mut s, h)?
         s.auto_remove = h.bool_or("AutoRemove", false)?
+        set_restart(mut s, h)?
         s.privileged = h.bool_or("Privileged", false)?
         s.readonly = h.bool_or("ReadonlyRootfs", false)?
         s.net = h.str_or("NetworkMode", "default")?
-        if s.net != "default" && s.net != "bridge" && s.net != "host" && s.net != "none" { fail fault(501, "capillary does not support custom networks yet") }
+        for p in keys(c, "ExposedPorts")? { if !i.ports.contains(p) { i.ports.push(p.clone()) } }
         s.publish = published(h, i.ports, h.bool_or("PublishAllPorts", false)?)?
+        s.dns = strings(h, "Dns")?
+        s.dns_search = strings(h, "DnsSearch")?
+        s.dns_options = strings(h, "DnsOptions")?
+        s.hosts = strings(h, "ExtraHosts")?
+        check_names(s)?
         s.memory = h.i64_or("Memory", 0)?.to_u64()
         let pids = h.i64_or("PidsLimit", 0)?
         s.pids = if pids > 0 { pids.to_u64() } else { 0 }
@@ -284,11 +291,15 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
             loop {
                 let .Some(m) = ms.next_elem()? else { break }
                 let kind = m.str_or("Type", "")?
+                if kind == "tmpfs" { s.binds.push(memory_mount(m)?); continue }
                 if kind != "bind" && kind != "volume" { fail fault(501, "capillary does not support ${kind} mounts yet") }
                 let from = m.str_or("Source", "")?
                 if kind == "volume" && from.starts_with("/") { fail fault(400, "a volume mount needs a volume name, not a path: ${from}") }
                 let to = bind(from, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
                 if kind == "bind" && !volume_of(to).is_empty() { fail fault(400, "a bind mount needs an absolute path on the host") }
+                let make = false
+                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint ")?; make = o.bool_or("CreateMountpoint", false)? }
+                if kind == "bind" && !make && !exists(to.src) { fail fault(400, "invalid mount config for type \"bind\": bind source path does not exist: ${to.src}") }
                 if m.opt_field("VolumeOptions")? is .Some(o) {
                     if o.bool_or("NoCopy", false)? { bare.push(to.dst.clone()) }
                     if !o.str_or("Subpath", "")?.is_empty() || o.opt_field("DriverConfig")?.is_some() || o.opt_field("Labels")?.is_some() { fail fault(501, "capillary only supports the mount option volume-nocopy") }
@@ -297,6 +308,8 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
             }
         }
     }
+    let nets = wanted_nets(mut s, c)?
+    check_sysctls(s)?
     // Paths the image or a plain `-v /path` wants to keep get a volume of their own.
     for v in [i.volumes.clone(), keys(c, "Volumes")?] {
         for path in v {
@@ -312,7 +325,8 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     // Held until the container is on disk, so nobody removes a volume it is about to use.
     let lock = lock_volumes()?
     defer { let _ = C.close(lock) }
-    for b in s.binds { if !volume_of(b).is_empty() { make_volume(volume_of(b), "{}")? } else if !exists(b.src) { mkdirs(b.src) } }
+    free_name(s.name)?
+    for b in s.binds { if !volume_of(b).is_empty() { make_volume(volume_of(b), "{}")? } else if b.src != "tmpfs" && !exists(b.src) { mkdirs(b.src) } }
     let dir = cdir(s.id)
     mkdirs(dir)
     if s.open_stdin { let _ = must(try C.mkfifo(z("${dir}/stdin"), 384), "make stdin")? }
@@ -320,8 +334,11 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         let fd = must(try C.open(z("${dir}/${l}"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "make log")?
         let _ = C.close(fd)
     }
-    spit("${dir}/spec.json", std.json.encode<Spec>(s))?
+    if nets.len() > 0 { spit("${dir}/nets.json", std.json.encode<Vec<Endpoint>>(nets))? }
+    // Containers with `--rm` do not outlive a crash, so they need not wait for the disk.
+    if s.auto_remove { spit("${dir}/spec.json", std.json.encode<Spec>(s))? } else { save("${dir}/spec.json", std.json.encode<Spec>(s))? }
     if (try fill_volumes(s, bare)) is .Err(e) { discard(s, true); fail fault(e.status, e.msg) }
+    emit_container(s, "create", [])
     s
 }
 
@@ -377,15 +394,13 @@ fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } f
     for f in want {
         let hit = f.0 == "label"
         for v in f.1 {
-            if f.0 == "name" {
-                let start = v.starts_with("^")
-                let end = v.ends_with("$$")
-                let bare = sub(v, if start { 1 } else { 0 }, if end { v.len() - 1 } else { v.len() })
-                if bare.starts_with("/") { bare = sub(bare, 1, bare.len()) }
-                for b in std.bytes.of_str(bare) { if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) { fail fault(501, "capillary does not support patterns in name filters: ${v}") } }
-                if (start && end && s.name == bare) || (start && !end && s.name.starts_with(bare)) || (end && !start && s.name.ends_with(bare)) || (!start && !end && s.name.contains(bare)) { hit = true }
+            if f.0 == "name" { if name_matches(s.name, v)? { hit = true }
+            } else if f.0 == "network" { if (try find_net(v)) is .Ok(n) { for e in endpoints(s) { if e.id == n.id { hit = true } }; if s.net == n.name { hit = true } }
             } else if f.0 == "id" { if s.id.starts_with(v) { hit = true }
             } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
+            } else if f.0 == "health" {
+                if !" none starting healthy unhealthy ".contains(" ${v} ") { fail fault(400, "invalid health filter: ${v}") }
+                if health_of(s) == v { hit = true }
             } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
             } else if f.0 == "label" {
                 if !labelled(s.labels, v) { hit = false }
@@ -394,6 +409,16 @@ fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } f
         if !hit { return false }
     }
     true
+}
+
+/// Matches a name filter, which may start with `^` or end with `$$`.
+fn name_matches(name: str, v: str) -> bool fails { Fault } {
+    let start = v.starts_with("^")
+    let end = v.ends_with("$$")
+    let bare = sub(v, if start { 1 } else { 0 }, if end { v.len() - 1 } else { v.len() })
+    if bare.starts_with("/") { bare = sub(bare, 1, bare.len()) }
+    for b in std.bytes.of_str(bare) { if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) { fail fault(501, "capillary does not support patterns in name filters: ${v}") } }
+    if start && end { name == bare } else if start { name.starts_with(bare) } else if end { name.ends_with(bare) } else { name.contains(bare) }
 }
 
 /// True if the labels include `key`, or `key=value`.
@@ -412,16 +437,19 @@ fn refers(name: str, want: str) -> bool fails { Fault } {
     name == canonical(want) || name.starts_with("${want}:")
 }
 
-fn state_of(s: Spec) -> (str, str) needs { C } {
+fn state_of(s: Spec) -> (str, str) needs { C, std.sys.Fs } {
     let now = C.time(0)
     if pid_of(s.id) > 0 {
         let t = std.num.parse_i64(slurp("${cdir(s.id)}/started") ?? "0") ?? 0
-        return ("running", "Up ${ago(now - t)}")
+        if paused(s.id) { return ("paused", "Up ${ago(now - t)} (Paused)") }
+        let health = health_of(s)
+        return ("running", "Up ${ago(now - t)}${if health == "none" { "" } else if health == "starting" { " (health: starting)" } else { " (${health})" }}")
     }
+    let again = restarting(s.id)
     match exit_of(s.id) {
         .Some(code) => {
             let t = std.num.parse_i64(slurp("${cdir(s.id)}/finished") ?? "0") ?? 0
-            ("exited", "Exited (${code}) ${ago(now - t)} ago")
+            if again { ("restarting", "Restarting (${code}) ${ago(now - t)} ago") } else { ("exited", "Exited (${code}) ${ago(now - t)} ago") }
         },
         .None => ("created", "Created"),
     }
@@ -433,9 +461,9 @@ fn ago(s: i64) -> str {
 
 fn some(n: i64, unit: str) -> str { if n == 1 { "1 ${unit}" } else { "${n} ${unit}s" } }
 
-fn row(s: Spec) -> str needs { C } {
+fn row(s: Spec) -> str needs { C, std.sys.Fs } {
     let (state, status) = state_of(s)
-    "{\"Id\":${q(s.id)},\"Names\":[${q("/${s.name}")}],\"Image\":${q(s.image)},\"ImageID\":${q(s.image_id)},\"Command\":${q(std.text.join(s.argv, " "))},\"Created\":${s.created},\"Ports\":[${port_rows(s)}],\"Labels\":${s.labels},\"State\":${q(state)},\"Status\":${q(status)},\"HostConfig\":{\"NetworkMode\":${q(s.net)}},\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":${mounts(s)}}"
+    "{\"Id\":${q(s.id)},\"Names\":[${q("/${s.name}")}],\"Image\":${q(s.image)},\"ImageID\":${q(s.image_id)},\"Command\":${q(std.text.join(s.argv, " "))},\"Created\":${s.created},\"Ports\":[${port_rows(s)}],\"Labels\":${s.labels},\"State\":${q(state)},\"Status\":${q(status)},\"HostConfig\":{\"NetworkMode\":${q(s.net)}},\"NetworkSettings\":{\"Networks\":${network_rows(s)}},\"Mounts\":${mounts(s)}}"
 }
 
 fn port_rows(s: Spec) -> str needs { C } {
@@ -487,68 +515,121 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         let path = if s.argv.is_empty() { "" } else { s.argv[0].clone() }
         let rest: Vec<str> = []
         for i in 1..s.argv.len() { rest.push(s.argv[i].clone()) }
-        let run = state == "running"
-        let ip = ip_of(s.id)
-        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":${mounts(s)},\"Config\":{\"Hostname\":${q(s.hostname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if run { ports_of(s.id) } else { [] })},\"Networks\":{${q(if bridged(s) { "bridge" } else { s.net.clone() })}:{\"IPAddress\":${q(ip)},\"Gateway\":${q(if ip.is_empty() { "" } else { "10.213.0.1" })}}}}}")?
+        let up = pid_of(s.id) > 0
+        // As in Docker, a container that waits for its restart counts as running.
+        let run = up || state == "restarting"
+        let ip = address_on(s.id, builtin("bridge").id)
+        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":${state == "paused"},\"Restarting\":${state == "restarting"},\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${if up { 0 } else { exit_of(s.id) ?? 0 }},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}${health_json(s)}},\"RestartCount\":${count_in("${cdir(s.id)}/restarts")},\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"RestartPolicy\":{\"Name\":${q(s.restart)},\"MaximumRetryCount\":${s.tries}},\"Dns\":${list(s.dns)},\"DnsSearch\":${list(s.dns_search)},\"DnsOptions\":${list(s.dns_options)},\"ExtraHosts\":${list(s.hosts)},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":${mounts(s)},\"Config\":{\"Hostname\":${q(s.hostname)},\"Domainname\":${q(s.domainname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}${health_config(s.health, s.stop_signal)}${if s.stop_timeout is .Some(n) { ",\"StopTimeout\":${n}" } else { "" }}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if up { ports_of(s.id) } else { [] })},\"Networks\":${network_rows(s)}}}")?
     } else if r.method == "GET" && what == "logs" {
-        if flag(r, "timestamps") || !(param(r, "since") == "" || param(r, "since") == "0") { fail fault(501, "capillary does not support log timestamps yet") }
+        if !param(r, "until").is_empty() { fail fault(501, "capillary does not support logs --until yet") }
+        if flag(r, "timestamps") { fail fault(501, "capillary does not support log timestamps yet") }
+        let part = log_part(s, param(r, "since"))?
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
-        follow(conn, s, true, flag(r, "follow"), CHUNKS, param(r, "tail"), mut carry)
+        follow(conn, s, true, flag(r, "follow"), CHUNKS, param(r, "tail"), part, mut carry)
         end_chunks(conn)?
     } else if r.method == "GET" && what == "stats" {
         watch(conn, s, param(r, "stream") != "0" && param(r, "stream") != "false", flag(r, "one-shot"))?
     } else if r.method == "POST" && what == "start" {
+        if paused(s.id) { fail fault(409, "container ${s.name} is paused: unpause it instead") }
         if pid_of(s.id) > 0 { send(conn, 304, json, "")? } else { start(s)?; send(conn, 204, json, "")? }
     } else if r.method == "POST" && (what == "stop" || what == "restart") {
-        stop(s, 15, std.num.parse_i64(param(r, "t")) ?? 10)
-        if what == "restart" { start(s)? }
-        send(conn, 204, json, "")?
-    } else if r.method == "POST" && what == "kill" {
-        let pid = pid_of(s.id)
-        if pid <= 0 { fail fault(409, "container ${s.name} is not running") }
-        let _ = must(try C.kill(pid, signal_number(param(r, "signal"))?), "kill")?
-        send(conn, 204, json, "")?
-    } else if r.method == "POST" && what == "wait" {
-        let now = param(r, "condition")
-        begin_chunks(conn, json)?
-        if pid_of(s.id) <= 0 && exit_of(s.id).is_some() && (now == "" || now == "not-running") {} else {
-            if pid_of(s.id) <= 0 { let _ = (try C.unlink(z(exit_path(s.id)))).ok() }
-            if !wait_exit(s.id, -1, conn) { return true }
+        // Checked before `keep` is there, which would outlast a failure.
+        let _ = signal_number(param(r, "signal"))?
+        if what == "restart" { spit("${cdir(s.id)}/keep", "1")? }
+        let was = halt(s, param(r, "signal"), param(r, "t"))?
+        if what == "restart" {
+            start(s)?
+            emit_container(s, "restart", [])
         }
-        chunk(conn, "{\"StatusCode\":${exit_of(s.id) ?? 0}}")?
+        send(conn, if was || what == "restart" { 204 } else { 304 }, json, "")?
+    } else if r.method == "POST" && what == "kill" {
+        send_signal(s, param(r, "signal"))?
+        send(conn, 204, json, "")?
+    } else if r.method == "POST" && (what == "pause" || what == "unpause") {
+        if what == "pause" { pause(s)? } else { unpause(s)? }
+        send(conn, 204, json, "")?
+    } else if r.method == "POST" && what == "rename" {
+        rename(s, param(r, "name"))?
+        send(conn, 204, json, "")?
+    } else if r.method == "POST" && what == "update" {
+        update(s, r.body.view_of())?
+        send(conn, 200, json, "{\"Warnings\":[]}")?
+    } else if r.method == "POST" && what == "wait" {
+        let until = param(r, "condition")
+        if until.is_empty() { until = "not-running" }
+        if !" not-running next-exit removed ".contains(" ${until} ") { fail fault(400, "invalid condition: ${until}") }
+        // Read before the answer begins, because the client starts the container after that.
+        let old = slurp(exit_path(s.id)) ?? ""
+        begin_chunks(conn, json)?
+        let .Some(code) = wait_for(s.id, until, old, -1, conn) else { return true }
+        chunk(conn, "{\"StatusCode\":${code}}")?
         end_chunks(conn)?
     } else if r.method == "POST" && what == "attach" {
         hijack(conn, r, s.tty)?
-        follow(conn, s, flag(r, "logs"), true, RAW, "", mut carry)
+        follow(conn, s, flag(r, "logs"), true, RAW, "", [], mut carry)
         return true
     } else if r.method == "POST" && what == "resize" {
         resize(pid_of(s.id), r)
         send(conn, 200, json, "")?
     } else if r.method == "POST" && what == "exec" {
-        if pid_of(s.id) <= 0 { fail fault(409, "container ${s.name} is not running") }
+        let _ = pid_ready(s.id)?
         let c = std.json.Cursor.new(r.body.view_of())
-        let e = Exec {
-            id: new_id()?, container: s.id.clone(), argv: strings(c, "Cmd")?, env: merge(s.env, strings(c, "Env")?),
-            cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?, tty: c.bool_or("Tty", false)?,
-            stdin: c.bool_or("AttachStdin", false)?, privileged: s.privileged || c.bool_or("Privileged", false)?,
-        }
-        if e.cwd.is_empty() { e.cwd = s.cwd.clone() }
-        if e.user.is_empty() { e.user = s.user.clone() }
+        let e = program(s, strings(c, "Cmd")?)
+        e.id = new_id()?
+        e.env = merge(s.env, strings(c, "Env")?)
+        e.tty = c.bool_or("Tty", false)?
+        e.stdin = c.bool_or("AttachStdin", false)?
+        e.privileged = s.privileged || c.bool_or("Privileged", false)?
+        if !c.str_or("WorkingDir", "")?.is_empty() { e.cwd = c.str_or("WorkingDir", "")? }
+        if !c.str_or("User", "")?.is_empty() { e.user = c.str_or("User", "")? }
         if e.tty && !has(e.env, "TERM=") { e.env.push("TERM=xterm") }
+        // Clients ask for the exit code after the end, so these files stay for a minute.
+        for f in (try std.sys.Fs.list("${ROOT}/execs")).ok() ?? [] {
+            if f.name.ends_with(".exit") { if (try std.sys.Fs.lstat("${ROOT}/execs/${f.name}")) is .Ok(st) { if aged(st) { drop_exec(sub(f.name, 0, f.name.len() - 5)) } } }
+        }
         spit("${ROOT}/execs/${e.id}.json", std.json.encode<Exec>(e))?
         send(conn, 201, json, "{\"Id\":${q(e.id)}}")?
     } else { fail fault(501, "capillary does not support ${r.method} ${what} yet") }
     false
 }
 
+fn drop_exec(id: str) needs { C } { for end in ["json", "exit", "pid"] { let _ = (try C.unlink(z("${ROOT}/execs/${id}.${end}"))).ok() } }
+
+/// Forgets every exec call of a container that is gone, because their files hold its environment.
+pub fn drop_execs(container: str) needs { C, std.sys.Fs } {
+    for f in (try std.sys.Fs.list("${ROOT}/execs")).ok() ?? [] {
+        if !f.name.ends_with(".json") { continue }
+        if (try std.json.decode<Exec>(slurp("${ROOT}/execs/${f.name}") ?? "")) is .Ok(e) { if e.container == container { drop_exec(e.id) } }
+    }
+}
+
 fn signal_number(name: str) -> i32 fails { Fault } {
-    if name.is_empty() { return 9 }
+    if name.is_empty() { return 15 }
     let n = std.num.parse_u64(name) ?? 0
     if n > 0 && n < 65 { return n.to_i32() }
     let bare = if name.starts_with("SIG") { sub(name, 3, name.len()) } else { name.clone() }
-    let known: Vec<(str, i32)> = [("HUP", 1), ("INT", 2), ("QUIT", 3), ("KILL", 9), ("USR1", 10), ("USR2", 12), ("TERM", 15), ("CONT", 18), ("STOP", 19), ("WINCH", 28)]
-    for k in known { if k.0 == bare { return k.1 } }
+    let known: Vec<str> = ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"]
+    for i in 0..known.len() { if known[i] == bare { return i.to_i32() + 1 } }
+    // The numbers that programs see. The C library keeps the two before 34 for itself.
+    if bare.starts_with("RTMIN+") { let more = std.num.parse_u64(sub(bare, 6, bare.len())) ?? 99; if more <= 30 { return more.to_i32() + 34 } }
     fail fault(400, "unknown signal ${name}")
+}
+
+/// The first process of a container whose program is running. Before that, its file system may still be the host's.
+fn pid_ready(id: str) -> i32 needs { C, std.sys.Fs } fails { Fault } {
+    if restarting(id) { fail fault(409, "the container is restarting: wait until it is running") }
+    let pid = pid_of(id)
+    if pid <= 0 { fail fault(409, "the container is not running") }
+    if paused(id) { fail fault(409, "the container is paused: unpause it first") }
+    if !exists("${cdir(id)}/ready") { fail fault(409, "the container is starting or stopping: try again") }
+    pid
+}
+
+/// The part of `Config` that images and containers share.
+fn health_config(h: Option<Health>, signal: str) -> str {
+    let out = if h is .Some(v) { ",\"Healthcheck\":${std.json.encode<Health>(v)}" } else { "" }
+    if !signal.is_empty() { out.push(",\"StopSignal\":${q(signal)}") }
+    out
 }
 
 fn resize(pid: i32, r: Req) needs { C } {
@@ -558,6 +639,15 @@ fn resize(pid: i32, r: Req) needs { C } {
         let _ = (try C.winsize(fd, 0x5414, size)).ok()
         let _ = C.close(fd)
     }
+}
+
+/// Where the output since a time begins. The logs hold no times, so only two are known: before the container
+/// was created, and the start of its last run, which Compose asks for.
+fn log_part(s: Spec, since: str) -> Vec<i64> needs { C } fails { Fault } {
+    let at = if since.is_empty() { 0 } else { moment(since)? / 1000000000 }
+    if at <= s.created { return [] }
+    if at != count_in("${cdir(s.id)}/started") { fail fault(501, "capillary does not keep the times of log lines yet, so --since must be before the container was created") }
+    [std.num.parse_i64(n) ?? 0 for n in (slurp("${cdir(s.id)}/log-start") ?? "0 0").split(" ")]
 }
 
 /// Finds where the last `n` lines of a log begin.
@@ -580,28 +670,32 @@ pub const LINES: u8 = 2
 pub const QUIET: u8 = 3
 
 /// Copies a container's log files to the client, and the client's input to the container.
-/// The kernel reports each change, so waiting costs no CPU.
-pub fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, mode: u8, tail: str, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } {
+/// The kernel reports each change, so waiting costs no CPU. `from` can say where in the two logs to begin.
+pub fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, mode: u8, tail: str, from: Vec<i64>, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } {
     let dir = cdir(s.id)
     let out = C.open(z("${dir}/stdout.log"), O_RDONLY | O_CLOEXEC, 0) ?? -1
     let err = C.open(z("${dir}/stderr.log"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    if from.len() == 2 { let _ = C.lseek(out, from[0], 0); let _ = C.lseek(err, from[1], 0) }
     let input: i32 = if s.open_stdin && mode == RAW { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
     let _ = (try C.inotify_add(ino, z("${dir}/stdout.log"), 2)).ok()
     let _ = (try C.inotify_add(ino, z("${dir}/stderr.log"), 2)).ok()
-    let _ = (try C.inotify_add(ino, z(dir), 128)).ok()
+    let _ = (try C.inotify_add(ino, z(dir), 1152)).ok()
     let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
     let buf: [u8; 65536] = [0; 65536]
     let client = conn
     // The client may finish sending before the program is there to read, so hold the pipe until it is.
     let closing = false
     let mute = !from_start
+    // Someone who attaches before the start waits for the end of the next run.
+    let old = if mode == RAW { slurp(exit_path(s.id)) ?? "" } else { "" }
     let lines = (try std.num.parse_u64(tail)).ok()
     if carry.len() > 0 && input >= 0 { let _ = (try write_all(input, carry.view_of())).ok() }
     carry.clear()
     loop {
         // Check for the end first, so output written just before it is still sent.
-        let over = !keep || (exists(exit_path(s.id)) && (!s.tty || exists("${dir}/drained") || !exists(dir)))
+        let ended = if mode == RAW { (slurp(exit_path(s.id)) ?? "") != old } else { pid_of(s.id) <= 0 && settled(s.id) }
+        let over = !keep || !exists(dir) || (ended && (!s.tty || exists("${dir}/drained")))
         for which in 1..3u8 {
             let fd = if which == 1 { out } else { err }
             if lines is .Some(n) {
@@ -663,19 +757,81 @@ fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) 
     }
     if what != "start" { fail fault(501, "capillary does not support this exec call yet") }
     let c = std.json.Cursor.new(r.body.view_of())
-    let detach = c.bool_or("Detach", false)?
-    if detach { fail fault(501, "capillary does not support detached exec yet") }
-    let pid = pid_of(e.container)
-    if pid <= 0 { fail fault(409, "the container is not running") }
+    let pid = pid_ready(e.container)?
+    if c.bool_or("Detach", false)? {
+        if e.tty { fail fault(501, "capillary does not support detached exec with a terminal yet") }
+        run_detached(e, pid, path)?
+        send(conn, 200, "application/json", "")?
+        return false
+    }
     hijack(conn, r, e.tty)?
     run_exec(conn, e, pid, path, mut carry)?
     true
 }
 
-/// Runs one more program inside a running container and streams it over the connection.
-fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault } {
+/// Runs one more program inside a container, with these files or a terminal. Returns a helper process that
+/// ends with the program's exit code. It writes the program's process number to `tell`, and holds that open.
+pub fn enter_with(e: Exec, target: i32, input: i32, out: i32, err: i32, tty: i32, tell: i32) -> i32 needs { C } fails { Fault } {
     let ns: Vec<i32> = []
     for n in ["ipc", "uts", "net", "pid", "mnt"] { ns.push(must(try C.open(z("/proc/${target}/ns/${n}"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?) }
+    // The helper joins the container's namespaces. It uses files of the host only through descriptors
+    // that were opened before.
+    let helper = must(try C.fork(), "fork")?
+    if helper == 0 {
+        for n in ns { if (try C.setns(n, 0)) is .Err(_) { C.exit_now(126) } }
+        let kid = C.fork() ?? -1
+        if kid == 0 {
+            reset_signals()
+            let why = try {
+                let _ = must(try C.setsid(), "setsid")?
+                if e.tty { use_terminal(tty)? } else {
+                    let _ = must(try C.dup2(input, 0), "stdin")?
+                    let _ = must(try C.dup2(out, 1), "stdout")?
+                    let _ = must(try C.dup2(err, 2), "stderr")?
+                }
+                become(e, false)?
+                ""
+            } catch { Fault { msg, .. } => msg }
+            let _ = (try write_all(2, "${why}\n")).ok()
+            C.exit_now(if why.contains("denied") { 126 } else { 127 })
+        }
+        if tell >= 0 { let _ = (try write_all(tell, "${kid}")).ok() }
+        close_rest(tell, -1, -1)
+        let st = Word { v: 0 }
+        let _ = (try C.waitpid(kid, mut st, 0)).ok()
+        let sig = st.v & 127
+        C.exit_now(if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig })
+    }
+    for n in ns { let _ = C.close(n) }
+    helper
+}
+
+/// Runs one more program inside a running container without a client. Returns once it is there.
+fn run_detached(e: Exec, target: i32, path: str) needs { C, std.sys.Fs } fails { Fault } {
+    let up = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
+    if must(try C.fork(), "fork")? == 0 {
+        close_rest(up.w, -1, -1)
+        let null = C.open(z("/dev/null"), O_RDWR | O_CLOEXEC, 0) ?? -1
+        let why = try {
+            let helper = enter_with(e, target, null, null, null, -1, -1)?
+            spit("${path}.pid", "${helper}")?
+            let _ = C.close(up.w)
+            spit("${path}.exit", "${finish(helper)}")?
+            ""
+        } catch { Fault { msg, .. } => msg }
+        let _ = (try write_all(up.w, why)).ok()
+        let _ = (try C.unlink(z("${path}.pid"))).ok()
+        C.exit_now(0)
+    }
+    let _ = C.close(up.w)
+    let why = read_fd(up.r).to_str() ?? ""
+    let _ = C.close(up.r)
+    if !why.is_empty() { fail fault(500, why) }
+}
+
+/// Runs one more program inside a running container and streams it over the connection.
+fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault } {
     let i = Pair { r: -1, w: -1 }
     let o = Pair { r: -1, w: -1 }
     let x = Pair { r: -1, w: -1 }
@@ -689,34 +845,8 @@ fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Byt
         let _ = must(try C.pipe2(mut o, O_CLOEXEC), "pipe")?
         let _ = must(try C.pipe2(mut x, O_CLOEXEC), "pipe")?
     }
-    // This request has its own process, so it can join the container's namespaces. The files of
-    // the host are read again only through descriptors opened before the switch.
     let tty: i32 = if e.tty { open_slave(pty)? } else { -1 }
-    let helper = must(try C.fork(), "fork")?
-    if helper == 0 {
-        for n in ns { if (try C.setns(n, 0)) is .Err(_) { C.exit_now(126) } }
-        let kid = C.fork() ?? -1
-        if kid == 0 {
-            reset_signals()
-            let why = try {
-                let _ = must(try C.setsid(), "setsid")?
-                if e.tty { use_terminal(tty)? } else {
-                    let _ = must(try C.dup2(i.r, 0), "stdin")?
-                    let _ = must(try C.dup2(o.w, 1), "stdout")?
-                    let _ = must(try C.dup2(x.w, 2), "stderr")?
-                }
-                become(e.user, e.privileged, e.cwd, e.argv, e.env)?
-                ""
-            } catch { Fault { msg, .. } => msg }
-            let _ = (try write_all(2, "${why}\n")).ok()
-            C.exit_now(if why.contains("denied") { 126 } else { 127 })
-        }
-        close_rest(ns[0], -1, -1)
-        let st = Word { v: 0 }
-        let _ = (try C.waitpid(kid, mut st, 0)).ok()
-        let sig = st.v & 127
-        C.exit_now(if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig })
-    }
+    let helper = enter_with(e, target, i.r, o.w, x.w, tty, -1)?
     for fd in [i.r, o.w, x.w, tty] { if fd >= 0 { let _ = C.close(fd) } }
     spit("${path}.pid", "${helper}")?
     let input = if e.tty { pty } else { i.w }

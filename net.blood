@@ -1,34 +1,65 @@
-/// Container networking: a bridge with NAT for outgoing traffic, and one small process per
+/// Container networking: bridges with NAT for outgoing traffic, and one small process per
 /// container that publishes ports. The `ip` and `iptables` tools do the kernel setup.
 namespace capillary
 
 const SYS_PIDFD_OPEN: i64 = 434
 const NEWNET: i32 = 0x40000000
-/// Exists while this run of the daemon has the bridge set up.
+/// Exists while this run of the daemon has the bridges set up.
 pub const NET_READY: str = "/run/capillary.net"
 
-/// The bridge, address translation, and firewall rules. Only answers to container traffic are
-/// let in from outside, so a port that was not published stays unreachable.
-const SETUP: str = "set -e
-command -v ip >/dev/null && command -v iptables >/dev/null || { echo 'the ip and iptables commands are missing: run sudo apt install iproute2 iptables' >&2; exit 1; }
-ip link show capillary0 >/dev/null 2>&1 || ip link add capillary0 address 02:42:0a:d5:00:01 type bridge
-ip addr replace 10.213.0.1/16 dev capillary0
-ip link set capillary0 up
-if [ \"$$(cat /proc/sys/net/ipv4/ip_forward)\" = 0 ]; then
+/// Kernel setup that every network needs. Networks have a bridge each, and their rules are in chains of the
+/// engine's own, which are replaced as a whole: nothing of a removed network can stay behind.
+const TOOLS: str = "set -e
+command -v ip >/dev/null && command -v iptables-restore >/dev/null || { echo 'the ip and iptables commands are missing: run sudo apt install iproute2 iptables' >&2; exit 1; }
+"
+const HOOKS: str = "if [ \"$$(cat /proc/sys/net/ipv4/ip_forward)\" = 0 ]; then
     iptables -w -P FORWARD DROP
     echo 1 > /proc/sys/net/ipv4/ip_forward
 fi
-iptables -w -N CAPILLARY 2>/dev/null || iptables -w -F CAPILLARY
-iptables -w -A CAPILLARY -i capillary0 -j ACCEPT
-iptables -w -A CAPILLARY -o capillary0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-iptables -w -A CAPILLARY -o capillary0 -j DROP
 iptables -w -C FORWARD -j CAPILLARY 2>/dev/null || iptables -w -I FORWARD -j CAPILLARY
-iptables -w -t nat -C POSTROUTING -s 10.213.0.0/16 ! -o capillary0 -j MASQUERADE 2>/dev/null || iptables -w -t nat -A POSTROUTING -s 10.213.0.0/16 ! -o capillary0 -j MASQUERADE
+iptables -w -t nat -C POSTROUTING -j CAPILLARY 2>/dev/null || iptables -w -t nat -A POSTROUTING -j CAPILLARY
 "
 
-pub fn bridged(s: Spec) -> bool { s.net != "host" && s.net != "none" }
+fn bridge_of(n: Net) -> str { if n.name == "bridge" { "capillary0" } else { "capn-${sub(n.id, 0, 10)}" } }
 
-pub fn ip_of(id: str) -> str needs { C } { slurp("${cdir(id)}/ip") ?? "" }
+/// Makes the kernel match the networks on disk. Runs under the network lock, and again at any time.
+pub fn setup_nets() needs { C, std.sys.Fs } fails { Fault } {
+    let links = ""
+    let into = ""
+    let from = ""
+    let nat = ""
+    let ours: Vec<str> = []
+    for n in all_nets() {
+        if n.subnet.is_empty() { continue }
+        let b = bridge_of(n)
+        ours.push(b.clone())
+        if !exists("/sys/class/net/${b}") { links.push("link add ${b} address ${mac_of(n.gateway)} type bridge\n") }
+        links.push("addr replace ${n.gateway}/${length_of(n)} dev ${b}\nlink set ${b} up\n")
+        // Only answers to container traffic are let in from outside or from another network, so a port that was
+        // not published stays unreachable. These rules come first, because the ones after them let traffic out.
+        into.push("-A CAPILLARY -i ${b} -o ${b} -j ACCEPT\n")
+        if !n.internal {
+            into.push("-A CAPILLARY -o ${b} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n")
+            nat.push("-A CAPILLARY -s ${n.subnet} ! -o ${b} -j MASQUERADE\n")
+        }
+        into.push("-A CAPILLARY -o ${b} -j DROP\n")
+        from.push("-A CAPILLARY -i ${b} -j ${if n.internal { "DROP" } else { "ACCEPT" }}\n")
+    }
+    for e in (try std.sys.Fs.list("/sys/class/net")).ok() ?? [] {
+        if e.name.starts_with("capn-") && !ours.contains(e.name) { links.push("link del ${e.name}\n") }
+    }
+    let rules = "*filter\n:CAPILLARY - [0:0]\n${into}${from}COMMIT\n*nat\n:CAPILLARY - [0:0]\n${nat}COMMIT\n"
+    tool(["env", "sh", "-c", "${TOOLS}ip -batch - <<'E'\n${links}E\niptables-restore -w --noflush <<'E'\n${rules}E\n${HOOKS}"], "", 0)?
+    spit(NET_READY, "1")?
+}
+
+/// False for a container that uses the host's or another container's network, or none.
+pub fn bridged(s: Spec) -> bool { own_net(s) && s.net != "none" }
+
+pub fn own_net(s: Spec) -> bool { s.net != "host" && !s.net.starts_with("container:") }
+
+/// The address that published ports lead to: the one on the container's first network.
+pub fn ip_of(id: str) -> str needs { C } { let at = addresses(id); if at.is_empty() { "" } else { at[0].ip.clone() } }
 
 /// The ports a container is published on right now.
 pub fn ports_of(id: str) -> Vec<Port> needs { C } {
@@ -63,35 +94,66 @@ fn tool(argv: Vec<str>, input: str, inside: i32) needs { C } fails { Fault } {
     if finish(pid) != 0 { fail fault(500, "could not set up the container network: ${said}. --network host and --network none work without it.") }
 }
 
-/// Gives a container that is about to start its address and its connection to the bridge.
-pub fn connect(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
-    let lock = must(try C.open(z("${ROOT}/net.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open network lock")?
-    // Closing the file, also when this process ends, gives the lock back.
+/// Connects a container to networks, right before it starts or while it runs.
+pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let lock = lock_nets()?
     defer { let _ = C.close(lock) }
-    let _ = must(try C.flock(lock, 2), "network lock")?
-    if !exists(NET_READY) {
-        tool(["env", "sh", "-c", SETUP], "", 0)?
-        spit(NET_READY, "1")?
-    }
-    let taken: Vec<str> = []
-    let entries = (try std.sys.Fs.list("${ROOT}/containers")).ok() ?? []
-    for e in entries { if e.name != s.id { taken.push(ip_of(e.name)) } }
-    let n: u64 = 2
-    while n < 65535 && taken.contains("10.213.${n / 256}.${n % 256}") { n = n + 1 }
-    if n == 65535 { fail fault(500, "no container addresses left") }
-    let ip = "10.213.${n / 256}.${n % 256}"
-    spit("${cdir(s.id)}/ip", ip)?
-    // The hardware address follows from the IP address, so a reused address works at once.
-    let mac = "02:42:0a:d5:${hex([(n / 256).to_u8()])}:${hex([(n % 256).to_u8()])}"
-    let veth = "cap${sub(s.id, 0, 12)}"
+    if !exists(NET_READY) { setup_nets()? }
+    for e in to { attach(s, e, pid)? }
+    for e in to { if custom(e.net) { serve_names(pid)?; break } }
+    for e in to { emit("network", "connect", e.id, [("name", e.net.clone()), ("container", s.id.clone())]) }
+}
+
+fn attach(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let net = find_net(e.id) ?? builtin("none")
+    if net.id != e.id { fail fault(404, "network ${e.net} not found") }
+    let at = addresses(s.id)
+    let n: u64 = 0
+    // The first network that leads outside gets the default route.
+    let route = !net.internal
+    for a in at { if !((find_net(a.id) ?? net.clone()).internal) { route = false } }
+    // The first number that is free.
+    for _ in at { for a in at { if a.n == n { n = n + 1 } } }
+    if n > 15 { fail fault(500, "a container can be on 16 networks at most") }
+    let ip = free_ip(net, e, s.id)?
+    at.push(At { id: net.id.clone(), ip: ip.clone(), n })
+    spit("${cdir(s.id)}/ip", std.json.encode<Vec<At>>(at))?
+    let veth = veth_of(s, n)
     // After a restart, the kernel may still be clearing away the link of the previous run.
     if exists("/sys/class/net/${veth}") { let _ = (try tool(["env", "ip", "link", "del", veth.clone()], "", 0)).ok() }
-    tool(["env", "ip", "-batch", "-"], "link add ${veth} type veth peer name eth0 address ${mac} netns ${pid}\nlink set ${veth} master capillary0 up\n", 0)?
-    tool(["env", "ip", "-batch", "-"], "addr add ${ip}/16 dev eth0\nlink set eth0 up\nroute add default via 10.213.0.1\n", pid)?
+    // The hardware address follows from the IP address, so a reused address works at once.
+    tool(["env", "ip", "-batch", "-"], "link add ${veth} type veth peer name eth${n} address ${mac_of(ip)} netns ${pid}\nlink set ${veth} master ${bridge_of(net)} up\n", 0)?
+    tool(["env", "ip", "-batch", "-"], "addr add ${ip}/${length_of(net)} dev eth${n}\nlink set eth${n} up\n${if route { "route add default via ${net.gateway}\n" } else { "" }}", pid)?
+}
+
+/// Takes a running container off a network.
+pub fn disconnect(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let lock = lock_nets()?
+    defer { let _ = C.close(lock) }
+    let left: Vec<At> = []
+    for a in addresses(s.id) {
+        if a.id == e.id { let _ = (try tool(["env", "ip", "link", "del", veth_of(s, a.n)], "", 0)).ok() } else { left.push(a.clone()) }
+    }
+    spit("${cdir(s.id)}/ip", std.json.encode<Vec<At>>(left))?
+    emit("network", "disconnect", e.id, [("name", e.net.clone()), ("container", s.id.clone())])
+    for a in left {
+        let net = find_net(a.id)?
+        if !net.internal { tool(["env", "ip", "route", "replace", "default", "via", net.gateway.clone()], "", pid)?; break }
+    }
+}
+
+/// The host's end of a container's connection. A name can have 15 characters.
+fn veth_of(s: Spec, n: u64) -> str { "cap${sub(s.id, 0, 11)}${sub(hex([n.to_u8()]), 1, 2)}" }
+
+pub fn mac_of(ip: str) -> str {
+    let n = parse_ip(ip) ?? 0
+    let out = "02:42"
+    for shift in [24u32, 16u32, 8u32, 0u32] { out.push(":${hex([((n >> shift) & 255).to_u8()])}") }
+    out
 }
 
 /// The host's name servers. One that only answers on the host itself is replaced.
-pub fn resolvers(s: Spec) -> str needs { C } {
+pub fn host_resolvers(s: Spec) -> str needs { C } {
     let text = slurp("/etc/resolv.conf") ?? ""
     if !bridged(s) || reachable(text) { return text }
     let real = slurp("/run/systemd/resolve/resolv.conf") ?? ""
@@ -133,6 +195,7 @@ pub fn published(h: std.json.Cursor, declared: Vec<str>, all: bool) -> Vec<Port>
                 if ip.is_empty() { ip = "0.0.0.0" }
                 if parse_ip(ip).is_none() { fail fault(501, "capillary can only publish ports on IPv4 addresses, not ${ip}") }
                 let want = b.str_or("HostPort", "")?
+                if want.contains("-") { fail fault(501, "capillary does not support a range of host ports for one container port yet: ${want}") }
                 let host = if want.is_empty() { 0 } else { std.num.parse_u64(want) ?? 65536 }
                 if host > 65535 { fail fault(400, "invalid host port: ${want}") }
                 out.push(Port { ip, host: host.to_u16(), port })
@@ -160,10 +223,11 @@ fn tcp(s: str) -> u16 fails { Fault } {
 }
 
 /// Opens the host side of every published port, so a taken port stops the container from starting.
+/// As in Docker, a container that is only on internal networks publishes nothing.
 pub fn open_ports(s: Spec) -> Vec<i32> needs { C, std.sys.Fs } fails { Fault } {
     let fds: Vec<i32> = []
     let real: Vec<Port> = []
-    for p in s.publish {
+    for p in if leads_out(s) { s.publish.clone() } else { [] } {
         let tries: u32 = 0
         loop {
             match (try listen_on(p)) {
@@ -221,7 +285,6 @@ pub fn forward(s: Spec, fds: Vec<i32>, pid: i32) needs { C } {
     let _ = (try C.setsid()).ok()
     let _ = C.signal(13, 1)
     let _ = C.signal(17, 1)
-    let to = ip_of(s.id)
     let set: Vec<PollFd> = [pollfd(life)]
     for f in fds { set.push(pollfd(f)) }
     while true {
@@ -233,7 +296,7 @@ pub fn forward(s: Spec, fds: Vec<i32>, pid: i32) needs { C } {
             if conn < 0 { let _ = C.usleep(1000); continue }
             if (C.fork() ?? -1) == 0 {
                 for f in fds { let _ = C.close(f) }
-                carry_one(conn, to, s.publish[i].port, life)
+                carry_one(conn, ip_of(s.id), s.publish[i].port, life)
                 C.exit_now(0)
             }
             let _ = C.close(conn)
@@ -244,6 +307,8 @@ pub fn forward(s: Spec, fds: Vec<i32>, pid: i32) needs { C } {
 
 /// Copies one connection both ways, passing on each side's end of data.
 fn carry_one(conn: i32, ip: str, port: u16, life: i32) needs { C } {
+    // Without an address, this would reach the host itself.
+    if ip.is_empty() { return }
     let far = C.socket(2, 1 | O_CLOEXEC, 0) ?? -1
     if (try C.connect(far, address(ip, port), 16)) is .Err(_) { return }
     for f in [conn, far] { let _ = (try C.sockopt(f, 6, 1, Word { v: 1 }, 4)).ok() }

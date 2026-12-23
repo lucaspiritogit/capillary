@@ -8,7 +8,7 @@ struct Stage { name: str, img: Image, key: str }
 struct Line { op: str, rest: str, text: str }
 
 struct Build {
-    conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool,
+    conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool, pull: bool,
     given: Vec<(str, str)>, outer: Vec<(str, str)>, args: Vec<(str, str)>,
     stages: Vec<Stage>, img: Image, key: str, name: str, shell: Vec<str>, cmd_set: bool, open: bool, quiet: bool,
 }
@@ -16,10 +16,14 @@ struct Build {
 pub fn build(conn: i32, r: Req, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
     if !param(r, "remote").is_empty() { fail fault(501, "capillary can only build from a local folder") }
     if param(r, "version") == "2" { fail fault(501, "capillary uses the classic builder: run with DOCKER_BUILDKIT=0") }
-    for k in ["memory", "memswap", "cpushares", "cpuquota", "cpuperiod", "shmsize"] {
-        let v = param(r, k)
-        if !v.is_empty() && v != "0" { fail fault(501, "capillary does not support the build option ${k} yet") }
+    for p in r.query.split("&") {
+        let f = p.split("=")
+        let v = if f.len() > 1 { decode(f[1]) } else { "" }
+        // Clients send most options every time, with such a value if nobody asked for them.
+        if v.is_empty() || (" 0 false null [] {} ".contains(" ${v} ") && !f[0].starts_with("cpuset")) || " buildargs dockerfile forcerm labels networkmode nocache platform pull q rm t target version ".contains(" ${f[0]} ") { continue }
+        fail fault(501, "capillary does not support the build option ${f[0]} yet")
     }
+    check_platform(param(r, "platform"))?
     let id = sub(new_id()?, 0, 12)
     let dir = "${ROOT}/tmp/build-${id}"
     let ctx = "${dir}/ctx"
@@ -85,7 +89,7 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     if net != "bridge" && net != "host" && net != "none" { fail fault(501, "capillary does not support custom networks yet") }
     let target = param(r, "target")
     let b = Build {
-        conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), given, outer: [], args: [], stages: [],
+        conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), pull: flag(r, "pull"), given, outer: [], args: [], stages: [],
         img: blank(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: false, quiet: flag(r, "q"),
     }
     let n: u64 = 0
@@ -107,21 +111,24 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
             b.img.labels = with_label(b.img.labels, f.key_str()?, f.value.as_str()?)
         }
     }
-    b.img.created = rfc3339(C.time(0))
     for l in b.img.layers { if exists("${ROOT}/layers/${l}.built") { b.img.size = b.img.size + (std.num.parse_u64(slurp("${ROOT}/layers/${l}.built") ?? "0") ?? 0) } }
     b.img.name = ""
     b.img.digest = ""
+    b.img.created = ""
     b.img.id = sha(std.json.encode<Image>(b.img))
+    // An image that did not change keeps its ID and date, so Compose keeps its containers.
+    b.img.created = match load_image(b.img.id) { .Some(i) => i.created, .None => rfc3339(C.time(0)) }
     let tags: Vec<str> = []
     for p in r.query.split("&") { if p.starts_with("t=") { tags.push(decode(sub(p, 2, p.len()))) } }
     if b.quiet { let _ = (try chunk(conn, "{\"stream\":${q("${b.img.id}\n")}}\r\n")).ok() }
     else { let _ = (try chunk(conn, "{\"aux\":{\"ID\":${q(b.img.id)}}}\r\n")).ok() }
     say(b, "Successfully built ${sub(b.img.id, 7, 19)}\n")
-    if tags.is_empty() { spit("${ROOT}/images/${sub(b.img.id, 7, 71)}.json", std.json.encode<Image>(b.img))? }
+    if tags.is_empty() { save("${ROOT}/images/${sub(b.img.id, 7, 71)}.json", std.json.encode<Image>(b.img))? }
     for t in tags {
         let _ = parse_ref(t)?
         b.img.name = canonical(t)
-        spit(image_path(b.img.name), std.json.encode<Image>(b.img))?
+        save(image_path(b.img.name), std.json.encode<Image>(b.img))?
+        emit_image("tag", b.img.id, b.img.name)
         say(b, "Successfully tagged ${b.img.name}\n")
     }
 }
@@ -161,7 +168,6 @@ fn line_of(text: str) -> Line fails { Fault } {
     for b in std.bytes.of_str(sub(text, 0, at)) { op.push_byte(std.text.ascii_upper(b)) }
     let name = op.to_str() ?? ""
     let rest = sub(text, at, text.len()).trim()
-    if (name == "RUN" || name == "COPY" || name == "ADD") && heredoc(rest) { fail fault(501, "capillary does not support heredocs (<<EOF) in a Dockerfile yet") }
     Line { op: name, rest, text: text.clone() }
 }
 
@@ -302,6 +308,8 @@ fn pairs(b: Build, s: str) -> Vec<(str, str)> fails { Fault } {
 
 fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     if !b.open && l.op != "FROM" && l.op != "ARG" { fail fault(400, "the Dockerfile must start with FROM") }
+    // Only here, because a stage after the wanted one may use them.
+    if (l.op == "RUN" || l.op == "COPY" || l.op == "ADD") && heredoc(l.rest) { fail fault(501, "capillary does not support heredocs (<<EOF) in a Dockerfile yet") }
     let form = json_form(l.rest)
     let argv: Vec<str> = b.shell.clone()
     if form is .Some(v) { argv = v.clone() } else { argv.push(l.rest.clone()) }
@@ -328,7 +336,11 @@ fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     } else if l.op == "VOLUME" {
         let paths = match form { .Some(v) => v.clone(), .None => words(b, l.rest, true)? }
         for p in paths { let at = single(b, p)?; if !b.img.volumes.contains(at) { b.img.volumes.push(at) } }
-    } else if l.op == "STOPSIGNAL" || l.op == "HEALTHCHECK" || l.op == "MAINTAINER" {
+    } else if l.op == "STOPSIGNAL" {
+        b.img.stop_signal = single(b, l.rest)?
+        let _ = signal_number(b.img.stop_signal)?
+    } else if l.op == "HEALTHCHECK" { b.img.health = .Some(health_line(b, l.rest)?)
+    } else if l.op == "MAINTAINER" {
         say(b, " ---> Note: capillary ignores ${l.op}\n")
     } else { fail fault(400, "unknown instruction: ${l.op}") }
 }
@@ -367,7 +379,7 @@ fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
     for o in opts {
         if o.0 != "platform" { fail fault(400, "unknown option --${o.0}") }
         let want = single(b, o.1)?
-        if !want.is_empty() && !want.contains("PLATFORM") && want != "linux/${arch()}" { fail fault(501, "capillary can only build for linux/${arch()}") }
+        if !want.contains("PLATFORM") { check_platform(want)? }
     }
     let w = words(b, tail, true)?
     if w.len() != 1 && !(w.len() == 3 && lower(w[1]) == "as") { fail fault(400, "FROM needs an image name") }
@@ -386,7 +398,7 @@ fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
 /// An earlier stage, or an image, which is downloaded if needed.
 fn source(b: Build, name: str) -> (Image, str) needs { C, std.sys.Fs } fails { Fault } {
     if stage(b, lower(name)) is .Some(s) { return s.clone() }
-    if load_image(name) is .Some(i) { return (i.clone(), i.id.clone()) }
+    if !b.pull { if load_image(name) is .Some(i) { return (i.clone(), i.id.clone()) } }
     say(b, "Pulling ${name}\n")
     let i = pull(name, b.conn)?
     let id = i.id.clone()
@@ -398,6 +410,8 @@ const PROXIES: str = " HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_
 fn keep(mut b: Build, key: str, upper: str) needs { C, std.sys.Fs } fails { Fault } {
     let to = "${ROOT}/layers/${key}"
     spit("${to}.built", "${tree_size(upper)}")?
+    // The contents must reach the disk before the name does.
+    sync_disk(upper)?
     let _ = (try std.sys.Fs.rename(upper, to)).ok()
     if !exists(to) { fail fault(500, "could not store the new layer") }
 }
@@ -423,7 +437,7 @@ fn run_step(mut b: Build, argv: Vec<str>) needs { C, std.sys.Fs } fails { Fault 
         spit("${dir}/spec.json", std.json.encode<Spec>(s))?
         start(s)?
         let none = std.bytes.Bytes.new()
-        follow(b.conn, s, true, true, if b.quiet { QUIET } else { LINES }, "", mut none)
+        follow(b.conn, s, true, true, if b.quiet { QUIET } else { LINES }, "", [], mut none)
         let .Some(code) = exit_of(id) else {
             stop(s, 9, 5)
             fail fault(499, "the build was cancelled")
@@ -459,7 +473,8 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
         if l.op == "ADD" && (s.contains("://") || s.starts_with("git@")) { fail fault(501, "capillary does not support ADD from a URL yet: use RUN with curl or wget") }
         if l.op == "ADD" && (s.ends_with(".tar") || s.ends_with(".tgz") || s.ends_with(".tar.gz") || s.ends_with(".tar.xz") || s.ends_with(".tar.bz2")) { fail fault(501, "capillary does not support ADD with an archive yet: use COPY, then RUN tar") }
     }
-    let into = dst.ends_with("/") || dst == "." || dst.ends_with("/.") || list.len() > 1
+    // WORKDIR makes its folder only when something runs, but it counts as one already.
+    let into = dst.ends_with("/") || dst == "." || dst.ends_with("/.") || list.len() > 1 || "${b.img.cwd}/".starts_with("${under(b.img.cwd, dst)}/")
     let work = "${b.dir}/step${n}"
     let layers: Option<Vec<str>> = .None
     if !from.is_empty() { let (i, _) = source(b, from)?; layers = .Some(i.layers) }

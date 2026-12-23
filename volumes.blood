@@ -33,11 +33,13 @@ pub fn make_volume(name: str, labels: str) needs { C, std.sys.Fs } fails { Fault
     if exists(vdir(name)) { return }
     spit(info_path(name), std.json.encode<VolumeInfo>(VolumeInfo { created: C.time(0), labels: labels.clone() }))?
     mkdirs(vdir(name))
+    emit("volume", "create", name, [("driver", "local")])
 }
 
 fn drop_volume(name: str) needs { C, std.sys.Fs } {
     let _ = (try std.sys.Fs.remove_tree(vdir(name))).ok()
     let _ = (try C.unlink(z(info_path(name)))).ok()
+    emit("volume", "destroy", name, [("driver", "local")])
 }
 
 /// The names of the containers that use a volume, running or not.
@@ -50,6 +52,7 @@ fn users(name: str) -> Vec<str> needs { C, std.sys.Fs } {
 /// Deletes a container's files and, with `volumes`, the ones made only for it.
 pub fn discard(s: Spec, volumes: bool) needs { C, std.sys.Fs } {
     let _ = (try std.sys.Fs.remove_tree(cdir(s.id))).ok()
+    drop_execs(s.id)
     if !volumes { return }
     for b in s.binds { if b.anon && users(volume_of(b)).is_empty() { drop_volume(volume_of(b)) } }
 }
@@ -109,8 +112,8 @@ fn mounts(s: Spec) -> str {
     let out: Vec<str> = []
     for b in s.binds {
         let name = volume_of(b)
-        let kind = if name.is_empty() { "\"Type\":\"bind\"" } else { "\"Type\":\"volume\",\"Name\":${q(name)},\"Driver\":\"local\"" }
-        out.push("{${kind},\"Source\":${q(b.src)},\"Destination\":${q(b.dst)},\"Mode\":${q(if b.ro { "ro" } else { "" })},\"RW\":${!b.ro},\"Propagation\":\"\"}")
+        let kind = if b.src == "tmpfs" { "\"Type\":\"tmpfs\"" } else if name.is_empty() { "\"Type\":\"bind\"" } else { "\"Type\":\"volume\",\"Name\":${q(name)},\"Driver\":\"local\"" }
+        out.push("{${kind},\"Source\":${q(if b.src == "tmpfs" { "" } else { b.src.clone() })},\"Destination\":${q(b.dst)},\"Mode\":${q(if b.ro { "ro" } else { "" })},\"RW\":${!b.ro},\"Propagation\":\"\"}")
     }
     "[${std.text.join(out, ",")}]"
 }

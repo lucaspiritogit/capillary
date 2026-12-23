@@ -1,0 +1,201 @@
+/// Health checks: a program that runs inside a container from time to time and says how it does.
+/// The result is in the container's `health.json`, in the form that `docker inspect` shows.
+namespace capillary
+
+/// Times are in nanoseconds, and 0 stands for the usual value, as in Docker.
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Health { @std.Json(rename: "Test") argv: Vec<str> = [], interval: i64 = 0, timeout: i64 = 0, start_period: i64 = 0, start_interval: i64 = 0, retries: i64 = 0 }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct Look { start: str, end: str, exit_code: i64, output: str }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct Report { status: str, failing_streak: i64, log: Vec<Look> }
+
+const SECOND: i64 = 1000000000
+
+/// The health check in the settings of an image or a container. `shell` is the image's own, if it has one.
+pub fn health_in(c: std.json.Cursor, shell: Vec<str>) -> Option<Health> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("Healthcheck")? else { return .None }
+    if v.kind()? is .Null { return .None }
+    let h = v.decode<Health>()?
+    if shell.len() > 0 && h.argv.len() > 1 && h.argv[0] == "CMD-SHELL" { h.argv = shelled(shell, h.argv[1]) }
+    .Some(h)
+}
+
+fn shelled(shell: Vec<str>, line: str) -> Vec<str> {
+    let out: Vec<str> = ["CMD"]
+    for s in shell { out.push(s.clone()) }
+    out.push(line.clone())
+    out
+}
+
+/// What a new container uses: its own settings, and the image's for all it leaves open.
+pub fn health_for(own: Option<Health>, image: Option<Health>) -> Option<Health> fails { Fault } {
+    if own.is_none() { return image.clone() }
+    let h = own.clone() ?? Health {}
+    let i = image.clone() ?? Health {}
+    if h.argv.is_empty() { h.argv = i.argv.clone() }
+    if h.interval == 0 { h.interval = i.interval }
+    if h.timeout == 0 { h.timeout = i.timeout }
+    if h.start_period == 0 { h.start_period = i.start_period }
+    if h.start_interval == 0 { h.start_interval = i.start_interval }
+    if h.retries == 0 { h.retries = i.retries }
+    for t in [h.interval, h.timeout, h.start_period, h.start_interval] { if t < 0 || (t > 0 && t < 1000000) { fail fault(400, "times of a health check cannot be less than 1ms") } }
+    if h.retries < 0 { fail fault(400, "the retries of a health check cannot be negative") }
+    if h.argv.is_empty() { return .None }
+    let kind = h.argv[0].clone()
+    if kind != "NONE" && kind != "CMD" && kind != "CMD-SHELL" { fail fault(400, "unknown type of health check: ${kind}") }
+    if kind != "NONE" && h.argv.len() < 2 { fail fault(400, "the health check has no command") }
+    .Some(h)
+}
+
+/// A `HEALTHCHECK` line of a Dockerfile.
+fn health_line(b: Build, rest: str) -> Health fails { Fault } {
+    let (opts, tail) = options(rest)
+    let h = Health {}
+    for o in opts {
+        if o.0 == "interval" { h.interval = duration(o.1)? } else if o.0 == "timeout" { h.timeout = duration(o.1)?
+        } else if o.0 == "start-period" { h.start_period = duration(o.1)? } else if o.0 == "start-interval" { h.start_interval = duration(o.1)?
+        } else if o.0 == "retries" {
+            h.retries = std.num.parse_i64(o.1) ?? -1
+            if h.retries < 0 { fail fault(400, "invalid number of retries: ${o.1}") }
+        } else { fail fault(400, "unknown option of HEALTHCHECK: --${o.0}") }
+    }
+    let cut = tail.find(" ") ?? tail.len()
+    let kind = lower(sub(tail, 0, cut))
+    let line = sub(tail, cut, tail.len()).trim()
+    if kind == "none" && line.is_empty() && opts.is_empty() { h.argv = ["NONE"]; return h }
+    if kind != "cmd" || line.is_empty() { fail fault(400, "HEALTHCHECK needs NONE, or CMD and a command") }
+    if json_form(line) is .Some(v) {
+        h.argv = ["CMD"]
+        for w in v { h.argv.push(w.clone()) }
+    } else { h.argv = if b.shell.len() == 2 && b.shell[0] == "/bin/sh" { ["CMD-SHELL", line] } else { shelled(b.shell, line) } }
+    h
+}
+
+/// Reads `1m30s` or `1.5s` as nanoseconds.
+fn duration(s: str) -> i64 fails { Fault } {
+    let units: Vec<(str, f64)> = [("ns", 1.0), ("us", 1000.0), ("ms", 1000000.0), ("s", 1000000000.0), ("m", 60000000000.0), ("h", 3600000000000.0)]
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    while at < s.len() {
+        let from = at
+        while at < s.len() && (std.text.is_ascii_digit(s.byte(at)) || s.byte(at) == 46) { at = at + 1 }
+        let n = std.num.parse_f64(sub(s, from, at)) ?? -1.0
+        let unit = at
+        while at < s.len() && !std.text.is_ascii_digit(s.byte(at)) { at = at + 1 }
+        let size: f64 = 0.0
+        for u in units { if u.0 == sub(s, unit, at) { size = u.1 } }
+        if n < 0.0 || size == 0.0 { fail fault(400, "invalid duration: ${s}") }
+        sum = sum + n * size
+    }
+    if s.is_empty() || sum > 1.0e18 || (sum > 0.0 && sum < 1000000.0) { fail fault(400, "invalid duration: ${s}. It must be at least 1ms") }
+    sum.to_i64()
+}
+
+fn checked_by(s: Spec) -> Option<Health> {
+    let .Some(h) = s.health else { return .None }
+    if h.argv.is_empty() || h.argv[0] == "NONE" { .None } else { .Some(h.clone()) }
+}
+
+fn report_of(id: str) -> Option<Report> needs { C } { (try std.json.decode<Report>(slurp("${cdir(id)}/health.json") ?? "")).ok() }
+
+/// `starting`, `healthy` or `unhealthy`, or `none` without a check. As in Docker, a stopped container is not healthy.
+pub fn health_of(s: Spec) -> str needs { C } {
+    if checked_by(s).is_none() { return "none" }
+    let .Some(r) = report_of(s.id) else { return "none" }
+    if pid_of(s.id) > 0 { r.status.clone() } else { "unhealthy" }
+}
+
+/// The health part of `State` in `docker inspect`.
+pub fn health_json(s: Spec) -> str needs { C } {
+    let .Some(r) = report_of(s.id) else { return "" }
+    r.status = health_of(s)
+    if r.status == "none" { "" } else { ",\"Health\":${std.json.encode<Report>(r)}" }
+}
+
+/// Starts to look after a container that just started.
+pub fn begin_checks(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    if checked_by(s).is_none() { return }
+    spit("${cdir(s.id)}/health.json", std.json.encode<Report>(Report { status: "starting", failing_streak: 0, log: [] }))?
+    plan_check(s)?
+}
+
+/// True during the time a container gets to start up, in which a failed check does not count.
+fn early(s: Spec, h: Health, status: str) -> bool needs { C } {
+    status == "starting" && (C.time(0) - count_in("${cdir(s.id)}/started")) * SECOND < h.start_period
+}
+
+pub fn plan_check(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let .Some(h) = checked_by(s) else { return }
+    let every = if early(s, h, health_of(s)) { if h.start_interval == 0 { 5 * SECOND } else { h.start_interval } } else if h.interval == 0 { 30 * SECOND } else { h.interval }
+    plan("check", s.id, every / 1000000)?
+}
+
+/// Runs the check once, writes down the result and plans the next one.
+pub fn check(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let .Some(h) = checked_by(s) else { return }
+    let dir = cdir(s.id)
+    let run = slurp("${dir}/ident") ?? ""
+    let pid = pid_of(s.id)
+    // Unpausing plans a new check.
+    if pid <= 0 || !exists("${dir}/ready") || paused(s.id) { return }
+    let argv: Vec<str> = ["/bin/sh", "-c"]
+    if h.argv[0] == "CMD" { argv.clear() }
+    for i in 1..h.argv.len() { argv.push(h.argv[i].clone()) }
+    let e = program(s, argv)
+    let start = rfc3339(C.time(0))
+    let (code, output) = try { look(e, pid, if h.timeout == 0 { 30 * SECOND } else { h.timeout })? } catch { Fault { msg, .. } => (-1i64, msg) }
+    // This says nothing about a container that stopped, paused or started again in the meantime.
+    if pid_of(s.id) != pid || (slurp("${dir}/ident") ?? "") != run || paused(s.id) { return }
+    let r = report_of(s.id) ?? Report { status: "starting", failing_streak: 0, log: [] }
+    let was = r.status.clone()
+    if code == 0 { r.status = "healthy"; r.failing_streak = 0 } else if !early(s, h, was) {
+        r.failing_streak = r.failing_streak + 1
+        if r.failing_streak >= (if h.retries == 0 { 3 } else { h.retries }) { r.status = "unhealthy" }
+    }
+    r.log.push(Look { start, end: rfc3339(C.time(0)), exit_code: code, output })
+    if r.log.len() > 5 { let _ = (try r.log.remove(0)).ok() }
+    spit("${dir}/health.json", std.json.encode<Report>(r))?
+    if r.status != was { emit_container(s, "health_status: ${r.status}", []) }
+    plan_check(s)?
+}
+
+/// Runs a check inside the container for at most `limit` nanoseconds. Returns its exit code and the start of its output.
+fn look(e: Exec, target: i32, limit: i64) -> (i64, str) needs { C, std.sys.Fs } fails { Fault } {
+    let o = Pair { r: 0, w: 0 }
+    let up = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut o, O_CLOEXEC), "pipe")?
+    let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
+    let null = must(try C.open(z("/dev/null"), O_RDONLY | O_CLOEXEC, 0), "open null")?
+    let helper = enter_with(e, target, null, o.w, o.w, -1, up.w)?
+    let _ = C.close(o.w)
+    let _ = C.close(up.w)
+    let end = now_ms() + limit / 1000000
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    let kid: i32 = 0
+    let late = false
+    let life = up.r
+    loop {
+        // Something the check left in the background may still hold its output, so its own end counts.
+        let left = if life < 0 { 0 } else { std.num.max<i64>(end - now_ms(), 0) }
+        let set = PollSet { a: pollfd(o.r), b: pollfd(life), c: pollfd(-1) }
+        let n = C.poll(mut set, 2, std.num.min<i64>(left, 2147483647).to_i32()) ?? 0
+        if n == 0 { late = life >= 0; break }
+        if set.b.revents != 0 {
+            let got = C.read(life, mut buf) ?? 0
+            if got > 0 { kid = (std.num.parse_i64(std.text.from_utf8_lossy(buf[0..got.to_u64()])) ?? 0).to_i32() } else { life = -1 }
+        }
+        if set.a.revents != 0 {
+            let got = C.read(o.r, mut buf) ?? 0
+            if got <= 0 { if life < 0 { break }; let _ = C.close(o.r); o.r = -1 } else if out.len() <= 4096 { out.push_bytes(buf[0..got.to_u64()]) }
+        }
+    }
+    if late && kid > 0 { for p in [-kid, kid] { let _ = (try C.kill(p, 9)).ok() } }
+    let code = finish(helper)
+    let text = if out.len() > 4096 { "${std.text.from_utf8_lossy(out.view_of()[0..4096])}..." } else { std.text.from_utf8_lossy(out.view_of()) }
+    if late { return (-1i64, "Health check exceeded timeout (${limit / 1000000}ms)${if text.is_empty() { "" } else { ": ${text}" }}") }
+    (code.to_i64(), text)
+}

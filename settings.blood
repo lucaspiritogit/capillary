@@ -1,0 +1,160 @@
+/// Reads the settings that change what a container may do and how much of the computer it gets.
+namespace capillary
+
+/// The parts of `HostConfig` that `adjust` reads.
+pub const ADJUSTED: str = "CapAdd CapDrop SecurityOpt Ulimits Sysctls Tmpfs ShmSize Init NanoCpus CpuQuota CpuPeriod CpuShares CpusetCpus MemoryReservation MemorySwap LogConfig "
+
+/// The names of limits by their number in Linux, and those of capabilities below.
+pub const LIMITS: [str; 16] = ["cpu", "fsize", "data", "stack", "core", "rss", "nproc", "nofile", "memlock", "as", "locks", "sigpending", "msgqueue", "nice", "rtprio", "rttime"]
+const CAP_NAMES: [str; 41] = [
+    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE",
+    "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE",
+    "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+]
+
+/// Refuses by name every setting that has a value and is not one of `known`: nothing may be dropped silently.
+pub fn refuse(c: std.json.Cursor, known: str) fails { Fault, std.json.Bad } {
+    let all = c.clone()
+    loop {
+        let .Some(f) = all.next_field()? else { break }
+        let key = f.key_str()?
+        if known.contains(" ${key} ") { continue }
+        let v = std.text.from_utf8_lossy(f.value.raw()?).trim().clone()
+        // Clients send these when nobody asked for them, or they say what is so anyway.
+        if v == "null" || (" 0 \"\" false [] {} ".contains(" ${v} ") && key != "MaskedPaths" && key != "ReadonlyPaths") { continue }
+        if " MemorySwappiness=-1 IpcMode=\"private\" CgroupnsMode=\"private\" Runtime=\"runc\" Isolation=\"default\" ".contains(" ${key}=${v} ") { continue }
+        fail fault(501, "capillary does not support ${key} yet")
+    }
+}
+
+pub fn adjust(mut s: Spec, h: std.json.Cursor) needs { std.sys.Fs } fails { Fault, std.json.Bad } {
+    if h.opt_field("LogConfig")? is .Some(l) {
+        let kind = l.str_or("Type", "")?
+        if !kind.is_empty() && kind != "json-file" { fail fault(501, "capillary does not support the logging driver ${kind} yet") }
+        for k in keys(l, "Config")? { fail fault(501, "capillary does not support the logging option ${k} yet") }
+    }
+    for o in strings(h, "SecurityOpt")? {
+        // Programs never gain privileges, and there are no such filters to turn off.
+        if !" no-new-privileges no-new-privileges=true seccomp=unconfined apparmor=unconfined label=disable ".contains(" ${o.replace(":", "=")} ") { fail fault(501, "capillary does not support the security option ${o} yet") }
+    }
+    // As in Docker, what is added wins over what is dropped, unless all is added.
+    let add = strings(h, "CapAdd")?
+    let drop = strings(h, "CapDrop")?
+    let all = (1u64 << 41) - 1
+    if caps_in(drop)? == all { s.caps = 0 }
+    if caps_in(add)? == all { s.caps = all & ~caps_in([d.clone() for d in drop if upper(d) != "ALL"])? } else { s.caps = (s.caps & ~caps_in(drop)?) | caps_in(add)? }
+
+    if h.opt_field("Ulimits")? is .Some(list) { if !(list.kind()? is .Null) {
+        loop {
+            let .Some(u) = list.next_elem()? else { break }
+            let name = u.str_or("Name", "")?
+            let what: i32 = -1
+            for i in 0..LIMITS.len() { if LIMITS[i] == name { what = i.to_i32() } }
+            if what < 0 { fail fault(400, "unknown ulimit ${name}") }
+            let l = Limit { what, soft: u.i64_or("Soft", 0)?, hard: u.i64_or("Hard", 0)? }
+            if l.hard >= 0 && (l.soft < 0 || l.soft > l.hard) { fail fault(400, "the soft limit of ulimit ${name} is above its hard limit") }
+            s.limits.push(l)
+        }
+    } }
+    for v in entries(h, "Sysctls")? { s.sysctls.push("${v.0}=${v.1}") }
+    for t in entries(h, "Tmpfs")? { s.binds.push(in_memory(t.0, t.1)?) }
+    s.shm = h.i64_or("ShmSize", 0)?
+    if s.shm < 0 { fail fault(400, "the size of /dev/shm cannot be negative") }
+    s.init = h.bool_or("Init", false)?
+
+    let nano = h.i64_or("NanoCpus", 0)?
+    let quota = h.i64_or("CpuQuota", 0)?
+    let period = h.i64_or("CpuPeriod", 0)?
+    if nano != 0 && (quota != 0 || period != 0) { fail fault(400, "NanoCpus cannot be combined with CpuQuota or CpuPeriod") }
+    if nano != 0 && nano < 10000000 { fail fault(400, "the CPU limit must be at least 0.01") }
+    if nano > 0 { quota = nano / 10000 }
+    if quota != 0 || period != 0 { s.groups.push("cpu.max ${if quota > 0 { "${quota}" } else { "max" }} ${if period == 0 { 100000 } else { period }}") }
+    let shares = h.i64_or("CpuShares", 0)?
+    if shares != 0 { s.groups.push("cpu.weight ${1 + (std.num.clamp<i64>(shares, 2, 262144) - 2) * 9999 / 262142}") }
+    let cpus = h.str_or("CpusetCpus", "")?
+    if !cpus.is_empty() { s.groups.push("cpuset.cpus ${cpus}") }
+    let kept = h.i64_or("MemoryReservation", 0)?
+    if kept != 0 { s.groups.push("memory.low ${kept}") }
+    let memory = h.i64_or("Memory", 0)?
+    let swap = h.i64_or("MemorySwap", 0)?
+    if swap > 0 && (memory == 0 || swap < memory) { fail fault(400, "the limit for memory and swap together needs a memory limit that is not above it") }
+    if swap != 0 && memory > 0 { s.groups.push("memory.swap.max ${if swap < 0 { "max" } else { "${swap - memory}" }}") }
+    if s.groups.len() > 0 && !exists("/sys/fs/cgroup/cgroup.controllers") { fail fault(501, "capillary only supports the limit ${sub(s.groups[0], 0, s.groups[0].find(" ") ?? 0)} on a system with cgroup v2") }
+}
+
+fn upper(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) { out.push_byte(if b > 96 && b < 123 { b - 32 } else { b }) }
+    let all = out.to_str() ?? ""
+    if all.starts_with("CAP_") { sub(all, 4, all.len()) } else { all }
+}
+
+fn caps_in(names: Vec<str>) -> u64 fails { Fault } {
+    let out: u64 = 0
+    for n in names {
+        let name = upper(n)
+        if name == "ALL" { return (1u64 << 41) - 1 }
+        let bit: u64 = 0
+        for i in 0..CAP_NAMES.len() { if CAP_NAMES[i] == name { bit = 1u64 << i } }
+        if bit == 0 { fail fault(400, "unknown capability ${n}") }
+        out = out | bit
+    }
+    out
+}
+
+/// The names and texts of an object such as `{"/run": "size=1m"}`.
+fn entries(c: std.json.Cursor, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if c.opt_field(key)? is .Some(v) { if !(v.kind()? is .Null) {
+        loop {
+            let .Some(f) = v.next_field()? else { break }
+            out.push((f.key_str()?, f.value.decode<str>()?))
+        }
+    } }
+    out
+}
+
+/// Only settings that Linux keeps apart for each container may be changed.
+pub fn check_sysctls(s: Spec) fails { Fault } {
+    for v in s.sysctls {
+        let name = sub(v, 0, v.find("=") ?? v.len())
+        let known = " kernel.msgmax kernel.msgmnb kernel.msgmni kernel.sem kernel.shmall kernel.shmmax kernel.shmmni kernel.shm_rmid_forced ".contains(" ${name} ") || name.starts_with("fs.mqueue.") || (name.starts_with("net.") && own_net(s))
+        if !known || name.contains("/") { fail fault(400, "sysctl ${name} is not one that a container can have for itself") }
+    }
+}
+
+fn in_memory(dst: str, opts: str) -> Bind fails { Fault } {
+    let at = std.path.normalize(dst)
+    if !dst.starts_with("/") || at == "/" { fail fault(400, "invalid mount target: ${dst}") }
+    let _ = tmpfs(opts)?
+    Bind { src: "tmpfs", dst: at, ro: false, opts: opts.clone() }
+}
+
+/// A `--mount type=tmpfs`.
+pub fn memory_mount(m: std.json.Cursor) -> Bind fails { Fault, std.json.Bad } {
+    let opts: Vec<str> = []
+    if m.bool_or("ReadOnly", false)? { opts.push("ro") }
+    if m.opt_field("TmpfsOptions")? is .Some(o) {
+        refuse(o, " SizeBytes Mode ")?
+        let size = o.i64_or("SizeBytes", 0)?
+        let mode = o.i64_or("Mode", 0)?
+        if size > 0 { opts.push("size=${size}") }
+        if mode > 0 { opts.push("mode=${(mode >> 9) & 7}${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}") }
+    }
+    in_memory(m.str_or("Target", "")?, std.text.join(opts, ","))?
+}
+
+/// Splits mount options into the flags and the text that the kernel wants.
+pub fn tmpfs(opts: str) -> (u64, str) fails { Fault } {
+    let flags: u64 = 14
+    let data: Vec<str> = []
+    for o in opts.split(",") {
+        if o == "ro" { flags = flags | 1 } else if o == "exec" { flags = flags & ~8u64 } else if o == "suid" { flags = flags & ~2u64
+        } else if !o.is_empty() && !" rw noexec nosuid nodev ".contains(" ${o} ") {
+            if !" size mode uid gid nr_inodes ".contains(" ${sub(o, 0, o.find("=") ?? o.len())} ") { fail fault(501, "capillary does not support the tmpfs option ${o} yet") }
+            data.push(o.clone())
+        }
+    }
+    (flags, std.text.join(data, ","))
+}

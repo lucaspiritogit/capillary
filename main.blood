@@ -14,7 +14,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
-    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info"] { mkdirs("${ROOT}/${d}") }
+    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info", "due", "networks"] { mkdirs("${ROOT}/${d}") }
     let _ = must(try C.chmod(z(ROOT), 448), "protect ${ROOT}")?
     if (try std.os.unix_connect(SOCK)) is .Ok(fd) {
         std.os.close_quiet(move fd)
@@ -48,10 +48,19 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         std.sys.Stdio.eprintln("The dashboard is off because port ${port} is taken. Pick another with --dashboard PORT.")
     }
 
-    let buf: [u8; 128] = [0; 128]
+    // Restarts and health checks are files that say when. A new one wakes this process too.
+    let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
+    let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
+    let next = run_due()
+
+    let me = C.getpid()
+    let buf: [u8; 4096] = [0; 4096]
     while true {
-        let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(page) }
-        let _ = (try C.poll(mut set, 3, -1)).ok()
+        let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(page), d: pollfd(plans) }
+        let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
+        let _ = (try C.poll(mut set, 4, nap.to_i32())).ok()
+        if set.d.revents != 0 { let _ = (try C.read(plans, mut buf)).ok() }
+        if set.d.revents != 0 || (next >= 0 && now_ms() >= next) { next = run_due() }
         if set.b.revents != 0 {
             let _ = (try C.read(bell, mut buf)).ok()
             reap()
@@ -62,6 +71,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             if conn < 0 { continue }
             let kid = C.fork() ?? -1
             if kid == 0 {
+                end_with(me)
                 let _ = C.close(door)
                 let _ = C.close(bell)
                 if page >= 0 { let _ = C.close(page) }
@@ -85,18 +95,49 @@ fn dashboard_port() -> u16 needs { C } fails { Fault } {
     n.to_u16()
 }
 
-/// After a crash or reboot, marks containers that are no longer running as stopped.
+/// After a crash or reboot, marks containers that are no longer running as stopped, and starts those
+/// whose restart policy asks for it.
 fn recover() needs { C, std.sys.Fs } {
-    for s in all_specs() {
-        let pid = pid_of(s.id)
-        if pid > 0 {
-            // Only stop it if it is really ours: the number may belong to something else by now.
-            if slurp("${cdir(s.id)}/ident") is .Some(was) { if was == identity(pid) { let _ = (try C.kill(pid, 9)).ok() } }
-            for f in ["pid", "ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(s.id)}/${f}"))).ok() }
-            let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
-            let _ = (try spit(exit_path(s.id), "137")).ok()
-        }
+    for d in ["tmp", "due", "pids", "execs"] {
+        let _ = (try std.sys.Fs.remove_tree("${ROOT}/${d}")).ok()
+        mkdirs("${ROOT}/${d}")
     }
-    let _ = (try std.sys.Fs.remove_tree("${ROOT}/tmp")).ok()
-    mkdirs("${ROOT}/tmp")
+    let _ = (try C.unlink(z(STOPPING))).ok()
+    for e in (try std.sys.Fs.list("${ROOT}/containers")).ok() ?? [] {
+        // A new `--rm` container is not on disk at once, so nothing but its folder may be left of it.
+        if (slurp("${cdir(e.name)}/spec.json") ?? "").is_empty() { let _ = (try std.sys.Fs.remove_tree(cdir(e.name))).ok() }
+    }
+    for e in (try std.sys.Fs.list("${ROOT}/exits")).ok() ?? [] { if !exists(cdir(e.name)) { let _ = (try C.unlink(z(exit_path(e.name)))).ok() } }
+    let all = all_specs()
+    let was = [pid_of(s.id) for s in all]
+    for i in 0..all.len() { if was[i] > 0 && ours(all[i].id, was[i]) { let _ = (try C.kill(was[i], 9)).ok() } }
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        let dir = cdir(s.id)
+        if was[i] > 0 {
+            // Its files are free for the next start once it is really gone.
+            for _ in 0..2500u32 { if !ours(s.id, was[i]) { break }; let _ = C.usleep(2000) }
+            for f in ["pid", "ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
+            drop_groups(s.id)
+        }
+        // After a crash of the computer, a file that was just written can be there and empty.
+        let run = slurp("${dir}/ident") ?? ""
+        if run.is_empty() { run = "lost" }
+        let end = slurp(exit_path(s.id)) ?? ""
+        if exists("${dir}/ident") && !end.ends_with(" ${run}") {
+            // Older engines wrote down only the exit code. Any other end is that of an earlier run.
+            let old = !end.is_empty() && !end.contains(" ")
+            if !old || count_in("${dir}/finished") == 0 { let _ = (try spit("${dir}/finished", "${C.time(0)}")).ok() }
+            let _ = (try spit("${dir}/ident", run)).ok()
+            let _ = (try spit(exit_path(s.id), "${if old { end } else { "137" }} ${run}")).ok()
+        }
+        // The containers of a build belong to no image, and their build is over.
+        if s.image_id.is_empty() || (s.auto_remove && exists("${dir}/started")) { discard(s, true) } else { resume(s) }
+    }
+}
+
+/// True if this process is still the container's: the number may belong to something else by now.
+fn ours(id: str, pid: i32) -> bool needs { C } {
+    let known = slurp("${cdir(id)}/ident") ?? ""
+    !known.is_empty() && "${identity(pid)} ".starts_with("${known} ")
 }
