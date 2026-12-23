@@ -1,0 +1,7 @@
+#!/bin/sh
+# The normal Docker CLI, pointed at Capillary. Uses sudo when this user cannot reach the engine.
+sock=unix:///run/capillary.sock
+if [ -w /run/capillary.sock ]; then
+    exec env DOCKER_BUILDKIT=0 docker -H "$sock" "$@"
+fi
+exec sudo env DOCKER_BUILDKIT=0 docker -H "$sock" "$@"

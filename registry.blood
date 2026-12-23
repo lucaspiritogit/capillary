@@ -190,7 +190,7 @@ pub fn pull(name: str, conn: i32) -> Image needs { C, std.sys.Fs } fails { Fault
             name: canonical(name), id: cid, digest, layers: names, size, created: root.str_or("created", "1970-01-01T00:00:00Z")?,
             env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
             cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?,
-            labels: match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }, ports: [],
+            labels: match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }, ports: exposed(c)?,
         }
         fetch_layers(layers, base, token, conn)?
         img
@@ -374,4 +374,17 @@ pub fn lower(s: str) -> str {
 /// Unpacks a build context from `fd` into `dir`, locked inside it.
 pub fn unpack_context(fd: i32, dir: str) needs { C } fails { Fault } {
     unpack_in(fd, Layer { mediaType: "", digest: "", size: 0 }, dir)?
+}
+
+/// The ports an image says it listens on.
+fn exposed(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.opt_field("ExposedPorts")? is .Some(m) {
+        if m.kind()? is .Null { return out }
+        loop {
+            let .Some(f) = m.next_field()? else { break }
+            out.push(f.key_str()?)
+        }
+    }
+    out
 }

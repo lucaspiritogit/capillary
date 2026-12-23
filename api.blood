@@ -62,7 +62,20 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         end_chunks(conn)?
     } else if get && a == "images" && b == "json" {
         let out: Vec<str> = []
-        for i in all_images() { out.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":{}}") }
+        let want = filters(r)?
+        for f in want { if f.0 != "reference" && f.0 != "dangling" { fail fault(501, "capillary does not support the image filter ${f.0} yet") } }
+        for i in all_images() {
+            let ok = true
+            for f in want {
+                if f.0 == "dangling" { ok = ok && f.1.contains("true") == i.name.is_empty() } else {
+                    let hit = false
+                    for v in f.1 { if refers(i.name, v)? { hit = true } }
+                    ok = ok && hit
+                }
+            }
+            if !ok { continue }
+            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":{}}")
+        }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "build" && b == "prune" {
         prune(conn)?
@@ -84,11 +97,13 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
     } else if get && a == "containers" && b == "json" {
         let all = flag(r, "all")
         let out: Vec<str> = []
-        for s in all_specs() { if all || pid_of(s.id) > 0 { out.push(row(s)) } }
+        let want = filters(r)?
+        for f in want { if f.0 == "status" { all = true } }
+        for s in all_specs() { if (all || pid_of(s.id) > 0) && wanted(s, want)? { out.push(row(s)) } }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "containers" && b == "create" {
-        let s = create(param(r, "name"), r.body.view_of())?
-        let warn = if s.net == "host" || s.net == "none" { "" } else { q("capillary has no container networking yet: this container only has loopback. Use --network host for internet access.") }
+        let s = create(param(r, "name"), param(r, "platform"), r.body.view_of())?
+        let warn = if bridged(s) || s.publish.is_empty() { "" } else { q("Published ports are ignored with --network ${s.net}.") }
         send(conn, 201, json, "{\"Id\":${q(s.id)},\"Warnings\":[${warn}]}")?
     } else if a == "containers" && r.method == "DELETE" {
         let s = find(b)?
@@ -176,7 +191,7 @@ fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
 /// Settings that change what a container may do or where it can be reached must never be
 /// dropped silently, so anything unsupported is refused by name.
 fn refuse(h: std.json.Cursor) fails { Fault, std.json.Bad } {
-    for k in ["PortBindings", "CapAdd", "CapDrop", "Devices", "SecurityOpt", "VolumesFrom", "Links", "DeviceRequests", "Sysctls", "Tmpfs", "Ulimits", "GroupAdd", "ExtraHosts", "Dns"] {
+    for k in ["CapAdd", "CapDrop", "Devices", "SecurityOpt", "VolumesFrom", "Links", "DeviceRequests", "Sysctls", "Tmpfs", "Ulimits", "GroupAdd", "ExtraHosts", "Dns"] {
         if h.opt_field(k)? is .Some(v) {
             let raw = v.raw()?
             if raw.len() > 2 { fail fault(501, "capillary does not support ${k} yet") }
@@ -186,6 +201,8 @@ fn refuse(h: std.json.Cursor) fails { Fault, std.json.Bad } {
         let v = h.str_or(k, "")?
         if !v.is_empty() && v != "runc" { fail fault(501, "capillary does not support ${k} yet") }
     }
+    if h.bool_or("Init", false)? { fail fault(501, "capillary does not support --init yet") }
+    if h.i64_or("ShmSize", 0)? != 0 { fail fault(501, "capillary does not support --shm-size yet") }
     if h.i64_or("NanoCpus", 0)? != 0 || h.i64_or("CpuQuota", 0)? != 0 || !h.str_or("CpusetCpus", "")?.is_empty() { fail fault(501, "capillary does not support CPU limits yet") }
     if h.opt_field("RestartPolicy")? is .Some(v) {
         let n = v.str_or("Name", "")?
@@ -193,10 +210,13 @@ fn refuse(h: std.json.Cursor) fails { Fault, std.json.Bad } {
     }
 }
 
-fn create(want: str, body: [u8]) -> Spec needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
     let c = std.json.Cursor.new(body)
     let image = c.str_or("Image", "")?
     let .Some(i) = load_image(image) else { fail fault(404, "No such image: ${canonical(image)}") }
+    if !platform.is_empty() && platform != "linux/${arch()}" { fail fault(501, "capillary can only run linux/${arch()} images here") }
+    if c.opt_field("Volumes")? is .Some(v) { if v.raw()?.len() > 4 { fail fault(501, "capillary does not support anonymous volumes yet: use -v name:/path") } }
+    if c.opt_field("Healthcheck")? is .Some(v) { if v.raw()?.len() > 4 { fail fault(501, "capillary does not support health checks yet") } }
     let id = new_id()?
     let name = if want.is_empty() { "capillary-${sub(id, 0, 8)}" } else { want.clone() }
     for b in std.bytes.of_str(name) {
@@ -228,7 +248,7 @@ fn create(want: str, body: [u8]) -> Spec needs { C, std.sys.Fs } fails { Fault, 
         id, name, image: canonical(image), image_id: i.id.clone(), created: C.time(0), layers: i.layers.clone(),
         argv, env, cwd, user, hostname: host, labels, tty,
         open_stdin: c.bool_or("OpenStdin", false)?, attach_stdin: c.bool_or("AttachStdin", false)?,
-        auto_remove: false, privileged: false, readonly: false, net: "none-yet", binds: [], memory: 0, pids: 0,
+        auto_remove: false, privileged: false, readonly: false, net: "bridge", binds: [], memory: 0, pids: 0, publish: [],
     }
     if c.opt_field("HostConfig")? is .Some(h) {
         refuse(h)?
@@ -237,6 +257,7 @@ fn create(want: str, body: [u8]) -> Spec needs { C, std.sys.Fs } fails { Fault, 
         s.readonly = h.bool_or("ReadonlyRootfs", false)?
         s.net = h.str_or("NetworkMode", "default")?
         if s.net != "default" && s.net != "bridge" && s.net != "host" && s.net != "none" { fail fault(501, "capillary does not support custom networks yet") }
+        s.publish = published(h, i.ports, h.bool_or("PublishAllPorts", false)?)?
         s.memory = h.i64_or("Memory", 0)?.to_u64()
         let pids = h.i64_or("PidsLimit", 0)?
         s.pids = if pids > 0 { pids.to_u64() } else { 0 }
@@ -288,6 +309,64 @@ fn merge(base: Vec<str>, over: Vec<str>) -> Vec<str> {
     out
 }
 
+/// The filters of a list request, such as `-f name=web`. They must never be dropped silently:
+/// scripts pass the resulting list to `docker rm`.
+fn filters(r: Req) -> Vec<(str, Vec<str>)> fails { Fault, std.json.Bad } {
+    let out: Vec<(str, Vec<str>)> = []
+    let raw = param(r, "filters")
+    if raw.is_empty() { return out }
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let vals: Vec<str> = []
+        // Newer clients send {"value": true}, older ones a list.
+        if f.value.kind()? is .Array { vals = f.value.decode<Vec<str>>()? } else {
+            loop {
+                let .Some(v) = f.value.next_field()? else { break }
+                vals.push(v.key_str()?)
+            }
+        }
+        out.push((f.key_str()?, vals))
+    }
+    out
+}
+
+/// True if a container passes every filter. Several values of one filter mean any of them,
+/// except for labels, where all must match.
+fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    for f in want {
+        let hit = f.0 == "label"
+        for v in f.1 {
+            if f.0 == "name" {
+                let start = v.starts_with("^")
+                let end = v.ends_with("$$")
+                let bare = sub(v, if start { 1 } else { 0 }, if end { v.len() - 1 } else { v.len() })
+                if bare.starts_with("/") { bare = sub(bare, 1, bare.len()) }
+                for b in std.bytes.of_str(bare) { if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) { fail fault(501, "capillary does not support patterns in name filters: ${v}") } }
+                if (start && end && s.name == bare) || (start && !end && s.name.starts_with(bare)) || (end && !start && s.name.ends_with(bare)) || (!start && !end && s.name.contains(bare)) { hit = true }
+            } else if f.0 == "id" { if s.id.starts_with(v) { hit = true }
+            } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
+            } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
+            } else if f.0 == "label" {
+                let labels = std.json.decode<std.Map<str, str>>(s.labels) ?? Map.new<str, str>()
+                let eq = v.find("=") ?? v.len()
+                match (try labels.get(sub(v, 0, eq))) {
+                    .Ok(have) => { if eq < v.len() && have != sub(v, eq + 1, v.len()) { hit = false } },
+                    .Err(_) => { hit = false },
+                }
+            } else { fail fault(501, "capillary does not support the filter ${f.0} yet") }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Matches an image name against `docker images NAME`, where the tag is optional.
+fn refers(name: str, want: str) -> bool fails { Fault } {
+    if want.contains("*") || want.contains("?") { fail fault(501, "capillary does not support patterns in image filters: ${want}") }
+    name == canonical(want) || name.starts_with("${want}:")
+}
+
 fn state_of(s: Spec) -> (str, str) needs { C } {
     let now = C.time(0)
     if pid_of(s.id) > 0 {
@@ -311,7 +390,26 @@ fn some(n: i64, unit: str) -> str { if n == 1 { "1 ${unit}" } else { "${n} ${uni
 
 fn row(s: Spec) -> str needs { C } {
     let (state, status) = state_of(s)
-    "{\"Id\":${q(s.id)},\"Names\":[${q("/${s.name}")}],\"Image\":${q(s.image)},\"ImageID\":${q(s.image_id)},\"Command\":${q(std.text.join(s.argv, " "))},\"Created\":${s.created},\"Ports\":[],\"Labels\":${s.labels},\"State\":${q(state)},\"Status\":${q(status)},\"HostConfig\":{\"NetworkMode\":${q(s.net)}},\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":[]}"
+    "{\"Id\":${q(s.id)},\"Names\":[${q("/${s.name}")}],\"Image\":${q(s.image)},\"ImageID\":${q(s.image_id)},\"Command\":${q(std.text.join(s.argv, " "))},\"Created\":${s.created},\"Ports\":[${port_rows(s)}],\"Labels\":${s.labels},\"State\":${q(state)},\"Status\":${q(status)},\"HostConfig\":{\"NetworkMode\":${q(s.net)}},\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":[]}"
+}
+
+fn port_rows(s: Spec) -> str needs { C } {
+    let out: Vec<str> = []
+    if pid_of(s.id) > 0 { for p in ports_of(s.id) { out.push("{\"IP\":${q(p.ip)},\"PrivatePort\":${p.port},\"PublicPort\":${p.host},\"Type\":\"tcp\"}") } }
+    std.text.join(out, ",")
+}
+
+/// Ports in the form `docker inspect` and `docker port` use.
+fn port_map(ports: Vec<Port>) -> str {
+    let keys: Vec<u16> = []
+    for p in ports { if !keys.contains(p.port) { keys.push(p.port) } }
+    let out: Vec<str> = []
+    for k in keys {
+        let at: Vec<str> = []
+        for p in ports { if p.port == k { at.push("{\"HostIp\":${q(p.ip)},\"HostPort\":${q(if p.host == 0 { "" } else { "${p.host}" })}}") } }
+        out.push("\"${k}/tcp\":[${std.text.join(at, ",")}]")
+    }
+    "{${std.text.join(out, ",")}}"
 }
 
 fn stamp(path: str) -> str needs { C } {
@@ -344,7 +442,8 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         let rest: Vec<str> = []
         for i in 1..s.argv.len() { rest.push(s.argv[i].clone()) }
         let run = state == "running"
-        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"AutoRemove\":${s.auto_remove},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":[],\"Config\":{\"Hostname\":${q(s.hostname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"Networks\":{}}}")?
+        let ip = ip_of(s.id)
+        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":[],\"Config\":{\"Hostname\":${q(s.hostname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if run { ports_of(s.id) } else { [] })},\"Networks\":{${q(if bridged(s) { "bridge" } else { s.net.clone() })}:{\"IPAddress\":${q(ip)},\"Gateway\":${q(if ip.is_empty() { "" } else { "10.213.0.1" })}}}}}")?
     } else if r.method == "GET" && what == "logs" {
         if flag(r, "timestamps") || !(param(r, "since") == "" || param(r, "since") == "0") { fail fault(501, "capillary does not support log timestamps yet") }
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?

@@ -52,21 +52,30 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = finish(helper)
     let pid = (std.num.parse_i64(read_fd(up.r).to_str() ?? "0") ?? 0).to_i32()
     let _ = C.close(up.r)
+    let doors: Vec<i32> = []
+    let blocked = ""
     if pid > 0 {
         limit(s, pid)?
         spit("${ROOT}/pids/${pid}", s.id)?
         spit("${dir}/pid", "${pid}")?
         spit("${dir}/ident", identity(pid))?
         spit("${dir}/started", "${C.time(0)}")?
+        if bridged(s) {
+            blocked = try { doors = open_ports(s)?; connect(s, pid)?; "" } catch { Fault { msg, .. } => msg }
+        }
         if s.tty {
             if must(try C.fork(), "fork")? == 0 { pump(s, pty) }
         }
-        let _ = (try write_all(go.w, "1")).ok()
+        // Without this byte the waiting process gives up.
+        if blocked.is_empty() { let _ = (try write_all(go.w, "1")).ok() }
     }
     if pty >= 0 { let _ = C.close(pty) }
     let _ = C.close(go.w)
     let why = read_fd(bad.r).to_str() ?? ""
     let _ = C.close(bad.r)
+    if !blocked.is_empty() { why = blocked }
+    if pid > 0 && why.is_empty() && doors.len() > 0 { if must(try C.fork(), "fork")? == 0 { forward(s, doors, pid) } }
+    for d in doors { let _ = C.close(d) }
     if pid <= 0 || !why.is_empty() { fail fault(400, if why.is_empty() { "could not start the container" } else { why }) }
     spit("${dir}/ready", "1")?
 }
@@ -114,9 +123,9 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     let _ = C.umask(18)
     let _ = must(try C.setsid(), "setsid")?
     streams(s, pty)?
-    file("${cdir(s.id)}/resolv.conf", slurp("/etc/resolv.conf") ?? "")?
+    file("${cdir(s.id)}/resolv.conf", resolvers(s))?
     file("${cdir(s.id)}/hostname", "${s.hostname}\n")?
-    file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.0.1\t${s.hostname}\n")?
+    file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n${if bridged(s) { ip_of(s.id) } else { "127.0.0.1" }}\t${s.hostname}\n")?
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
 
     // Take hold of host folders before leaving the host's file system.
@@ -385,7 +394,7 @@ pub fn reap() needs { C, std.sys.Fs } {
         let code = if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }
         let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
         let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
-        let _ = (try C.unlink(z("${cdir(id)}/ready"))).ok()
+        for f in ["ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
         drop_groups(id)
         let _ = (try spit("${cdir(id)}/finished", "${C.time(0)}")).ok()
         let auto = if load_spec(id) is .Some(s) { s.auto_remove } else { false }

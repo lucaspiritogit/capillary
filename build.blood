@@ -81,8 +81,8 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
         }
     }
     let net = param(r, "networkmode")
-    if net.is_empty() || net == "default" || net == "bridge" { net = "host" }
-    if net != "host" && net != "none" { fail fault(501, "capillary does not support custom networks yet") }
+    if net.is_empty() || net == "default" { net = "bridge" }
+    if net != "bridge" && net != "host" && net != "none" { fail fault(501, "capillary does not support custom networks yet") }
     let target = param(r, "target")
     let b = Build {
         conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), given, outer: [], args: [], stages: [],
@@ -412,7 +412,7 @@ fn run_step(mut b: Build, argv: Vec<str>) needs { C, std.sys.Fs } fails { Fault 
         let s = Spec {
             id: id.clone(), name: "build-${b.id}-${sub(key, 0, 6)}", image: "build", image_id: "", created: C.time(0), layers: b.img.layers.clone(),
             argv: argv.clone(), env, cwd: b.img.cwd.clone(), user: b.img.user.clone(), hostname: "build", labels: "{}", tty: false, open_stdin: false,
-            attach_stdin: false, auto_remove: false, privileged: false, readonly: false, net: b.net.clone(), binds: [], memory: 0, pids: 0,
+            attach_stdin: false, auto_remove: false, privileged: false, readonly: false, net: b.net.clone(), binds: [], memory: 0, pids: 0, publish: [],
         }
         let dir = cdir(s.id)
         mkdirs(dir)

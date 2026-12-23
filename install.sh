@@ -5,9 +5,13 @@ cd "$(dirname "$0")"
 BLOOD=0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
-if ! command -v clang >/dev/null || ! command -v curl >/dev/null || ! command -v git >/dev/null; then
-    echo "Installing clang, curl and git..."
-    sudo apt-get update && sudo apt-get install -y clang curl git
+missing=
+for t in clang curl git ip:iproute2 iptables; do
+    PATH="$PATH:/usr/sbin:/sbin" command -v "${t%:*}" >/dev/null || missing="$missing ${t#*:}"
+done
+if [ -n "$missing" ]; then
+    echo "Installing$missing..."
+    sudo apt-get update && sudo apt-get install -y $missing
 fi
 major=$(clang -dumpversion | cut -d. -f1)
 if [ "$major" -lt 16 ]; then
@@ -23,5 +27,5 @@ if [ "$(blood --version 2>/dev/null | cut -d' ' -f2)" != "$BLOOD" ]; then
 fi
 blood pkg fetch
 blood build capillary.main -o ./capillary
-sudo install -m 755 ./capillary /usr/local/bin/capillary
+sudo install -m 755 ./capillary ./cap-docker /usr/local/bin/
 echo "Done. Start it with: sudo capillary"

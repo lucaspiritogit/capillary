@@ -11,6 +11,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    // Folders made here become the root of containers, so the caller's umask must not decide.
+    let _ = C.umask(18)
     for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes"] { mkdirs("${ROOT}/${d}") }
     let _ = must(try C.chmod(z(ROOT), 448), "protect ${ROOT}")?
     if (try std.os.unix_connect(SOCK)) is .Ok(fd) {
@@ -19,6 +21,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     }
     let _ = (try C.unlink(z(SOCK))).ok()
     recover()
+    let _ = (try C.unlink(z(NET_READY))).ok()
     let old = C.umask(127)
     let listener = try { std.os.unix_listen(SOCK, 128)? } catch { std.os.Errno { code } => fail fault(500, "cannot listen on ${SOCK}, errno ${code} (run as root)") }
     let _ = C.umask(old)
@@ -88,7 +91,7 @@ fn recover() needs { C, std.sys.Fs } {
         if pid > 0 {
             // Only stop it if it is really ours: the number may belong to something else by now.
             if slurp("${cdir(s.id)}/ident") is .Some(was) { if was == identity(pid) { let _ = (try C.kill(pid, 9)).ok() } }
-            let _ = (try C.unlink(z("${cdir(s.id)}/pid"))).ok()
+            for f in ["pid", "ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(s.id)}/${f}"))).ok() }
             let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
             let _ = (try spit(exit_path(s.id), "137")).ok()
         }

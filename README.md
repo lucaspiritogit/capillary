@@ -22,28 +22,38 @@ curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.10.1
 ```
 
 ```sh
-alias cap='sudo DOCKER_BUILDKIT=0 docker -H unix:///run/capillary.sock'
-
-cap run --rm alpine echo "hello from Blood"
-cap run --rm -it alpine sh
-cap run -d --name web --network host nginx:alpine
-curl localhost
-cap ps
-cap logs web
-cap exec -it web sh
-cap rm -f web
+cap-docker run --rm alpine echo "hello from Blood"
+cap-docker run --rm -it alpine sh
+cap-docker run -d --name web -p 8080:80 nginx:alpine
+curl localhost:8080
+cap-docker ps
+cap-docker logs web
+cap-docker exec -it web sh
+cap-docker rm -f web
 ```
+
+`cap-docker` is a small script that `install.sh` adds. It runs the normal `docker` command against Capillary, with `sudo` if needed.
+
+### Networking
+
+Each container gets its own address on a private network, internet access, and the ports you publish with `-p`. As in Docker, `-p 8080:80` can be reached from other computers too. Use `-p 127.0.0.1:8080:80` to keep it on this one.
+
+Containers can reach each other by IP address, but not by name yet. Only TCP ports over IPv4 can be published.
 
 ### Build an image
 
 ```sh
-cap build -t my-app .
-cap run --rm my-app
+cap-docker build -t my-app .
+cap-docker run --rm my-app
 ```
 
-Capillary has its own builder. `DOCKER_BUILDKIT=0`, which the alias above sets, tells the Docker CLI to use it. The CLI prints a deprecation note each time, which you can ignore. Unchanged steps are reused. `cap builder prune -a` clears the ones no image uses.
+Capillary has its own builder. `DOCKER_BUILDKIT=0`, which `cap-docker` sets, tells the Docker CLI to use it. The CLI prints a deprecation note each time, which you can ignore. Unchanged steps are reused. `cap-docker builder prune -a` clears the ones no image uses.
 
-It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive. It ignores `VOLUME`, `HEALTHCHECK` and `STOPSIGNAL`, and says so. `RUN` steps use the host's network, because containers have no network of their own yet.
+It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive. It ignores `VOLUME`, `HEALTHCHECK` and `STOPSIGNAL`, and says so.
+
+### AI agents
+
+[`.claude/skills/capillary/SKILL.md`](.claude/skills/capillary/SKILL.md) teaches coding agents to use Capillary. Claude Code finds it by itself in this repository, and other agents are pointed to it by `AGENTS.md`. To use it in another project, copy the `capillary` folder into that project's `.claude/skills/`, or into `~/.claude/skills/` for all of them.
 
 ### Dashboard
 
@@ -59,17 +69,17 @@ Measured on one Linux machine on 23 December 2026 with `alpine true` and network
 
 | | Capillary | Docker Engine |
 |---|---|---|
-| Engine memory, idle | 1.5 MB | 151 MB |
-| Engine memory, 10 containers | 1.5 MB | 204 MB |
-| `docker run --rm`, median of 20 | 47 ms | 175 ms |
+| Engine memory, idle | 1.6 MB | 151 MB |
+| Engine memory, 10 containers | 1.6 MB | 204 MB |
+| `docker run --rm`, median of 20 | 44 ms | 175 ms |
 
-Docker does more in that time, including system call filtering. These numbers will rise as features are added. The dashboard adds about 1 MB while it is open.
+With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. The dashboard adds about 1 MB while it is open.
 
 ## How it works
 
 - **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections and for finished containers.
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
-- **No helper per container.** The daemon adopts each container directly, and containers write straight to their log files. Only containers with a terminal (`-t`) need one extra process.
+- **No helper per container.** The daemon adopts each container directly, and containers write straight to their log files. Only containers with a terminal (`-t`) or published ports (`-p`) need one extra process, which takes about 0.7 MB.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks.
 
 | File | What it does |
@@ -80,13 +90,14 @@ Docker does more in that time, including system call filtering. These numbers wi
 | `build.blood` | Building images from a Dockerfile |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
 | `run.blood` | Namespaces, overlayfs, limits, starting and stopping |
+| `net.blood` | Container networking and published ports |
 | `registry.blood` | Downloading and unpacking images |
 | `store.blood` | The files on disk |
 | `sys.blood` | Linux system calls |
 
 ## What is missing
 
-- **Networking.** A container has only its own loopback, or the whole host network with `--network host`. There is no `-p` yet.
+- **Custom networks, container names in DNS, and UDP or IPv6 ports.**
 - **Compose, restart policies, CPU limits, health checks and registry logins.**
 - **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
 - **macOS and Windows apps.**
@@ -96,6 +107,7 @@ Options it does not support are refused with an error, not ignored.
 Known problems:
 
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
+- Published connections reach the container from the engine's address, so it does not see the client's.
 - `sudo` and other set-user-ID programs don't gain privileges inside a container.
 - A program that runs `echo x > /dev/stdout` clears its earlier log.
 - Restarting the daemon stops running containers.

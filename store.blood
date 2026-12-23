@@ -13,13 +13,17 @@ pub struct Image {
 @derive(std.Json)
 pub struct Bind { src: str, dst: str, ro: bool }
 
+/// A container port and where the host publishes it. Host port 0 means any free one.
+@derive(std.Json)
+pub struct Port { ip: str, host: u16, port: u16 }
+
 /// Everything needed to start a container, fixed when it is created.
 @derive(std.Json)
 pub struct Spec {
     id: str, name: str, image: str, image_id: str, created: i64, layers: Vec<str>,
     argv: Vec<str>, env: Vec<str>, cwd: str, user: str, hostname: str, labels: str,
     tty: bool, open_stdin: bool, attach_stdin: bool, auto_remove: bool, privileged: bool, readonly: bool,
-    net: str, binds: Vec<Bind>, memory: u64, pids: u64,
+    net: str, binds: Vec<Bind>, memory: u64, pids: u64, publish: Vec<Port>,
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }

@@ -41,6 +41,7 @@ dialog::backdrop{background:#0008}
 label{display:block;margin:12px 0 0;font-size:14px}label input:not([type=checkbox]){display:block;width:100%;margin-top:3px}
 input[type=checkbox]{min-height:0;margin-right:8px}
 .row{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+a{color:var(--accent)}
 code{font-family:ui-monospace,monospace;font-size:.92em}
 </style>
 <header><h1>Capillary</h1><button class="main" id="new">Run a container</button></header>
@@ -52,7 +53,7 @@ code{font-family:ui-monospace,monospace;font-size:.92em}
 <div><dt>Engine memory</dt><dd id="f-eng">–</dd></div>
 </dl>
 <section aria-labelledby="hc"><div class="top"><h2 id="hc">Containers</h2></div>
-<div class="scroll"><table id="ct" hidden><thead><tr><th>Name<th>Image<th>Status<th class="num">CPU<th class="num">Memory<th></thead><tbody></tbody></table></div>
+<div class="scroll"><table id="ct" hidden><thead><tr><th>Name<th>Image<th>Status<th>Ports<th class="num">CPU<th class="num">Memory<th></thead><tbody></tbody></table></div>
 <p class="empty" id="ce" hidden>No containers yet. Run one to see it here.</p></section>
 <section id="logs" hidden aria-labelledby="hl"><div class="top"><h2 id="hl">Logs</h2><button id="lc">Close</button></div><pre id="lp" tabindex="0"></pre></section>
 <section aria-labelledby="hi"><div class="top"><h2 id="hi">Images</h2><form id="pf" style="display:flex;gap:8px"><input id="pi" placeholder="nginx:alpine" aria-label="Image to pull" required><button>Pull</button></form></div>
@@ -63,8 +64,9 @@ code{font-family:ui-monospace,monospace;font-size:.92em}
 <label>Image<input id="ri" list="known" placeholder="nginx:alpine" required></label><datalist id="known"></datalist>
 <label>Name <span class="dim">(optional)</span><input id="rn"></label>
 <label>Command <span class="dim">(optional)</span><input id="rc" placeholder="sleep 60"></label>
+<label>Ports <span class="dim">(optional, computer:container)</span><input id="rp" placeholder="8080:80" pattern="\s*(\d+:\d+[\s,]*)*" title="Pairs such as 8080:80"></label>
 <label>Environment <span class="dim">(optional)</span><input id="re" placeholder="KEY=value OTHER=&quot;two words&quot;"></label>
-<label><input type="checkbox" id="rh">Use the host network (needed for internet access)</label>
+<label><input type="checkbox" id="rh">Share this computer's network</label>
 <p id="rw" role="alert"></p>
 <div class="row"><button type="button" id="rx">Cancel</button><button class="main" id="rg">Run</button></div></form></dialog>
 <script>
@@ -104,6 +106,8 @@ async function refresh(){
     fill($('ct'),cs,(tr,c)=>{
       const name=c.Names[0].slice(1),on=c.State=='running',s=st.list[c.Id],o=last?.list[c.Id],u='/containers/'+c.Id;
       cell(tr,name,'name');cell(tr,c.Image,'wide',c.Image);cell(tr,doing.has(name)?'Working…':(on?'● ':'○ ')+c.Status,on?'up':'dim');
+      const pt=cell(tr,c.Ports.length?'':'–',c.Ports.length?'':'dim');
+      c.Ports.forEach((p,i)=>{const a=document.createElement('a');a.href='http://'+(p.IP=='0.0.0.0'?'localhost':p.IP)+':'+p.PublicPort;a.target='_blank';a.rel='noreferrer';a.textContent=p.PublicPort+' → '+p.PrivatePort;if(i)pt.append(', ');pt.append(a)});
       cell(tr,on&&s&&o&&st.now>last.now?Math.max(0,(s.cpu-o.cpu)*1000/(st.now-last.now)).toFixed(1)+'%':'–','num');
       cell(tr,on&&s?size(s.mem):'–','num');const td=cell(tr,'','acts');
       act(td,'Logs',name,()=>{logs(c.Id,name)});
@@ -162,7 +166,8 @@ $('pf').onsubmit=async e=>{e.preventDefault();const b=e.target.lastChild,n=$('pi
 function open_run(image){$('rf').reset();$('rw').textContent='';$('ri').value=image||'';$('rd').showModal()}
 $('new').onclick=()=>open_run();$('rx').onclick=()=>$('rd').close();
 $('rf').onsubmit=async e=>{e.preventDefault();const g=$('rg'),image=$('ri').value.trim(),cmd=words($('rc').value);
-  const body={Image:image,Env:words($('re').value),HostConfig:{NetworkMode:$('rh').checked?'host':'none'},...(cmd.length?{Cmd:cmd}:{})};
+  const body={Image:image,Env:words($('re').value),HostConfig:{NetworkMode:$('rh').checked?'host':'bridge'},...(cmd.length?{Cmd:cmd}:{})};
+  for(const p of $('rp').value.split(/[\s,]+/).filter(Boolean)){const[h,c]=p.split(':'),m=body.HostConfig.PortBindings??={};(m[c+'/tcp']??=[]).push({HostPort:h})}
   const make=()=>call('POST','/containers/create?name='+encodeURIComponent($('rn').value.trim()),body);
   g.disabled=true;$('rw').textContent='';let r;
   try{

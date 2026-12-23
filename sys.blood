@@ -21,6 +21,8 @@ pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } 
 @repr(C) pub struct Sigs { words: [u64; 16] }
 @repr(C) pub struct CapHead { version: u32, pid: i32 }
 @repr(C) pub struct CapData { eff0: u32, perm0: u32, inh0: u32, eff1: u32, perm1: u32, inh1: u32 }
+/// An IPv4 address and port, both most significant byte first.
+@repr(C) pub struct Addr { family: u16, port: [u8; 2], ip: [u8; 4], pad: u64 }
 @repr(C) pub struct WinSz { rows: u16, cols: u16, x: u16, y: u16 }
 
 @repr(C) pub struct Times { a_s: i64, a_ns: i64, m_s: i64, m_ns: i64 }
@@ -53,6 +55,7 @@ pub shareable extern service C {
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
     fn pipe2(mut fds: Pair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
     fn poll(mut fds: PollSet, n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn poll_all(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn signalfd(fd: i32, mask: Sigs, flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
@@ -99,6 +102,13 @@ pub shareable extern service C {
     fn utimens(dir: i32, @ptr path: [u8], times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
     fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
     fn fcntl(fd: i32, op: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn sockopt(fd: i32, level: i32, name: i32, v: Word, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn bind(fd: i32, at: Addr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn connect(fd: i32, to: Addr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn getsockname(fd: i32, mut at: Addr, mut len: Word) -> i32 fails { std.os.Errno } = "getsockname"
     fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     fn ifreq(fd: i32, op: u64, ...req: IfFlags) -> i32 fails { std.os.Errno } = "ioctl"
 }

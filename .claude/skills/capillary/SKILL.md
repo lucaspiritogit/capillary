@@ -1,0 +1,118 @@
+---
+name: capillary
+description: Run, build, inspect and clean up containers with Capillary, a small Docker-compatible engine. Use when a task needs a container, a Docker image or a Dockerfile build on a machine where Capillary is installed, or when the user mentions Capillary or cap-docker.
+---
+
+# Using Capillary
+
+Capillary runs ordinary Docker images. You drive it with `cap-docker`, which is the normal Docker CLI pointed at Capillary's socket. The arguments are the same as for `docker`. Plain `docker` talks to a different engine, if one is installed at all.
+
+## Check that it is ready
+
+```sh
+cap-docker version
+```
+
+- **Works:** go on.
+- **`cap-docker: not found`:** Capillary is not installed. In a clone of its repository, run `./install.sh`. The Docker CLI is also needed: see the README.
+- **`docker: not found`:** only the CLI is missing. The README has the command that installs it alone.
+- **Cannot connect:** the engine is not running. Start it as below.
+- **`sudo` asks for a password:** you cannot type it. Ask the user to run `sudo capillary` in their own terminal.
+
+Start the engine in the background:
+
+```sh
+sudo sh -c 'umask 077; setsid capillary >/var/log/capillary.log 2>&1 </dev/null &'
+sleep 1; cap-docker version
+```
+
+Do not restart an engine that is already running: that stops every container.
+
+## Run something
+
+```sh
+# One command, removed when it ends. The exit code is the command's own.
+cap-docker run --rm alpine:3.20 echo hello
+
+# A project folder inside a container
+cap-docker run --rm -v "$PWD":/work -w /work python:3.12-slim python script.py
+
+# A service in the background, reachable from this computer only
+cap-docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine
+curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8080/
+```
+
+- Leave out `-it`. It needs a terminal, and you probably don't have one.
+- Give background containers a `--name`, so you can find and remove them.
+- Use `-p 127.0.0.1:PORT:PORT` unless other computers must connect. `-p PORT:PORT` opens the port to the whole network.
+- For any free port, use `-p 127.0.0.1::80` and read it with `cap-docker port web 80`.
+- `-d` returns as soon as the program starts, not when it is ready. Retry the first connection, as above.
+- Keep data between containers with a named volume, `-v dbdata:/var/lib/data`.
+- Files that a container writes into a mounted folder belong to root, unless you add `--user "$(id -u):$(id -g)"`.
+
+## Connect two containers
+
+Containers reach each other by IP address. Names do not resolve, and there are no custom networks.
+
+```sh
+cap-docker run -d --name cache redis:alpine
+ip=$(cap-docker inspect -f '{{.NetworkSettings.IPAddress}}' cache)
+cap-docker run --rm redis:alpine redis-cli -h "$ip" ping
+```
+
+The address can change when a container restarts, so read it again afterwards.
+
+## Look inside
+
+```sh
+cap-docker ps -a
+cap-docker logs --tail 50 web
+cap-docker exec web cat /etc/nginx/nginx.conf
+cap-docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' web
+```
+
+If a container exits at once, read its logs first. Exit code 127 means the program was not found, and 137 means it was killed.
+
+`docker cp` is not supported. Copy files through `exec` instead:
+
+```sh
+cap-docker exec web cat /etc/hostname > hostname.txt
+cap-docker exec -i web sh -c 'cat > /tmp/in.txt' < in.txt
+```
+
+## Build an image
+
+```sh
+cap-docker build -t my-app .
+cap-docker run --rm my-app
+```
+
+Ignore the "legacy builder is deprecated" message. Unchanged steps are reused, and `--no-cache` turns that off. If the Dockerfile uses one of these, change it as shown:
+
+| Not supported | Use instead |
+|---|---|
+| `RUN <<EOF` | `RUN command && command` |
+| `RUN --mount=type=cache ...` | Plain `RUN` |
+| `ADD https://...` | `RUN` with `curl` or `wget` |
+| `ADD files.tar.gz /x` | `COPY`, then `RUN tar` |
+
+## Clean up
+
+Remove what you started, by name, when you are done:
+
+```sh
+cap-docker rm -f web cache
+```
+
+Never remove containers, images or volumes that you did not create, and never remove everything at once, unless the user asks for that.
+
+## What it cannot do
+
+Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
+
+- **No Compose.** Start each service with `run`, and connect them as shown above.
+- **No** custom networks, `docker cp`, `stats`, `volume` or `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.
+- **Only** images for this computer's own processor type, and only TCP ports.
+- **Weaker isolation than Docker.** Don't run images or code you don't trust.
+
+The dashboard link in `/var/log/capillary.log` holds a secret token that gives full control. Don't print it, save it or share it unless the user asks for the link.
