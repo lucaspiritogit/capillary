@@ -285,7 +285,9 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
                 let .Some(m) = ms.next_elem()? else { break }
                 let kind = m.str_or("Type", "")?
                 if kind != "bind" && kind != "volume" { fail fault(501, "capillary does not support ${kind} mounts yet") }
-                let to = bind(m.str_or("Source", "")?, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
+                let from = m.str_or("Source", "")?
+                if kind == "volume" && from.starts_with("/") { fail fault(400, "a volume mount needs a volume name, not a path: ${from}") }
+                let to = bind(from, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
                 if kind == "bind" && !volume_of(to).is_empty() { fail fault(400, "a bind mount needs an absolute path on the host") }
                 if m.opt_field("VolumeOptions")? is .Some(o) {
                     if o.bool_or("NoCopy", false)? { bare.push(to.dst.clone()) }
@@ -324,10 +326,17 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
 }
 
 /// A host path is used as it is; a bare name is a volume kept by the engine, and so is no name at all.
-fn bind(src: str, dst: str, ro: bool) -> Bind needs { C } fails { Fault } {
+fn bind(src: str, dst: str, ro: bool) -> Bind needs { C, std.sys.Fs } fails { Fault } {
     if !dst.starts_with("/") || std.path.normalize(dst) == "/" { fail fault(400, "invalid mount target: ${dst}") }
-    let from = if src.starts_with("/") { src.clone() } else { vdir(if src.is_empty() { new_id()? } else { volume_name(src)? }) }
+    let from = if src.starts_with("/") { host_path(std.path.normalize(src))? } else { vdir(if src.is_empty() { new_id()? } else { volume_name(src)? }) }
     Bind { src: from, dst: std.path.normalize(dst), ro, anon: src.is_empty() }
+}
+
+fn host_path(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    if path.starts_with(vdir("")) { return vdir(volume_name(sub(path, vdir("").len(), path.len()))?) }
+    // In the VM on a Mac, any other folder would be the VM's own and not the Mac's.
+    if exists("/run/on-mac") && path != "/Users" && !path.starts_with("/Users/") { fail fault(400, "cannot mount ${path}: on a Mac, only folders below /Users can be mounted") }
+    path.clone()
 }
 
 fn merge(base: Vec<str>, over: Vec<str>) -> Vec<str> {

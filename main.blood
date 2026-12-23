@@ -4,13 +4,14 @@ namespace capillary
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { C, std.os.Libc, std.sys.SystemFs } {
-        try { if std.os.target() is .MacOs { mac_daemon()? } else { daemon()? }; 0 } catch {
+        try { daemon()?; 0 } catch {
             Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
         }
     }
 }
 
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
     for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info"] { mkdirs("${ROOT}/${d}") }

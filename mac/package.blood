@@ -8,4 +8,6 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]
+    // For `std.os.self_path`, which finds the engine next to this program.
+    ffi: Ffi {}
 }

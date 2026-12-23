@@ -10,6 +10,7 @@ min=16
 hint='Ubuntu 24.04 has a new enough one.'
 if [ "$(uname)" = Darwin ]; then
     mac=1
+    [ "$(uname -m)" = arm64 ] || { echo "Capillary needs a Mac with Apple silicon." >&2; exit 1; }
     min=17 # From the Xcode command line tools 16.3, which the window needs.
     hint='Update the Xcode command line tools to 16.3 or newer.'
     # Without the developer tools, macOS still has clang and git commands, but they only offer to install the tools.
@@ -17,9 +18,6 @@ if [ "$(uname)" = Darwin ]; then
         echo "Blood needs clang and git. Run this, then try again: xcode-select --install" >&2
         exit 1
     fi
-    for t in git curl docker; do
-        command -v "$t" >/dev/null || { echo "$t is missing. Install it, then try again." >&2; exit 1; }
-    done
 fi
 
 missing=
@@ -42,15 +40,18 @@ if [ "$(blood --version 2>/dev/null | cut -d' ' -f2)" != "$BLOOD" ]; then
     sh "$tmp/blood/tools/install/install.sh" --version "$BLOOD"
     rm -rf "$tmp"
 fi
+if [ "$mac" ]; then
+    vm/package.sh app
+    app=/usr/local/lib/Capillary.app
+    sudo mkdir -p /usr/local/bin /usr/local/lib
+    sudo rm -rf "$app"
+    sudo ditto vm/out/Capillary.app "$app"
+    sudo ln -sf "$app/Contents/MacOS/capillary" "$app/Contents/MacOS/capillary-dashboard" /usr/local/bin/
+    sudo install -m 755 ./cap-docker /usr/local/bin/
+    echo "Done. Start it with: capillary"
+    exit
+fi
 blood pkg fetch
 blood build capillary.main -o ./capillary
-if [ "$mac" ]; then
-    (cd mac && blood pkg fetch && blood build dashboard.main -o ../capillary-dashboard)
-    sudo mkdir -p /usr/local/bin
-fi
-sudo install -m 755 ./capillary ./cap-docker ${mac:+./capillary-dashboard} /usr/local/bin/
-if [ "$mac" ]; then
-    echo "Done. Start Docker, then run: capillary"
-else
-    echo "Done. Start it with: sudo capillary"
-fi
+sudo install -m 755 ./capillary ./cap-docker /usr/local/bin/
+echo "Done. Start it with: sudo capillary"

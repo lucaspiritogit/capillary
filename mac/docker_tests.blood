@@ -13,11 +13,18 @@ test "an answer is used only as far as it has arrived" {
     wire.push_str("\r\n5\r\nhello\r\nB\r\n, wor")
     let .Some(head) = take_head(mut wire) else { assert false; return }
     assert status_of(head) == 200
-    unchunk(mut wire, mut body)
+    assert length_of(head) is .None
+    assert !unchunk(mut wire, mut body)
     assert body.to_str()? == "hello"
     wire.push_str("ld 123\r\n0\r\n\r\n")
-    unchunk(mut wire, mut body)
+    assert unchunk(mut wire, mut body)
     assert body.to_str()? == "hello, world 123"
+}
+
+test "an answer says how long it is" {
+    assert length_of("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12") == .Some(12)
+    assert length_of("HTTP/1.1 204 OK\r\nApi-Version: 1.44") == .Some(0)
+    assert length_of("HTTP/1.1 200 OK\r\nContent-Type: text/plain") is .None
 }
 
 test "log frames split anywhere give the same text" {

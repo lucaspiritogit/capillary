@@ -39,6 +39,11 @@ cp ./*.blood out/src/guest
 (cd out/src/engine && blood pkg fetch && blood build capillary.main --target aarch64-unknown-linux-musl -o "$bin/capillary")
 (cd out/src/guest && blood build guest.main --target aarch64-unknown-linux-musl -o "$bin/guest")
 
+# What is inside, for the app.
+for f in $(sed "s|.* \(.*\)|out/apk/\1.apk|" packages.txt); do
+    tar -xOf "$f" .PKGINFO | awk -F' = ' '{ v[$1] = $2 } END { print v["pkgname"], v["pkgver"] ": " v["license"] ", " v["url"] }'
+done >out/packages
+
 # Only the files the guest needs.
 (cd out/alpine && tar -cf - bin/busybox lib/ld-musl-* sbin/ip sbin/mke2fs etc/mke2fs.conf etc/ssl \
     usr/share/udhcpc usr/bin/curl usr/sbin/iptables usr/sbin/xtables-nft-multi \
@@ -46,6 +51,10 @@ cp ./*.blood out/src/guest
     usr/lib/lib{curl,brotlicommon,brotlidec,cares,crypto,idn2,unistring,nghttp2,psl,ssl,z,zstd}.so.* \
     usr/lib/lib{mnl,nftnl,xtables,cap,elf,blkid,econf,com_err,e2p,ext2fs,uuid}*.so*) | tar -xf - -C out/root
 ln -s busybox out/root/bin/sh
+# The root folder is read-only once the guest runs, and DHCP can bring new name servers at any time.
+ln -s /run/resolv.conf out/root/etc/resolv.conf
+mkdir out/root/etc/udhcpc
+echo RESOLV_CONF=/run/resolv.conf >out/root/etc/udhcpc/udhcpc.conf
 install -m 755 init out/root/init
 
 # Kernel modules, each after the ones it depends on.

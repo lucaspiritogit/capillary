@@ -209,6 +209,7 @@ check "filter volumes"       "e2e-a"     "$(docker volume ls -q -f label=k=v -f 
 t docker volume prune -f >/dev/null; check "volume prune keeps named ones" "e2e-a e2e-b" "$(echo $(docker volume ls -q -f name=e2e-))"
 docker volume rm e2e-a e2e-b >/dev/null; check "volume rm" "0 1" "$? $(docker volume rm e2e-a >/dev/null 2>&1; echo $?)"
 docker volume create ../x >/dev/null 2>&1; check "bad volume name refused" 1 $?
+for m in "type=volume,src=/etc,dst=/h" "type=bind,src=/var/lib/capillary/volumes/../volumes/a/b,dst=/h"; do run --mount "$m" $IMG true >/dev/null 2>&1; check "refused: $m" 125 $?; done
 t docker rmi capillary-e2e:vol >/dev/null
 # docker cp, first with a container that has not started and then while it runs
 mkdir "$d/cp"; echo in >"$d/cp/f"; ln -s f "$d/cp/l"; chmod 640 "$d/cp/f"; echo evil >"$d/ev"; head -c 5000000 /dev/urandom >"$d/r"

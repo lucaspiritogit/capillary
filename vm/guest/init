@@ -5,12 +5,13 @@ data=/var/lib/capillary
 /bin/busybox --install -s
 mount -t devtmpfs dev /dev
 exec </dev/hvc0 >/dev/hvc0 2>&1
-mkdir -p /proc /sys /run /tmp /dev/pts $data
+mkdir -p /proc /sys /run /dev/pts /Users $data
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t cgroup2 cgroup /sys/fs/cgroup
 mount -t devpts devpts /dev/pts
 mount -t tmpfs run /run
+: >/run/on-mac # Tells the engine to refuse folders that are not the Mac's.
 dmesg -n 1
 
 off() {
@@ -23,18 +24,27 @@ off() {
 while read -r m; do insmod "/modules/$m" || echo "capillary guest: could not load $m"; done </modules/order
 rm -r /modules
 
+# The VM can end at any moment, together with its program on the Mac. So changes reach the disk
+# within about two seconds, and a file's contents (nodelalloc) before its name: a layer that is there is
+# complete. This makes writing large new files about five times slower, and is not needed once the engine
+# itself syncs a layer before it renames it.
+opts=discard,nodelalloc,commit=1
+
 # Only a disk that starts with zeros is new. Anything else that does not mount is left alone.
-if ! mount -t ext4 -o discard /dev/vda $data 2>/dev/null; then
+if ! mount -t ext4 -o $opts /dev/vda $data 2>/dev/null; then
     cmp -s -n 1048576 /dev/vda /dev/zero || off "the disk is not blank and could not be mounted as ext4. It was not changed."
-    mke2fs -q -t ext4 -m 0 /dev/vda && mount -t ext4 -o discard /dev/vda $data || off "could not format the disk"
+    mke2fs -q -t ext4 -m 0 /dev/vda && mount -t ext4 -o $opts /dev/vda $data || off "could not format the disk"
 fi
 
-mkdir -p /Users
-mount -t virtiofs users /Users 2>/dev/null
+mount -t virtiofs users /Users || off "could not mount /Users"
 hostname capillary
 ip link set lo up
 ip link set eth0 up
 udhcpc -b -S -i eth0 >/dev/null
+
+# The engine makes folders that -v names and that do not exist. Here they would be in memory and not on
+# the Mac, so it must not be able to: the container then fails to start.
+mount -o remount,ro / || off "could not protect the root folder"
 
 # The clock is right at boot, but stands still while the Mac sleeps.
 while sleep 60; do

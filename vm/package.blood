@@ -1,7 +1,6 @@
-/// The small Linux VM on macOS. It is its own package, so a Linux build never needs `objc`.
-/// macOS runs VMs only for a program signed with the entitlement, so sign it after every build:
-///   blood build vm.main -o ../capillary-vm
-///   codesign --force --sign - --entitlements vm.entitlements ../capillary-vm
+/// Capillary on macOS: the program that runs the engine in a small Linux VM. It is its own package, so
+/// a Linux build never needs `objc`. `package.sh` builds and signs it, because macOS runs VMs only for
+/// a program signed with the entitlement.
 Package {
     name: "capillary-vm"
     version: "0.0.1"
@@ -10,6 +9,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "fork", "_exit", "read", "write", "close", "open", "fcntl", "ftruncate", "flock", "fchmod", "unlink", "umask", "accept", "shutdown", "signal", "poll", "access", "memmove",
+            "dup2", "execv", "chmod", "chdir", "getppid", "getsockname", "sendmsg", "recvmsg", "calloc",
             "capillary_vm_*",
             "objc_*", "sel_*", "class_*", "object_*", "_Block_*",
             "dispatch_*", "_dispatch_*", "CFRunLoopRun",

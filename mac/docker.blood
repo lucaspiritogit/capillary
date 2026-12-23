@@ -1,5 +1,5 @@
 /// Talks to the Docker API over a Unix socket and reads its answers.
-/// Each request has its own connection, and the answer ends when Docker closes it.
+/// Each request has its own connection.
 namespace dashboard
 
 @std.Json(rename_all: "PascalCase") @derive(Copy, std.Json)
@@ -73,15 +73,26 @@ pub fn status_of(head: str) -> u64 {
     if w.len() < 2 { 0 } else { std.num.parse_u64(w[1]) ?? 0 }
 }
 
-/// Docker's own words for a failed request.
+/// How long the body is, or None if it goes on until its last chunk or the end of the connection.
+pub fn length_of(head: str) -> Option<u64> {
+    if status_of(head) == 204 || status_of(head) == 304 { return .Some(0) }
+    for l in head.lines() {
+        if l.starts_with("Content-Length: ") { return (try std.num.parse_u64(l["Content-Length: ".len()..l.len()].trim())).ok() }
+    }
+    .None
+}
+
+/// The engine's own words for a failed request.
 pub fn failure(status: u64, body: str) -> str {
-    let f = std.json.decode<Failure>(body) ?? Failure { message: "Docker answered with status $status" }
+    let f = std.json.decode<Failure>(body) ?? Failure { message: "Capillary answered with status $status" }
     f.message.clone()
 }
 
 /// Moves the data of every complete chunk from `buf` to `out`: a length in hex, a line end, data, a line end.
-pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+/// True once the last chunk, which is empty, was there.
+pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
     let at: u64 = 0
+    let last = false
     let d = buf.view_of()
     loop {
         let eol = std.bytes.find(d, at, d.len(), "\r\n")
@@ -90,8 +101,10 @@ pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) {
         if n > d.len() || eol + 4 + n > d.len() { break }
         out.push_bytes(d[eol + 2..eol + 2 + n])
         at = eol + 4 + n
+        last = n == 0
     }
     buf.consume(at)
+    last
 }
 
 /// Moves the text of every complete frame from `buf` to `out`: 4 bytes of kind, 4 of length, then text.

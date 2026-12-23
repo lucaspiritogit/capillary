@@ -26,6 +26,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                 button(mut v, s, "new", "Run a container", .Primary, false, .OpenForm { image: "" })
             }
             if s.trouble != "" { ui.kit.callout(mut v, "trouble", .Danger, "", s.trouble, theme(s)) }
+            if s.problems != "" { ui.kit.callout(mut v, "problems", .Danger, "", s.problems.trim(), theme(s)) }
             if s.note != "" {
                 v.row("note", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.col("text", ui.Box {}) { mut v => ui.kit.callout(mut v, "callout", .Info, "", s.note, theme(s)) }
@@ -37,11 +38,20 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                     facts(s, t, mut v)
                     containers(s, t, mut v)
                     images(s, t, mut v)
-                }
+                } else if s.trouble == "" { v.text("starting", "Starting…", ink(mut v, t.muted, 13.0, ui.FACE_REGULAR)) }
             }
             if s.logs_of != "" { logs(s, t, mut v) }
         }
         form(s, t, mut v)
+        ui.kit.dialog(mut v, "leaving", s.leaving, "Quit Capillary?", theme(s), Msg.KeepOpen) { mut v => leaving(s, t, mut v) }
+    }
+}
+
+fn leaving(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    v.text("text", "This stops the running containers (${s.live()}). You can start them again next time.", ink(mut v, t.text, 13.0, ui.FACE_REGULAR))
+    v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+        button(mut v, s, "stay", "Cancel", .Secondary, false, .KeepOpen)
+        button(mut v, s, "quit", "Quit", .Primary, false, .Quit)
     }
 }
 
@@ -149,7 +159,7 @@ fn containers(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
     }
 }
 
-/// Published ports. Docker lists a port once for IPv4 and once for IPv6.
+/// Published ports. An engine may list a port once for IPv4 and once for IPv6.
 fn ports(c: Container) -> str {
     let out: Vec<str> = []
     for p in c.ports {

@@ -36,28 +36,29 @@ cap-docker rm -f web
 
 ### On macOS
 
-There are two ways to use Capillary on a Mac:
+Containers need Linux, so Capillary runs its engine in a small Linux virtual machine. It starts in about half a second. You need no other Docker engine, only the `docker` command if you want to use it.
 
-- **In front of Docker,** described here. It works with the `docker` command, but needs Docker on the Mac.
-- **The [Mac app](#mac-app),** which runs Capillary's own engine in a small virtual machine and needs no Docker. It has not been tried on a Mac yet.
+You need a Mac with Apple silicon, macOS 15 or newer, and the Xcode command line tools 16.3 or newer. There is no download yet. There are two ways to build it:
 
-In front of Docker, Capillary is not its own engine. It is a thin daemon: it passes what the Docker CLI sends to `dockerd`, and shows the containers in a window. Containers need Linux, so `dockerd` itself still runs in a Linux virtual machine.
+- **As a command:** `./install.sh` asks for your password, to copy it into `/usr/local`. Then run `capillary`, without `sudo`, and leave it running. It opens the window. Closing the window leaves the containers running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it, and Ctrl-C stops everything.
+- **As an app:** with Blood installed, `vm/package.sh` writes `vm/out/Capillary.dmg`. Drag Capillary to Applications. The app starts the engine, and closing its window or quitting it stops the engine and the containers. It asks first if any are running.
 
-You need macOS 15 or newer on Apple Silicon, the Xcode command line tools 16.3 or newer, and Docker. Any `dockerd` with a unix socket will do, and it must be running.
+Then use `cap-docker` as above, or the Docker context that Capillary creates when it starts:
 
 ```sh
-./install.sh        # asks for your password, to copy into /usr/local/bin
-capillary           # no sudo. Opens the window. Leave this running
+docker --context capillary run --rm alpine echo hello
+docker context use capillary    # makes it the default. Capillary never does this by itself
 ```
 
-Then use `cap-docker` as above. Capillary looks for Docker at `/var/run/docker.sock`. For another place, set `DOCKER_HOST=unix:///path/to/docker.sock` when you start it.
+With the context, set `DOCKER_BUILDKIT=0` to build images.
 
-- Everything your Docker supports works, including BuildKit, Compose, networks and `docker cp`. Isolation is Docker's too.
-- Containers, images and volumes belong to Docker. Plain `docker` shows the same ones, and they stay when you stop Capillary.
-- The window is a native app, not a web page, so there is no port or token. Closing it leaves Capillary running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it.
-- The socket is in `~/.capillary`, which only you can open.
+- **The window** is a native app, not a web page. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
+- **Published ports** open on `127.0.0.1`, also those below 1024. Unlike in Docker, other computers cannot reach them. If another program has the port, the container runs without it, and the window and the terminal say so.
+- **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
+- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost.
+- **Memory:** the virtual machine can use up to 2 GB and 4 processors. Idle, it takes about 180 MB.
 
-Apart from the [Mac app](#mac-app), the rest of this page describes the Linux engine.
+The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
 
 ### Networking
 
@@ -84,7 +85,7 @@ cap-docker volume ls
 cap-docker cp db:/etc/my.cnf .
 ```
 
-Volumes work as in Docker. A new, empty volume starts with what the image has in that folder. Folders that an image declares with `VOLUME` get an unnamed volume, which `rm -v` and `run --rm` delete with the container. Volumes always use the local disk: other drivers and driver options are refused.
+Volumes work as in Docker. A new, empty volume starts with what the image has in that folder. Folders that an image declares with `VOLUME` get an unnamed volume, which `rm -v` and `run --rm` delete with the container. Images pulled before the engine had this must be pulled again for it. Volumes always use the local disk: other drivers and driver options are refused.
 
 `docker cp` works in both directions, also with a stopped container.
 
@@ -98,9 +99,9 @@ On x86-64 Debian or Ubuntu this cross-compiles. The result needs glibc 2.34 or n
 
 It has passed the full end-to-end tests on Debian 13 in an emulated ARM64 machine (QEMU). It has not been run on real ARM64 hardware yet.
 
-### Mac app
+### Mac app, older version
 
-Capillary for Mac is one window with the [dashboard](#dashboard). The engine needs Linux, so the app runs it in a small virtual machine.
+This app in `macos/` came before the one [above](#on-macos), and shows the web dashboard. It stays until the new one replaces it. It is one window with the [dashboard](#dashboard). The engine needs Linux, so the app runs it in a small virtual machine.
 
 > **Not tried on a Mac yet.** The virtual machine passes its tests in an emulator, but the app and the DMG were written on Linux and have not been built or opened on a Mac.
 
@@ -197,19 +198,20 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `registry.blood` | Downloading and unpacking images |
 | `store.blood` | The files on disk |
 | `sys.blood` | System calls |
-| `mac.blood` | The daemon on macOS |
-| `mac/` | Its window, a separate Blood package |
-| `macos/guest` | The small Linux virtual machine for the Mac app |
-| `macos/app` | The Mac app, in Swift |
+| `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
+| `vm/guest` | The Linux system in that virtual machine |
+| `vm/package.sh` | Builds the Mac app and its DMG |
+| `mac/` | The window on macOS, a separate Blood package |
+| `macos/guest` | The small Linux virtual machine for the older Mac app |
+| `macos/app` | The older Mac app, in Swift |
 | `macos/package.sh` | Builds the app and `Capillary.dmg`, on a Mac |
-| `vm/` | Work in progress: another small Linux VM for macOS, started by a Blood program, that runs Capillary's own engine. Neither `install.sh` nor the Mac app uses it yet. `vm/guest/` builds its Linux image |
 
 ## What is missing
 
 - **Custom networks, container names in DNS, and UDP or IPv6 ports.**
 - **Compose, restart policies, CPU limits, health checks and registry logins.**
 - **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
-- **In the Mac app:** Intel processors, the `docker` command, and ports that other computers can reach.
+- **On macOS:** Intel processors, and ports that other computers can reach.
 - **A Windows app.**
 
 Options it does not support are refused with an error, not ignored.
@@ -227,11 +229,9 @@ Known problems:
 
 ## Tests
 
-With the daemon running:
-
 ```sh
-sudo ./tests/e2e.sh     # Linux
-./tests/mac.sh          # macOS
+sudo ./tests/e2e.sh     # Linux, with the daemon running
+./tests/mac.sh          # macOS, after vm/package.sh app. Starts its own virtual machine
 ```
 
 On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
