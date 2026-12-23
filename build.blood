@@ -127,7 +127,7 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
 }
 
 fn blank() -> Image {
-    Image { name: "", id: "", digest: "", layers: [], size: 0, created: "", env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], entrypoint: [], cmd: [], cwd: "", user: "", labels: "{}", ports: [] }
+    Image { name: "", id: "", digest: "", layers: [], size: 0, created: "", env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], entrypoint: [], cmd: [], cwd: "", user: "", labels: "{}", ports: [], volumes: [] }
 }
 
 /// Joins continued lines and drops comments.
@@ -325,7 +325,10 @@ fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
         if opts.len() > 0 { fail fault(501, "capillary does not support RUN --${opts[0].0} yet") }
         run_step(mut b, argv)?
     } else if l.op == "COPY" || l.op == "ADD" { copy_step(mut b, l, n)?
-    } else if l.op == "VOLUME" || l.op == "STOPSIGNAL" || l.op == "HEALTHCHECK" || l.op == "MAINTAINER" {
+    } else if l.op == "VOLUME" {
+        let paths = match form { .Some(v) => v.clone(), .None => words(b, l.rest, true)? }
+        for p in paths { let at = single(b, p)?; if !b.img.volumes.contains(at) { b.img.volumes.push(at) } }
+    } else if l.op == "STOPSIGNAL" || l.op == "HEALTHCHECK" || l.op == "MAINTAINER" {
         say(b, " ---> Note: capillary ignores ${l.op}\n")
     } else { fail fault(400, "unknown instruction: ${l.op}") }
 }
@@ -467,7 +470,8 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
     b.img.layers.push(key)
 }
 
-struct Copier { hash: std.crypto.Sha256, uid: u32, gid: u32, mode: u32 }
+/// `keep` leaves every file with the owner it has.
+struct Copier { hash: std.crypto.Sha256, uid: u32, gid: u32, mode: u32, keep: bool = false }
 
 /// Does the copying in a process whose file system is the image itself, so links in either
 /// place cannot lead to the host's files. Returns a fingerprint of everything copied.
@@ -608,6 +612,7 @@ fn tree_copy(mut c: Copier, from: str, to: str) needs { C, std.sys.Fs } fails { 
             if k is .Dir {
                 let st = try { std.sys.Fs.lstat(a)? } catch { std.sys.IoError { .. } => fail fault(400, "cannot read ${a}") }
                 let perm = if c.mode != 0 { c.mode } else { st.mode.to_u32() & 4095 }
+                if c.keep { let o = owner_of(a)?; c.uid = o.0; c.gid = o.1 }
                 c.hash.update("D${b}\n${perm} ${c.uid} ${c.gid}\n")
                 let there = kind_of(b, true)
                 if there is .Some(t) { if !(t is .Dir) { let _ = (try C.unlink(z(b))).ok() } }
@@ -627,6 +632,7 @@ fn file_copy(mut c: Copier, from: str, to: str, through: bool) needs { C, std.sy
         if k is .Dir { fail fault(400, "cannot replace the folder ${to} with a file") }
         let _ = (try C.unlink(z(to))).ok()
     }
+    if c.keep { let o = owner_of(from)?; c.uid = o.0; c.gid = o.1 }
     if st.kind is .Symlink {
         let target = try { std.sys.Fs.read_link(from)? } catch { std.sys.IoError { .. } => fail fault(400, "cannot read ${from}") }
         c.hash.update("L${to}\n${target}\n${c.uid} ${c.gid}\n")

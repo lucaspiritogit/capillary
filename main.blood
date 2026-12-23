@@ -14,7 +14,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
-    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes"] { mkdirs("${ROOT}/${d}") }
+    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info"] { mkdirs("${ROOT}/${d}") }
     let _ = must(try C.chmod(z(ROOT), 448), "protect ${ROOT}")?
     if (try std.os.unix_connect(SOCK)) is .Ok(fd) {
         std.os.close_quiet(move fd)

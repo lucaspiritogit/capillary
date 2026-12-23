@@ -84,12 +84,14 @@ cap-docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' web
 
 If a container exits at once, read its logs first. Exit code 127 means the program was not found, and 137 means it was killed.
 
-On Linux, `docker cp` is not supported. Copy files through `exec` instead:
+Copy files in and out, also when the container is stopped:
 
 ```sh
-cap-docker exec web cat /etc/hostname > hostname.txt
-cap-docker exec -i web sh -c 'cat > /tmp/in.txt' < in.txt
+cap-docker cp web:/etc/hostname hostname.txt
+cap-docker cp in.txt web:/tmp/in.txt
 ```
+
+For CPU and memory, name the container and take one reading: `cap-docker stats --no-stream web`.
 
 ## Build an image
 
@@ -112,8 +114,10 @@ Unchanged steps are reused, and `--no-cache` turns that off. On Linux, ignore th
 Remove what you started, by name, when you are done:
 
 ```sh
-cap-docker rm -f web cache
+cap-docker rm -fv web cache
 ```
+
+`-v` also removes the unnamed volumes of those containers. Named volumes stay until `cap-docker volume rm NAME`.
 
 Never remove containers, images or volumes that you did not create, and never remove everything at once, unless the user asks for that.
 
@@ -122,7 +126,7 @@ Never remove containers, images or volumes that you did not create, and never re
 Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
 - **No Compose.** Start each service with `run`, and connect them as shown above.
-- **No** custom networks, `docker cp`, `stats`, `volume` or `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.
+- **No** custom networks, `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.
 - **Only** images for this computer's own processor type, and only TCP ports.
 - **Weaker isolation than Docker.** Don't run images or code you don't trust.
 

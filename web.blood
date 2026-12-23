@@ -36,20 +36,28 @@ pub fn token() -> str needs { C, std.sys.Fs } fails { Fault } {
 
 /// Memory and CPU time of every running container, and memory of the engine itself.
 pub fn stats(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
+    let (all, engine) = measure(all_specs())
+    let out: Vec<str> = []
+    for u in all { out.push("${q(u.id)}:{\"mem\":${u.mem},\"cpu\":${u.cpu}}") }
+    let up = (slurp("/proc/uptime") ?? "0").split(" ")[0].replace(".", "")
+    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine},\"list\":{${std.text.join(out, ",")}}}")?
+}
+
+/// Memory in bytes, CPU time in hundredths of a second, and the number of processes.
+pub struct Usage { id: str, mem: u64, cpu: u64, pids: u64 }
+
+/// What the running ones of these containers use now, and the memory of the engine itself.
+pub fn measure(specs: Vec<Spec>) -> (Vec<Usage>, u64) needs { C, std.sys.Fs } {
     let mine = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
-    let ids: Vec<str> = []
+    let out: Vec<Usage> = []
     let spaces: Vec<str> = []
-    let mem: Vec<u64> = []
-    let cpu: Vec<u64> = []
-    for s in all_specs() {
+    for s in specs {
         let pid = pid_of(s.id)
         if pid <= 0 { continue }
         let ns = std.sys.Fs.read_link("/proc/${pid}/ns/pid") ?? ""
         if ns.is_empty() || ns == mine { continue }
-        ids.push(s.id.clone())
+        out.push(Usage { id: s.id.clone(), mem: 0, cpu: 0, pids: 0 })
         spaces.push(ns)
-        mem.push(0)
-        cpu.push(0)
     }
     let engine: u64 = 0
     let entries = (try std.sys.Fs.list("/proc")).ok() ?? []
@@ -61,17 +69,15 @@ pub fn stats(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
             if (slurp("/proc/${e.name}/comm") ?? "").trim() == "capillary" { engine = engine + resident(e.name) }
             continue
         }
-        for i in 0..ids.len() {
+        for i in 0..out.len() {
             if spaces[i] == ns {
-                mem[i] = mem[i] + resident(e.name)
-                cpu[i] = cpu[i] + ticks(e.name)
+                out[i].mem = out[i].mem + resident(e.name)
+                out[i].cpu = out[i].cpu + ticks(e.name)
+                out[i].pids = out[i].pids + 1
             }
         }
     }
-    let out: Vec<str> = []
-    for i in 0..ids.len() { out.push("${q(ids[i])}:{\"mem\":${mem[i]},\"cpu\":${cpu[i]}}") }
-    let up = (slurp("/proc/uptime") ?? "0").split(" ")[0].replace(".", "")
-    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine},\"list\":{${std.text.join(out, ",")}}}")?
+    (out, engine)
 }
 
 /// A process's share of memory in bytes, with shared pages divided between their users.

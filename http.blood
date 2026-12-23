@@ -24,8 +24,8 @@ pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C 
     let mark = target.find("?") ?? target.len()
     let query = if mark < target.len() { sub(target, mark + 1, target.len()) } else { "" }
     let body = std.bytes.Bytes.new()
-    if target.contains("/build") && words[0] == "POST" {
-        // A build context can be large, so the build reads it as it arrives.
+    if (target.contains("/build") && words[0] == "POST") || words[0] == "PUT" {
+        // Archives for a build or `docker cp` can be large, so they are read as they arrive.
     } else if header(head, "transfer-encoding") == "chunked" {
         loop {
             let end: u64 = 0
@@ -147,6 +147,11 @@ pub fn send(conn: i32, status: u16, kind: str, body: str) needs { C } fails { st
     } else {
         write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\nOstype: linux\r\nServer: capillary/0.0.1 (linux)\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
     }
+}
+
+/// An error as the Docker CLI expects it. The answer to a HEAD request has no body.
+pub fn send_fault(conn: i32, r: Req, status: u16, msg: str) needs { C } fails { std.os.Errno } {
+    send(conn, status, "application/json", if r.method == "HEAD" { "" } else { "{\"message\":${q(msg)}}" })?
 }
 
 pub fn begin_chunks(conn: i32, kind: str) needs { C } fails { std.os.Errno } {
