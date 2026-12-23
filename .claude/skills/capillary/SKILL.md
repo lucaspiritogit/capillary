@@ -5,7 +5,9 @@ description: Run, build, inspect and clean up containers with Capillary, a small
 
 # Using Capillary
 
-Capillary runs ordinary Docker images. You drive it with `cap-docker`, which is the normal Docker CLI pointed at Capillary's socket. The arguments are the same as for `docker`. Plain `docker` talks to a different engine, if one is installed at all.
+Capillary runs ordinary Docker images. You drive it with `cap-docker`, which is the normal Docker CLI pointed at Capillary's socket. The arguments are the same as for `docker`. On Linux, plain `docker` talks to a different engine, if one is installed at all.
+
+On macOS, Capillary forwards to the Docker that is already there. Plain `docker` shows the same containers, images and volumes, including the user's own, so be careful what you remove. Everything Docker supports works.
 
 ## Check that it is ready
 
@@ -16,17 +18,26 @@ cap-docker version
 - **Works:** go on.
 - **`cap-docker: not found`:** Capillary is not installed. In a clone of its repository, run `./install.sh`. The Docker CLI is also needed: see the README.
 - **`docker: not found`:** only the CLI is missing. The README has the command that installs it alone.
-- **Cannot connect:** the engine is not running. Start it as below.
+- **Cannot connect:** the engine is not running. Start it as below. On macOS, Docker must be running first.
 - **`sudo` asks for a password:** you cannot type it. Ask the user to run `sudo capillary` in their own terminal.
 
-Start the engine in the background:
+Start the engine in the background on Linux:
 
 ```sh
 sudo sh -c 'umask 077; setsid capillary >/var/log/capillary.log 2>&1 </dev/null &'
 sleep 1; cap-docker version
 ```
 
-Do not restart an engine that is already running: that stops every container.
+On macOS, without `sudo` and without opening a window:
+
+```sh
+(mkdir -p -m 700 ~/.capillary; nohup capillary --dashboard off >~/.capillary/capillary.log 2>&1 </dev/null &)
+sleep 1; cap-docker version
+```
+
+The user can open the window with `capillary-dashboard`.
+
+On Linux, do not restart an engine that is already running: that stops every container.
 
 ## Run something
 
@@ -52,7 +63,7 @@ curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8080/
 
 ## Connect two containers
 
-Containers reach each other by IP address. Names do not resolve, and there are no custom networks.
+On macOS, use a network as with Docker: `cap-docker network create`, then `run --network`. On Linux, containers reach each other by IP address. Names do not resolve, and there are no custom networks.
 
 ```sh
 cap-docker run -d --name cache redis:alpine
@@ -73,7 +84,7 @@ cap-docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' web
 
 If a container exits at once, read its logs first. Exit code 127 means the program was not found, and 137 means it was killed.
 
-`docker cp` is not supported. Copy files through `exec` instead:
+On Linux, `docker cp` is not supported. Copy files through `exec` instead:
 
 ```sh
 cap-docker exec web cat /etc/hostname > hostname.txt
@@ -87,7 +98,7 @@ cap-docker build -t my-app .
 cap-docker run --rm my-app
 ```
 
-Ignore the "legacy builder is deprecated" message. Unchanged steps are reused, and `--no-cache` turns that off. If the Dockerfile uses one of these, change it as shown:
+Unchanged steps are reused, and `--no-cache` turns that off. On Linux, ignore the "legacy builder is deprecated" message, and if the Dockerfile uses one of these, change it as shown:
 
 | Not supported | Use instead |
 |---|---|
@@ -108,7 +119,9 @@ Never remove containers, images or volumes that you did not create, and never re
 
 ## What it cannot do
 
-Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
+This list is for Linux. On macOS, Docker does the work and none of it applies.
+
+On Linux, Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
 - **No Compose.** Start each service with `run`, and connect them as shown above.
 - **No** custom networks, `docker cp`, `stats`, `volume` or `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.

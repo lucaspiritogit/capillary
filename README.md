@@ -8,7 +8,7 @@ A capillary is the smallest blood vessel. This is the smallest container engine 
 
 ## Try it
 
-You need Linux, or Windows with WSL2, on x86-64. Ubuntu 24.04 is the easiest choice. On Windows, `wsl --install -d Ubuntu-24.04` sets that up, and everything below runs inside Ubuntu.
+You need Linux, or Windows with WSL2, on x86-64. For a Mac, see [On macOS](#on-macos). Ubuntu 24.04 is the easiest choice. On Windows, `wsl --install -d Ubuntu-24.04` sets that up, and everything below runs inside Ubuntu.
 
 ```sh
 ./install.sh        # installs the Blood compiler, then builds capillary
@@ -33,6 +33,26 @@ cap-docker rm -f web
 ```
 
 `cap-docker` is a small script that `install.sh` adds. It runs the normal `docker` command against Capillary, with `sudo` if needed.
+
+### On macOS
+
+On a Mac, Capillary is not its own engine. It is a thin daemon in front of Docker: it passes what the Docker CLI sends to `dockerd`, and shows the containers in a window. Containers need Linux, so `dockerd` itself still runs in a Linux virtual machine.
+
+You need macOS 15 or newer on Apple Silicon, the Xcode command line tools 16.3 or newer, and Docker. Any `dockerd` with a unix socket will do, and it must be running.
+
+```sh
+./install.sh        # asks for your password, to copy into /usr/local/bin
+capillary           # no sudo. Opens the window. Leave this running
+```
+
+Then use `cap-docker` as above. Capillary looks for Docker at `/var/run/docker.sock`. For another place, set `DOCKER_HOST=unix:///path/to/docker.sock` when you start it.
+
+- Everything your Docker supports works, including BuildKit, Compose, networks and `docker cp`. Isolation is Docker's too.
+- Containers, images and volumes belong to Docker. Plain `docker` shows the same ones, and they stay when you stop Capillary.
+- The window is a native app, not a web page, so there is no port or token. Closing it leaves Capillary running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it.
+- The socket is in `~/.capillary`, which only you can open.
+
+The rest of this page describes the Linux engine.
 
 ### Networking
 
@@ -93,14 +113,16 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `net.blood` | Container networking and published ports |
 | `registry.blood` | Downloading and unpacking images |
 | `store.blood` | The files on disk |
-| `sys.blood` | Linux system calls |
+| `sys.blood` | System calls |
+| `mac.blood` | The daemon on macOS |
+| `mac/` | Its window, a separate Blood package |
 
 ## What is missing
 
 - **Custom networks, container names in DNS, and UDP or IPv6 ports.**
 - **Compose, restart policies, CPU limits, health checks and registry logins.**
 - **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
-- **macOS and Windows apps.**
+- **An engine of its own on macOS, and a Windows app.**
 
 Options it does not support are refused with an error, not ignored.
 
@@ -118,5 +140,6 @@ Known problems:
 With the daemon running:
 
 ```sh
-sudo ./tests/e2e.sh
+sudo ./tests/e2e.sh     # Linux
+./tests/mac.sh          # macOS
 ```

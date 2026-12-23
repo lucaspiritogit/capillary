@@ -1,0 +1,214 @@
+/// Talks to the Docker API over a Unix socket and reads its answers.
+/// Each request has its own connection, and the answer ends when Docker closes it.
+namespace dashboard
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Port { private_port: u16, public_port: u16 = 0 }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Container {
+    id: str, names: Vec<str>, image: str, state: str, status: str, created: i64, ports: Vec<Port>
+    usage: Option<Usage> = .None
+}
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Image { id: str, repo_tags: Option<Vec<str>>, created: i64, size: u64 }
+
+/// One sample of a container. `tenths` is its CPU use since the one before, in tenths of a percent.
+@derive(Copy, std.Json)
+pub struct Usage { mem: u64, cpu: u64, system: u64, cpus: u64, tenths: Option<u64> = .None }
+
+@derive(std.Json)
+pub struct Progress { id: str = "", status: str = "", error: str = "" }
+
+@derive(std.Json)
+struct Failure { message: str }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct Binding { host_port: str }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct HostConfig { port_bindings: Map<str, Vec<Binding>> }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+struct NewContainer {
+    image: str, env: Vec<str>, host_config: HostConfig
+    @std.Json(omit_empty: true) cmd: Vec<str>
+}
+
+/// Sends a request and returns the socket, which from then on never blocks.
+pub fn ask(sock: str, method: str, path: str, body: str) -> i32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(sock)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$method $path HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.os.into_raw(move fd)
+}
+
+/// Adds what has arrived to `into`. False once the answer is complete.
+pub fn receive(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let open = true
+    loop {
+        let n = try { std.sys.Net.recv(fd, mut into)? } catch { e => { open = e.kind is .WouldBlock; break } }
+        if n == 0 { open = false; break }
+    }
+    let _ = std.os.into_raw(move fd)
+    open
+}
+
+/// Takes the head off an answer once all of it is there, and returns it.
+pub fn take_head(mut buf: std.bytes.Bytes) -> Option<str> {
+    let d = buf.view_of()
+    let cut = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+    if cut >= d.len() { return .None }
+    let head = std.text.from_utf8_lossy(d[0..cut])
+    buf.consume(cut + 4)
+    .Some(head)
+}
+
+/// The status in "HTTP/1.1 200 OK", or 0.
+pub fn status_of(head: str) -> u64 {
+    let w = head.split(" ")
+    if w.len() < 2 { 0 } else { std.num.parse_u64(w[1]) ?? 0 }
+}
+
+/// Docker's own words for a failed request.
+pub fn failure(status: u64, body: str) -> str {
+    let f = std.json.decode<Failure>(body) ?? Failure { message: "Docker answered with status $status" }
+    f.message.clone()
+}
+
+/// Moves the data of every complete chunk from `buf` to `out`: a length in hex, a line end, data, a line end.
+pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    let d = buf.view_of()
+    loop {
+        let eol = std.bytes.find(d, at, d.len(), "\r\n")
+        if eol >= d.len() { break }
+        let n = std.num.parse_u64_radix(std.text.from_utf8_lossy(d[at..eol]), 16) ?? 0
+        if n > d.len() || eol + 4 + n > d.len() { break }
+        out.push_bytes(d[eol + 2..eol + 2 + n])
+        at = eol + 4 + n
+    }
+    buf.consume(at)
+}
+
+/// Moves the text of every complete frame from `buf` to `out`: 4 bytes of kind, 4 of length, then text.
+pub fn unframe(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    let d = buf.view_of()
+    while at + 8 <= d.len() {
+        let n: u64 = 0
+        for i in 4..8u64 { n = n * 256 + d[at + i].to_u64() }
+        if at + 8 + n > d.len() { break }
+        out.push_bytes(d[at + 8..at + 8 + n])
+        at += 8 + n
+    }
+    buf.consume(at)
+}
+
+/// Moves every complete line from `buf` to `out`.
+pub fn take_lines(mut buf: std.bytes.Bytes, mut out: Vec<str>) {
+    let from: u64 = 0
+    let d = buf.view_of()
+    for i in 0..d.len() {
+        if d[i] == '\n' {
+            out.push(plain(d[from..i]))
+            from = i + 1
+        }
+    }
+    buf.consume(from)
+}
+
+/// A line as text, without terminal colors and other control characters.
+pub fn plain(line: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line[i]
+        if b == 27 && i + 1 < line.len() && line[i + 1] == '[' {
+            i += 2
+            while i < line.len() && line[i] < 64 { i += 1 }
+        } else if b == '\t' { out.push_str("    ") } else if b >= 32 { out.push_byte(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Memory without the file cache that can be dropped, and CPU use as `docker stats` computes it.
+pub fn usage(reply: [u8], before: Option<Usage>) -> Usage fails { std.json.Bad } {
+    let c = std.json.Cursor.new(reply)
+    let m = c.field("memory_stats")?
+    let used = m.field("usage")?.as_u64()?
+    let cpu = c.field("cpu_stats")?
+    let now = Usage {
+        mem: used - std.num.min<u64>(m.field("stats")?.u64_or("inactive_file", 0)?, used)
+        cpu: cpu.field("cpu_usage")?.field("total_usage")?.as_u64()?
+        system: cpu.field("system_cpu_usage")?.as_u64()?
+        cpus: cpu.u64_or("online_cpus", 1)?
+    }
+    if before is .Some(b) && now.cpu >= b.cpu && now.system > b.system {
+        now.tenths = .Some((now.cpu - b.cpu) * now.cpus * 1000 / (now.system - b.system))
+    }
+    now
+}
+
+pub fn size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units = ["KB", "MB", "GB"]
+    let i: u64 = 0
+    let n = bytes
+    while n >= 1000000 && i < 2 { n = n / 1000; i += 1 }
+    if n < 10000 { "${n / 1000}.${n % 1000 / 100} ${units[i]}" } else { "${n / 1000} ${units[i]}" }
+}
+
+/// Where to pull `image` from. Without a tag, Docker would fetch every one.
+pub fn pull_path(image: str) -> str {
+    let last = image.split("/")
+    let out = "/images/create?fromImage="
+    std.url.encode_component(mut out, image)
+    if !image.contains("@") && !last[last.len() - 1].contains(":") { out.push("&tag=latest") }
+    out
+}
+
+/// The body that creates a container from what was typed into the form.
+pub fn new_container(image: str, command: str, ports: str, env: str) -> str fails { std.Malformed, std.Overflow } {
+    let bindings: Map<str, Vec<Binding>> = Map.new()
+    for p in words(ports.replace(",", " ")) {
+        let pair = p.split(":")
+        if pair.len() != 2 { fail std.Malformed { at: 0 } }
+        let _ = std.num.parse_u16(pair[0])?
+        let _ = std.num.parse_u16(pair[1])?
+        let list = bindings.lookup("${pair[1]}/tcp") ?? []
+        list.push(Binding { host_port: pair[0].clone() })
+        bindings.insert("${pair[1]}/tcp", move list)
+    }
+    std.json.encode(NewContainer { image: image.clone(), env: words(env), cmd: words(command), host_config: HostConfig { port_bindings: move bindings } })
+}
+
+/// Splits on spaces, except inside single or double quotes.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let any = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            any = true
+        } else if b == ' ' {
+            if any { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            any = false
+        } else {
+            word.push_byte(b)
+            any = true
+        }
+    }
+    if any { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}

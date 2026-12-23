@@ -1,0 +1,254 @@
+/// What the window shows. `draw` runs again after every change.
+namespace dashboard
+
+const LOG_ROWS: u64 = 14
+const LOG_LINE: f32 = 17.0
+const LOG_FONT: ui.Font = ui.Font { size_pt: 12.0, face: 4, explicit_face: true }
+/// The fields of the form, and what an empty one shows.
+const LABELS: [str; 5] = ["Image", "Name", "Command", "Ports", "Environment"]
+const HINTS: [str; 5] = ["Image, such as nginx:alpine", "Name (optional)", "Command (optional), such as sleep 60", "Ports (optional), computer:container, such as 8080:80", "Environment (optional), such as KEY=value"]
+
+/// The columns of the tables. Those that fill share the width that is left. The last one has the buttons.
+const CONTAINER_COLS: [ui.Sizing; 7] = [.Fill, .Fill, .Fixed(155.0), .Fixed(110.0), .Fixed(50.0), .Fixed(60.0), .Fixed(180.0)]
+const IMAGE_COLS: [ui.Sizing; 5] = [.Fill, .Fixed(120.0), .Fixed(100.0), .Fixed(80.0), .Fixed(180.0)]
+
+fn theme(s: App) -> ui.tokens.Theme { if s.dark { .Dark } else { .Light } }
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let t = if s.dark { ui.Theme.dark() } else { ui.Theme.light() }
+    // The content starts below the window's own buttons, which are drawn over it.
+    let back = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 20.0, top: 44.0, right: 20.0, bottom: 20.0 } })
+    v.stack("window", ui.Box.fill()) { mut v =>
+        v.col("all", ui.Box { h: .Fill, gap: 18.0, style: back }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                v.text("title", "Capillary", ink(mut v, t.text, 20.0, ui.FACE_SEMIBOLD))
+                v.space()
+                button(mut v, s, "new", "Run a container", .Primary, false, .OpenForm { image: "" })
+            }
+            if s.trouble != "" { ui.kit.callout(mut v, "trouble", .Danger, "", s.trouble, theme(s)) }
+            if s.note != "" {
+                v.row("note", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.col("text", ui.Box {}) { mut v => ui.kit.callout(mut v, "callout", .Info, "", s.note, theme(s)) }
+                    button(mut v, s, "dismiss", "Dismiss", .Secondary, false, .Dismiss)
+                }
+            }
+            v.scroll("page", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+                if s.loaded {
+                    facts(s, t, mut v)
+                    containers(s, t, mut v)
+                    images(s, t, mut v)
+                }
+            }
+            if s.logs_of != "" { logs(s, t, mut v) }
+        }
+        form(s, t, mut v)
+    }
+}
+
+fn ink(mut v: ui.View<Msg>, color: ui.Color, pt: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, face) })
+}
+
+fn button(mut v: ui.View<Msg>, s: App, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, disabled }, theme(s), move msg)
+}
+
+fn facts(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let running: u64 = 0
+    let mem: u64 = 0
+    for c in s.containers {
+        if c.state == "running" { running += 1 }
+        if c.usage is .Some(u) { mem += u.mem }
+    }
+    v.row("facts", ui.Box { gap: 44.0 }) { mut v =>
+        for f in [("Running containers", "$running"), ("Container memory", size(mem))] {
+            v.col(f.0, ui.Box { w: .Hug }) { mut v =>
+                v.text("name", f.0, ink(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+                v.text("value", f.1, ink(mut v, t.text, 24.0, ui.FACE_SEMIBOLD))
+            }
+        }
+    }
+}
+
+/// A titled box. `extra` goes to the right of the title.
+@inline
+fn section(mut v: ui.View<Msg>, t: ui.Theme, key: str, title: str, extra: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let card = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 10.0, clip_children: true })
+    v.col(key, ui.Box { style: card }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.text("title", title, ink(mut v, t.text, 15.0, ui.FACE_SEMIBOLD))
+            v.space()
+            extra(mut v)
+        }
+        body(mut v)
+    }
+}
+
+/// One row of a table, under a line that separates it from the one above.
+@inline
+fn line(mut v: ui.View<Msg>, t: ui.Theme, key: str, height: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.rect("$key-line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+    v.row(key, ui.Box { h: .Fixed(height), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => body(mut v) }
+}
+
+fn cell(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, color: ui.Color, face: u8) {
+    v.text_box(key, text, w, .Fixed(20.0), ink(mut v, color, 13.0, face))
+}
+
+fn titles(mut v: ui.View<Msg>, t: ui.Theme, names: [str], cols: [ui.Sizing]) {
+    line(mut v, t, "titles", 32.0) { mut v =>
+        for i in 0..names.len() { cell(mut v, names[i], names[i], cols[i], t.muted, ui.FACE_REGULAR) }
+        v.spacer("actions", cols[names.len()], .Fixed(1.0))
+    }
+}
+
+/// A Remove button that must be pressed twice.
+fn remove(mut v: ui.View<Msg>, s: App, on: str, path: str) {
+    let sure = s.armed == on
+    let msg: Msg = if sure { .Act { method: "DELETE", path: path.clone(), on: on.clone() } } else { .Arm { on: on.clone() } }
+    act(mut v, s, if sure { "Confirm" } else { "Remove" }, if sure { .Danger } else { .Secondary }, s.busy(on), move msg)
+}
+
+fn act(mut v: ui.View<Msg>, s: App, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, label, label, ui.kit.ButtonStyle { kind, disabled, size: .Sm }, theme(s), move msg)
+}
+
+fn containers(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    section(mut v, t, "containers", "Containers", { mut _v => {} }) { mut v =>
+        if s.containers.is_empty() { empty(mut v, t, "No containers yet. Run one to see it here."); return }
+        titles(mut v, t, ["Name", "Image", "Status", "Ports", "CPU", "Memory"], CONTAINER_COLS)
+        for c in s.containers {
+            let on = c.state == "running"
+            let busy = s.busy(c.id)
+            let name = if c.names.is_empty() { "" } else { c.names[0].replace("/", "") }
+            let (cpu, mem) = ("–", "–")
+            if on && c.usage is .Some(u) {
+                mem = size(u.mem)
+                if u.tenths is .Some(n) { cpu = "${n / 10}.${n % 10}%" }
+            }
+            let good = ui.Color.from_rgb(if s.dark { 0x6fcf92 } else { 0x18713b }, 1.0)
+            line(mut v, t, c.id, 44.0) { mut v =>
+                cell(mut v, "name", name, CONTAINER_COLS[0], t.text, ui.FACE_SEMIBOLD)
+                cell(mut v, "image", c.image, CONTAINER_COLS[1], t.text, ui.FACE_REGULAR)
+                cell(mut v, "status", if busy { "Working…" } else { c.status }, CONTAINER_COLS[2], if on { good } else { t.muted }, ui.FACE_REGULAR)
+                cell(mut v, "ports", ports(c), CONTAINER_COLS[3], t.text, ui.FACE_REGULAR)
+                cell(mut v, "cpu", cpu, CONTAINER_COLS[4], t.text, ui.FACE_REGULAR)
+                cell(mut v, "mem", mem, CONTAINER_COLS[5], t.text, ui.FACE_REGULAR)
+                v.row("actions", ui.Box { w: CONTAINER_COLS[6], gap: 6.0, justify: .End }) { mut v =>
+                    act(mut v, s, "Logs", .Secondary, false, .ShowLogs { id: c.id.clone(), name: name.clone() })
+                    if on {
+                        act(mut v, s, "Restart", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/restart?t=5", on: c.id.clone() })
+                        act(mut v, s, "Stop", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/stop?t=5", on: c.id.clone() })
+                    } else {
+                        act(mut v, s, "Start", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/start", on: c.id.clone() })
+                        remove(mut v, s, c.id, "/containers/${c.id}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Published ports. Docker lists a port once for IPv4 and once for IPv6.
+fn ports(c: Container) -> str {
+    let out: Vec<str> = []
+    for p in c.ports {
+        let text = "${p.public_port} → ${p.private_port}"
+        if p.public_port != 0 && !out.contains(text) { out.push(text) }
+    }
+    if out.is_empty() { "–" } else { std.text.join(out, ", ") }
+}
+
+fn images(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    section(mut v, t, "images", "Images", { mut v =>
+        v.field("pull", "Image to pull, such as nginx:alpine", s.pull, ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(32.0), style: input(mut v, t, s.pull) }) { move text => .TypePull { text } }
+        v.on_key(.Enter, ui.Mods {}, .PullImage)
+        button(mut v, s, "go", "Pull", .Secondary, s.pulling(), .PullImage)
+    }) { mut v =>
+        if s.images.is_empty() { empty(mut v, t, "No images yet. Pull one, or build one with docker build."); return }
+        titles(mut v, t, ["Image", "ID", "Created", "Size"], IMAGE_COLS)
+        for i in s.images {
+            let tags = i.repo_tags.clone() ?? []
+            let name = if tags.is_empty() { "Untagged" } else { tags[0] }
+            let on = if tags.is_empty() { i.id } else { tags[0] }
+            line(mut v, t, i.id, 44.0) { mut v =>
+                cell(mut v, "name", name, IMAGE_COLS[0], t.text, ui.FACE_SEMIBOLD)
+                cell(mut v, "id", i.id.replace("sha256:", "")[0..12], IMAGE_COLS[1], t.muted, ui.FACE_REGULAR)
+                cell(mut v, "created", if i.created <= 0 { "–" } else { std.time.format_date(std.time.civil_from_days(i.created / 86400)) }, IMAGE_COLS[2], t.text, ui.FACE_REGULAR)
+                cell(mut v, "size", size(i.size), IMAGE_COLS[3], t.text, ui.FACE_REGULAR)
+                v.row("actions", ui.Box { w: IMAGE_COLS[4], gap: 6.0, justify: .End }) { mut v =>
+                    act(mut v, s, "Run", .Secondary, false, .OpenForm { image: on.clone() })
+                    remove(mut v, s, on, "/images/$on")
+                }
+            }
+        }
+    }
+}
+
+/// An empty field shows its label in the color of its text, so that color is a lighter one.
+fn input(mut v: ui.View<Msg>, t: ui.Theme, value: str) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(t.bg), color: .Some(if value == "" { t.subtle } else { t.text }), caret_ink: .Some(t.text), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) })
+}
+
+/// The end of the log, or the part the wheel moved to. A long line takes several rows.
+fn logs(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    section(mut v, t, "logs", "Logs of ${s.logs_name}", { mut v => button(mut v, s, "close", "Close", .Secondary, false, .HideLogs) }) { mut v =>
+        let wide = std.num.max<f32>((v.width() - 72.0) / v.measure_text("0", LOG_FONT), 20.0).to_u64()
+        let rows: Vec<str> = []
+        let part = plain(s.log_part.view_of())
+        if part != "" && s.log_up == 0 { wrap(part, wide, mut rows) }
+        let at = s.log.len() - std.num.min<u64>(s.log_up, s.log.len())
+        while at > 0 && rows.len() < LOG_ROWS { at -= 1; wrap(s.log[at], wide, mut rows) }
+        if rows.is_empty() { rows.push("This container has not printed anything.") }
+        let back = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(16.0, 10.0), clip_children: true })
+        let mono = v.style(ui.Style { color: .Some(t.text), font: LOG_FONT })
+        v.col("text", ui.Box { h: .Fixed(LOG_ROWS.to_f32() * LOG_LINE + 20.0), style: back }) { mut v =>
+            for i in 0..std.num.min<u64>(rows.len(), LOG_ROWS) {
+                v.text_box("${i}", rows[std.num.min<u64>(rows.len(), LOG_ROWS) - 1 - i], .Fill, .Fixed(LOG_LINE), mono)
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Wheel { dy, .. } => .Send(.ScrollLogs { lines: (-dy / 6.0).round().to_i64() })
+            _ => .Pass
+        } }
+    }
+}
+
+/// Adds `text` to `rows` in pieces of `wide` characters, the last piece first.
+fn wrap(text: str, wide: u64, mut rows: Vec<str>) {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if n == wide { parts.push(text[from..i].clone()); from = i; n = 0 }
+        n += 1
+    }
+    parts.push(text[from..text.len()].clone())
+    parts.reverse()
+    rows.append_move(move parts)
+}
+
+fn form(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "form", s.form_open, "Run a container", theme(s), Msg.CloseForm) { mut v => fields(s, t, mut v) }
+}
+
+fn fields(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let busy = s.running()
+    for i in 0..LABELS.len() {
+        v.col(LABELS[i], ui.Box { gap: 4.0 }) { mut v =>
+            v.text("label", LABELS[i], ink(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+            v.field("value", HINTS[i], s.form[i], ui.FieldSpec { style: input(mut v, t, s.form[i]) }) { move text => .Type { field: i, text } }
+            v.on_key(.Enter, ui.Mods {}, .Run)
+        }
+    }
+    if s.form_note != "" { ui.kit.callout(mut v, "note", if busy { .Info } else { .Danger }, "", s.form_note, theme(s)) }
+    v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+        button(mut v, s, "cancel", "Cancel", .Secondary, false, .CloseForm)
+        button(mut v, s, "run", if busy { "Working…" } else { "Run" }, .Primary, busy, .Run)
+    }
+}
+
+fn empty(mut v: ui.View<Msg>, t: ui.Theme, text: str) {
+    line(mut v, t, "empty", 64.0) { mut v => v.text("text", text, ink(mut v, t.muted, 13.0, ui.FACE_REGULAR)) }
+}

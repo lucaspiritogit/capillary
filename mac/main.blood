@@ -1,0 +1,314 @@
+/// The window's state, and what changes it: a click, a timer or an answer from Docker.
+/// Nothing here waits for Docker. The window's own loop reports when a socket has data to read.
+namespace dashboard
+
+const DOWN: str = "Capillary is not running. Start it with: capillary"
+const REFRESH: u64 = 2
+const KEEP_LINES: u64 = 4000
+
+/// What a request is for, which decides what happens with its answer.
+enum Job {
+    Containers
+    Images
+    Stats { id: str }
+    /// Anything that only needs to succeed. `on` is the container or image it changes.
+    Act { on: str }
+    Logs
+    /// Pulls an image, and then creates the container in the form if `run`.
+    Pull { run: bool }
+    Create { pulled: bool }
+    Start
+}
+
+/// A request on its way: `wire` is what came through the socket, `buf` the part of the body not used yet.
+struct Call {
+    fd: i32
+    job: Job
+    wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    status: u64 = 0
+    chunked: bool = false
+}
+
+enum Msg {
+    Tick
+    Focus
+    /// Socket `fd` has data, or was closed.
+    Ready { fd: i32 }
+    Act { method: str, path: str, on: str }
+    /// The first press on Remove. The button then says Confirm for a few seconds.
+    Arm { on: str }
+    Disarm { on: str }
+    ShowLogs { id: str, name: str }
+    HideLogs
+    ScrollLogs { lines: i64 }
+    PullImage
+    TypePull { text: str }
+    OpenForm { image: str }
+    CloseForm
+    Type { field: u64, text: str }
+    Run
+    Dismiss
+}
+
+struct App {
+    sock: str
+    dark: bool = true
+    containers: Vec<Container> = []
+    images: Vec<Image> = []
+    calls: Vec<Call> = []
+    /// Sockets to close once the window's loop has stopped watching them.
+    done: Vec<i32> = []
+    loaded: bool = false
+    /// Why the last refresh failed, and the last message for the user.
+    trouble: str = ""
+    note: str = ""
+    armed: str = ""
+    logs_of: str = ""
+    logs_name: str = ""
+    raw: bool = false
+    log: Vec<str> = []
+    log_part: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many lines the log is scrolled up from its end.
+    log_up: u64 = 0
+    pull: str = ""
+    form_open: bool = false
+    form: Vec<str> = []
+    form_note: str = ""
+}
+
+fn App.busy(s: App, on: str) -> bool {
+    for c in s.calls { if c.job is .Act { on: o } && o == on { return true } }
+    false
+}
+
+/// Whether a request of the form is on its way.
+fn App.running(s: App) -> bool {
+    for c in s.calls { if c.job is .Create { .. } | .Start | .Pull { run: true } { return true } }
+    false
+}
+
+fn App.pulling(s: App) -> bool {
+    for c in s.calls { if c.job is .Pull { .. } { return true } }
+    false
+}
+
+fn send(mut s: App, method: str, path: str, body: str, move job: Job) needs { std.sys.Unix, std.sys.Net } {
+    match (try ask(s.sock, method, path, body)) {
+        .Ok(fd) => s.calls.push(Call { fd, job: move job })
+        .Err(_) => failed(mut s, job, DOWN)
+    }
+}
+
+/// Shows an error where it belongs: in the form, or at the top of the window.
+fn failed(mut s: App, job: Job, text: str) {
+    match job {
+        .Containers | .Images => s.trouble = text.clone()
+        .Create { .. } | .Start | .Pull { run: true } => s.form_note = text.clone()
+        .Stats { .. } => {}
+        _ => s.note = text.clone()
+    }
+}
+
+fn refresh(mut s: App) needs { std.sys.Unix, std.sys.Net } {
+    for c in s.calls { if c.job is .Containers | .Images | .Stats { .. } { return } }
+    send(mut s, "GET", "/containers/json?all=1", "", .Containers)
+    if s.trouble != DOWN { send(mut s, "GET", "/images/json", "", .Images) }
+}
+
+fn create(mut s: App, pulled: bool) needs { std.sys.Unix, std.sys.Net } {
+    let body = try { new_container(s.form[0].trim(), s.form[2], s.form[3], s.form[4])? } catch { _ => {
+        s.form_note = "Ports must be pairs such as 8080:80"
+        return
+    } }
+    let path = "/containers/create?name="
+    std.url.encode_component(mut path, s.form[1].trim())
+    send(mut s, "POST", path, body, .Create { pulled })
+}
+
+/// Reads what has arrived for one request. An answer is used when it is complete,
+/// except for logs and pulls, which are shown line by line.
+fn ready(mut s: App, fd: i32) needs { std.sys.Unix, std.sys.Net } {
+    let .Some(i) = s.calls.find_index({ c => c.fd == fd }) else { return }
+    let .Ok(c) = (try s.calls.remove(i)) else { return }
+    let open = receive(fd, mut c.wire)
+    if c.status == 0 {
+        if take_head(mut c.wire) is .Some(head) {
+            c.status = status_of(head)
+            c.chunked = head.contains("Transfer-Encoding: chunked")
+            if c.job is .Logs { s.raw = head.contains("docker.raw-stream") }
+        }
+    }
+    if c.chunked { unchunk(mut c.wire, mut c.buf) } else if c.status != 0 {
+        c.buf.push_bytes(c.wire.view_of())
+        c.wire.clear()
+    }
+    let error = ""
+    if c.status == 200 && c.job is .Logs { log_more(mut s, mut c.buf) }
+    if c.status == 200 && c.job is .Pull { run } {
+        let lines: Vec<str> = []
+        take_lines(mut c.buf, mut lines)
+        for l in lines {
+            let p = std.json.decode<Progress>(l) ?? Progress {}
+            if p.error != "" { error = p.error.clone() }
+            let step = "${p.id} ${p.status}"
+            if run { s.form_note = step.trim() } else { s.note = step.trim() }
+        }
+    }
+    if open && error == "" { s.calls.push(move c); return }
+    s.done.push(fd)
+    let body = std.text.from_utf8_lossy(c.buf.view_of())
+    if error != "" { failed(mut s, c.job, error) }
+    else if c.status == 0 { failed(mut s, c.job, "Docker closed the connection without an answer") }
+    else if c.status == 404 && c.job is .Create { pulled: false } {
+        let path = pull_path(s.form[0].trim())
+        send(mut s, "POST", path, "", .Pull { run: true })
+    }
+    else if c.status >= 400 { failed(mut s, c.job, failure(c.status, body)) }
+    else { finished(mut s, c.job, body) }
+}
+
+/// Adds log output to the lines on screen. If the user has scrolled up, the view stays where it is.
+fn log_more(mut s: App, mut buf: std.bytes.Bytes) {
+    if s.raw {
+        s.log_part.push_bytes(buf.view_of())
+        buf.clear()
+    } else { unframe(mut buf, mut s.log_part) }
+    let had = s.log.len()
+    take_lines(mut s.log_part, mut s.log)
+    if s.log_up > 0 { s.log_up += s.log.len() - had }
+    if s.log.len() > KEEP_LINES { s.log = s.log.slice(s.log.len() - KEEP_LINES, s.log.len()) }
+}
+
+/// A request that worked.
+fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net } {
+    match job {
+        .Containers => {
+            let .Ok(list) = (try std.json.decode<Vec<Container>>(body)) else { failed(mut s, job, "Docker sent a list of containers that cannot be read"); return }
+            for c in mut list {
+                if c.state != "running" { continue }
+                for old in s.containers { if old.id == c.id { c.usage = old.usage } }
+                send(mut s, "GET", "/containers/${c.id}/stats?stream=false&one-shot=true", "", .Stats { id: c.id.clone() })
+            }
+            // Docker lists the newest first. Running ones go before the others.
+            s.containers = list.filter({ c => c.state == "running" })
+            s.containers.append_move(list.filter({ c => c.state != "running" }))
+            s.loaded = true
+            s.trouble = ""
+        }
+        .Images => {
+            let .Ok(list) = (try std.json.decode<Vec<Image>>(body)) else { failed(mut s, job, "Docker sent a list of images that cannot be read"); return }
+            s.images = move list
+        }
+        .Stats { id } => {
+            for c in mut s.containers {
+                // A container that has just stopped has no numbers.
+                if c.id == id { c.usage = (try usage(std.bytes.of_str(body), c.usage)).ok() }
+            }
+        }
+        .Act { on } => {
+            s.note = ""
+            refresh(mut s)
+        }
+        .Pull { run } => {
+            if run { s.form_note = ""; create(mut s, true) } else { s.note = ""; s.pull = ""; refresh(mut s) }
+        }
+        .Create { .. } => {
+            let id = std.json.Cursor.new(std.bytes.of_str(body)).str_or("Id", "") ?? ""
+            send(mut s, "POST", "/containers/$id/start", "", .Start)
+        }
+        .Start => {
+            s.form_open = false
+            refresh(mut s)
+        }
+        .Logs => {}
+    }
+}
+
+fn hide_logs(mut s: App) {
+    for c in s.calls { if c.job is .Logs { s.done.push(c.fd) } }
+    s.calls.retain({ c => !(c.job is .Logs) })
+    s.logs_of = ""
+    s.log.clear()
+    s.log_part.clear()
+    s.log_up = 0
+}
+
+fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+    match move msg {
+        .Tick => refresh(mut s)
+        .Focus => s.dark = system_is_dark()
+        .Ready { fd } => ready(mut s, fd)
+        .Act { method, path, on } => {
+            s.armed = ""
+            if method == "DELETE" && on == s.logs_of { hide_logs(mut s) }
+            send(mut s, method, path, "", .Act { on })
+        }
+        .Arm { on } => {
+            s.armed = on.clone()
+            cmds.after(std.time.seconds(6), .Disarm { on })
+        }
+        .Disarm { on } => if s.armed == on { s.armed = "" }
+        .ShowLogs { id, name } => {
+            hide_logs(mut s)
+            send(mut s, "GET", "/containers/$id/logs?stdout=1&stderr=1&follow=1&tail=1000", "", .Logs)
+            s.logs_of = id
+            s.logs_name = name
+        }
+        .HideLogs => hide_logs(mut s)
+        .ScrollLogs { lines } => s.log_up = std.num.clamp<i64>(s.log_up.to_i64() + lines, 0, s.log.len().to_i64()).to_u64()
+        .TypePull { text } => s.pull = text
+        .PullImage => if s.pull.trim() != "" && !s.pulling() { send(mut s, "POST", pull_path(s.pull.trim()), "", .Pull { run: false }) }
+        .OpenForm { image } => {
+            s.form = [image, "", "", "", ""]
+            s.form_note = ""
+            s.form_open = true
+        }
+        .CloseForm => s.form_open = false
+        .Type { field, text } => s.form[field] = text
+        .Run => {
+            s.form_note = ""
+            if s.form[0].trim() == "" { s.form_note = "Type the name of an image" } else if !s.running() { create(mut s, false) }
+        }
+        .Dismiss => s.note = ""
+    }
+}
+
+/// The key exists only while the system is dark.
+fn system_is_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    for a in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut cmd, a) }
+    let found: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    found.is_some()
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sock = std.os.env("CAPILLARY_SOCK") ?? "${std.os.env("HOME") ?? ""}/.capillary/capillary.sock"
+        let s = App { sock, dark: system_is_dark() }
+        refresh(mut s)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let closing: Vec<i32> = []
+        while r.next(
+            mut s,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, "Capillary", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(960.0, 480.0)) }
+                    theme: theme(s), capacity: 4096
+                })
+                sh.on_change { _ => .Focus }
+                sh.every("refresh", std.time.seconds(REFRESH.to_i64()), .Tick)
+                for c in s.calls { sh.fd(c.fd, .Ready { fd: c.fd }) }
+            },
+            { _w, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+        ) {
+            // The loop stops watching a socket one turn after `done` gets it. Closing it earlier
+            // would let a new socket take its number while the old one is still being watched.
+            for fd in closing { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+            closing = std.mem.take(mut s.done)
+        }
+        0
+    }
+}

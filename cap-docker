@@ -1,5 +1,8 @@
 #!/bin/sh
-# The normal Docker CLI, pointed at Capillary. Uses sudo when this user cannot reach the engine.
+# The normal Docker CLI, pointed at Capillary. On Linux, uses sudo when this user cannot reach the engine.
+if [ "$(uname)" = Darwin ]; then
+    exec docker -H "unix://$HOME/.capillary/capillary.sock" "$@"
+fi
 sock=unix:///run/capillary.sock
 if [ -w /run/capillary.sock ]; then
     exec env DOCKER_BUILDKIT=0 docker -H "$sock" "$@"

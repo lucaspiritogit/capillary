@@ -2,9 +2,9 @@
 /// Each connection gets its own short-lived process, so a crash there cannot stop the engine.
 namespace capillary
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { C, std.os.Libc, std.sys.SystemFs } {
-        try { daemon()?; 0 } catch {
+        try { if std.os.target() is .MacOs { mac_daemon()? } else { daemon()? }; 0 } catch {
             Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
         }
     }

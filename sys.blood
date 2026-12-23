@@ -29,6 +29,7 @@ pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } 
 @repr(C) pub struct IfFlags { name: [u8; 16], flags: i16, pad: [u8; 22] }
 
 pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
 pub const POLLGONE: i16 = 24
 pub const O_RDONLY: i32 = 0
 pub const O_WRONLY: i32 = 1
@@ -57,6 +58,7 @@ pub shareable extern service C {
     fn poll(mut fds: PollSet, n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn poll_all(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn signalfd(fd: i32, mask: Sigs, flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
     fn sigprocmask(how: i32, mask: Sigs, old: u64) -> i32 fails { std.os.Errno } = "sigprocmask"
@@ -97,6 +99,7 @@ pub shareable extern service C {
     fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
     fn ptsname(fd: i32, mut buf: [u8]) -> i32 = "ptsname_r"
     fn getpid() -> i32 = "getpid"
+    fn pidpath(pid: i32, mut buf: [u8]) -> i32 = "proc_pidpath"
     fn open_tree(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn move_mount(nr: i64, ...from: i64, @ptr from_path: [u8], to: i64, @ptr to_path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn utimens(dir: i32, @ptr path: [u8], times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"

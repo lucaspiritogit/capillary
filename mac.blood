@@ -1,0 +1,118 @@
+/// macOS has no containers of its own, so here the daemon passes every connection on to dockerd.
+namespace capillary
+
+pub fn mac_daemon() -> () needs { C, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] != "--dashboard" || args.len() > 2 { fail fault(400, "usage: capillary [--dashboard off]") }
+    if args.len() > 0 && (args.len() == 1 || args[1] != "off") { fail fault(400, "on macOS the dashboard is a window without a port: only --dashboard off is supported") }
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { fail fault(500, "HOME is not set") }
+    let root = "${home}/.capillary"
+    let sock = "${root}/capillary.sock"
+    let host = std.os.env("DOCKER_HOST") ?? "unix:///var/run/docker.sock"
+    if !host.starts_with("unix://") { fail fault(400, "DOCKER_HOST is ${host}, but only a unix:// address works here") }
+    let docker = sub(host, 7, host.len())
+
+    let _ = (try C.mkdir(z(root), 448)).ok()
+    let _ = must(try C.chmod(z(root), 448), "protect ${root}")?
+    if (try std.os.unix_connect(sock)) is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        fail fault(500, "already running on ${sock}")
+    }
+    let probe = try { std.os.unix_connect(docker)? } catch { std.os.Errno { code } => fail fault(500, "cannot reach Docker at ${docker}, errno ${code}: start Docker, then run capillary again") }
+    std.os.close_quiet(move probe)
+    let _ = (try C.unlink(z(sock))).ok()
+    let old = C.umask(127)
+    let door = try { std.os.into_raw(std.os.unix_listen(sock, 128)?) } catch { std.os.Errno { code } => fail fault(500, "cannot listen on ${sock}, errno ${code}") }
+    let _ = C.umask(old)
+    let _ = C.signal(13, 1)
+    // With SIGCHLD ignored, the system reaps finished children by itself.
+    let _ = C.signal(std.os.SIGCHLD, 1)
+    std.sys.Stdio.eprintln("capillary is listening on ${sock}")
+    if args.is_empty() { open_window() }
+
+    while true {
+        let conn = C.accept(door, 0, 0) ?? -1
+        if conn < 0 { continue }
+        if (C.fork() ?? -1) == 0 {
+            let _ = C.close(door)
+            pass_on(conn, docker)
+            C.exit_now(0)
+        }
+        let _ = C.close(conn)
+    }
+}
+
+/// Starts the dashboard, a program of its own that is installed next to this one.
+fn open_window() needs { C, std.sys.Env, std.sys.Stdio } {
+    if (C.fork() ?? -1) != 0 { return }
+    let buf: [u8; 4096] = [0; 4096]
+    let n = C.pidpath(C.getpid(), mut buf)
+    let me = std.text.from_utf8_lossy(buf[0..std.num.max<i32>(n, 0).to_u64()])
+    let path = "${sub(me, 0, me.rfind("/") ?? 0)}/capillary-dashboard"
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars() { env.push("${e.0}=${e.1}") }
+    let _ = C.signal(13, 0)
+    let _ = C.signal(std.os.SIGCHLD, 0)
+    // The listening socket closes by itself here, because it is opened close-on-exec.
+    let code = exec(path, [path.clone()], env)
+    std.sys.Stdio.eprintln("The dashboard is off because ${path} could not be started, errno ${code}.")
+    C.exit_now(0)
+}
+
+/// Serves one connection: a byte pipe to dockerd, or an error answer if dockerd is gone.
+fn pass_on(conn: i32, docker: str) needs { C, std.os.Libc } {
+    let up = try { std.os.into_raw(std.os.unix_connect(docker)?) } catch { std.os.Errno { .. } => -1 }
+    if up >= 0 { relay(conn, up); return }
+    let carry = std.bytes.Bytes.new()
+    let .Some(r) = read_req(conn, mut carry) else { return }
+    // An answer to HEAD may not have a body, so the CLI gets the message from its next request.
+    if r.method == "HEAD" { return }
+    let _ = (try send(conn, 503, "application/json", "{\"message\":\"cannot reach Docker at ${docker}: is it still running?\"}")).ok()
+}
+
+/// Copies bytes until both sides have finished. Each direction waits either for data or for room
+/// to write what it holds, so a full one never blocks the other.
+fn relay(conn: i32, up: i32) needs { C, std.os.Libc } {
+    let ends: [i32; 2] = [conn, up]
+    let wait: [PollFd; 2] = [pollfd(conn), pollfd(up)]
+    let held: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let buf: [u8; 65536] = [0; 65536]
+    for fd in ends { let _ = (try std.os.fcntl_nonblocking(fd, true)).ok() }
+    while wait[0].fd >= 0 || wait[1].fd >= 0 {
+        let ms: i32 = if wait[0].fd < 0 { 1000 } else { -1 }
+        let n = C.poll_all(mut wait, ms) ?? 0
+        if n == 0 && gone(conn) { return }
+        for i in 0..2u64 {
+            if wait[i].revents == 0 { continue }
+            let to = ends[1 - i]
+            if held[i].len() == 0 {
+                let got = C.read(ends[i], mut buf) ?? 0
+                if got > 0 {
+                    held[i].push_bytes(buf[0..got.to_u64()])
+                    wait[i] = PollFd { fd: to, events: POLLOUT, revents: 0 }
+                } else {
+                    let _ = C.shutdown(to, 1)
+                    wait[i].fd = -1
+                }
+                continue
+            }
+            let put = try { C.write(to, held[i].view_of())? } catch { std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { -1 } }
+            if put < 0 {
+                if i == 1 { return }
+                // dockerd takes no more input, but its answer may still be on the way.
+                wait[i].fd = -1
+                continue
+            }
+            held[i].consume(put.to_u64())
+            if held[i].len() == 0 { wait[i] = pollfd(ends[i]) }
+        }
+    }
+}
+
+/// After the client's last byte: whether it left for good, or only finished sending.
+fn gone(conn: i32) -> bool needs { C } {
+    let set: [PollFd; 1] = [PollFd { fd: conn, events: POLLOUT, revents: 0 }]
+    let _ = (try C.poll_all(mut set, 0)).ok()
+    set[0].revents & POLLGONE != 0
+}

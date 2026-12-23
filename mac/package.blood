@@ -1,0 +1,11 @@
+/// The dashboard as a macOS window. It is its own package, so a Linux build never needs `ui`.
+Package {
+    name: "dashboard"
+    version: "0.0.1"
+    entry: "dashboard.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}
