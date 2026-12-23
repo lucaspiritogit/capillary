@@ -1,0 +1,93 @@
+/// `docker stats` and `docker system df`.
+namespace capillary
+
+/// CPU time the whole computer has spent, in hundredths of a second, and its number of processors.
+fn host_cpu() -> (u64, u64) needs { C } {
+    let sum: u64 = 0
+    let cpus: u64 = 0
+    for l in (slurp("/proc/stat") ?? "").lines() {
+        if l.starts_with("cpu ") {
+            let f = l.split(" ")
+            // The first eight numbers. The two after them are already part of these.
+            for i in 2..10u64 { if i < f.len() { sum = sum + (std.num.parse_u64(f[i]) ?? 0) } }
+        } else if l.starts_with("cpu") { cpus = cpus + 1 }
+    }
+    (sum, cpus)
+}
+
+/// The first number in a line such as `MemTotal:  2048 kB`, in bytes.
+fn total_memory() -> u64 needs { C } {
+    for w in (slurp("/proc/meminfo") ?? "").lines()[0].split(" ") { let n = std.num.parse_u64(w) ?? 0; if n > 0 { return n * 1024 } }
+    0
+}
+
+/// Bytes received and sent, as seen from inside the container.
+fn traffic(s: Spec) -> str needs { C } {
+    if bridged(s) {
+        for l in (slurp("/proc/${pid_of(s.id)}/net/dev") ?? "").lines() {
+            if !l.trim().starts_with("eth0:") { continue }
+            let f = [w.clone() for w in l.split(" ") if !w.is_empty()]
+            if f.len() > 9 { return "\"eth0\":{\"rx_bytes\":${f[1]},\"tx_bytes\":${f[9]}}" }
+        }
+    }
+    ""
+}
+
+/// Sends a container's use of the computer once, or every second until it stops or the client leaves.
+fn watch(conn: i32, s: Spec, keep: bool, at_once: bool) needs { C, std.sys.Fs } fails { std.os.Errno } {
+    begin_chunks(conn, "application/json")?
+    let limit = if s.memory > 0 { s.memory } else { total_memory() }
+    let old = "{}"
+    let first = true
+    loop {
+        let (all, _) = measure([s.clone()])
+        let on = all.len() > 0
+        let u = if on { all[0].clone() } else { Usage { id: s.id.clone(), mem: 0, cpu: 0, pids: 0 } }
+        let (host, cpus) = host_cpu()
+        let cpu = "{\"cpu_usage\":{\"total_usage\":${u.cpu * 10000000}},\"system_cpu_usage\":${host * 10000000},\"online_cpus\":${cpus}}"
+        // The CPU share follows from two readings, so the first one alone is not sent.
+        if !first || at_once || !on {
+            chunk(conn, "{\"id\":${q(s.id)},\"name\":${q("/${s.name}")},\"read\":${q(rfc3339(C.time(0)))},\"cpu_stats\":${cpu},\"precpu_stats\":${old},\"memory_stats\":{\"usage\":${u.mem},\"limit\":${if on { limit } else { 0 }}},\"pids_stats\":{\"current\":${u.pids}},\"networks\":{${traffic(s)}}}\n")?
+            if !keep || !on { break }
+        }
+        first = false
+        old = cpu
+        let _ = C.usleep(1000000)
+    }
+    end_chunks(conn)?
+}
+
+/// Real sizes on disk. A layer that several images share counts once in the total.
+fn disk_use(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
+    let images = all_images()
+    let specs = all_specs()
+    let sizes = Map.new<str, u64>()
+    let uses = Map.new<str, u64>()
+    let total: u64 = 0
+    for i in images {
+        for l in i.layers {
+            if !sizes.contains(l) { let n = tree_size("${ROOT}/layers/${l}"); sizes.insert(l.clone(), n); total = total + n }
+            uses.insert(l.clone(), (uses.get(l) ?? 0) + 1)
+        }
+    }
+    let a: Vec<str> = []
+    for i in images {
+        let size: u64 = 0
+        let shared: u64 = 0
+        for l in i.layers { let n = sizes.get(l) ?? 0; size = size + n; if (uses.get(l) ?? 0) > 1 { shared = shared + n } }
+        let by: u64 = 0
+        for s in specs { if s.image_id == i.id { by = by + 1 } }
+        a.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":[],\"Created\":${epoch(i.created)},\"Size\":${size},\"SharedSize\":${shared},\"Containers\":${by},\"ParentId\":\"\",\"Labels\":{}}")
+    }
+    let b: Vec<str> = []
+    for s in specs { let r = row(s); b.push("{\"SizeRw\":${tree_size("${cdir(s.id)}/upper")},${sub(r, 1, r.len())}") }
+    let c: Vec<str> = []
+    for v in all_volumes() { let d = describe(v); c.push("{\"UsageData\":{\"Size\":${tree_size(vdir(v))},\"RefCount\":${users(v).len()}},${sub(d, 1, d.len())}") }
+    let used = used_layers()
+    let e: Vec<str> = []
+    for l in (try std.sys.Fs.list("${ROOT}/layers")).ok() ?? [] {
+        if l.name.ends_with(".built") || used.contains(l.name) { continue }
+        e.push("{\"ID\":${q(l.name)},\"Type\":\"regular\",\"InUse\":false,\"Shared\":false,\"Size\":${tree_size("${ROOT}/layers/${l.name}")},\"CreatedAt\":\"0001-01-01T00:00:00Z\",\"UsageCount\":0}")
+    }
+    send(conn, 200, "application/json", "{\"LayersSize\":${total},\"Images\":[${std.text.join(a, ",")}],\"Containers\":[${std.text.join(b, ",")}],\"Volumes\":[${std.text.join(c, ",")}],\"BuildCache\":[${std.text.join(e, ",")}]}")?
+}

@@ -67,6 +67,10 @@ out=$(for i in $(seq 20); do run $IMG echo $i & done; wait); check "20 at once" 
 check "bad digest name refused" "1" "$(t docker pull "mirror.gcr.io/library/alpine:nope-$$" >/dev/null 2>&1; echo $?)"
 docker image inspect $BIG >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q $BIG >/dev/null
 check "image with large layers" "3.12" "$(run $BIG python -c 'import ssl, sqlite3, sys; print("%d.%d" % sys.version_info[:2])')"
+DEV=${DEV:-mirror.gcr.io/library/oraclelinux:9-slim} # its layer has device files
+docker image inspect $DEV >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q $DEV >/dev/null
+check "image with device files" "9 bash"  "$(echo $(run $DEV sh -c '. /etc/os-release; echo ${VERSION_ID%.*}; rpm -q --qf "%{NAME}" bash'))"
+check "device files left out" "0"         "$(find /var/lib/capillary/layers/*/dev -type b -o -type c -o -type p 2>/dev/null | wc -l)"
 # Networking
 n() { t docker run --rm "$@"; }
 code() { curl -s --noproxy '*' -m $((5*SLOW)) -o /dev/null -w '%{http_code}' "$@"; }
@@ -84,7 +88,7 @@ docker ps -f health=healthy >/dev/null 2>&1; check "unknown filter refused" 1 $?
 check "images filter"        "$IMG"      "$(docker images --format '{{.Repository}}:{{.Tag}}' $IMG)"
 check "images without match" ""          "$(docker images -q nosuchimage)"
 t docker rm -f e2e-one e2e-two >/dev/null
-for o in --init "--shm-size 128m" "--health-cmd true" "-v /x" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+for o in --init "--shm-size 128m" "--health-cmd true" "-v e2evol:/x:odd" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
 check "own address"          "10.213."   "$(n $IMG hostname -i | grep -o '^10\.213\.')"
 check "none stays offline"   "lo"        "$(run $IMG ls /sys/class/net | xargs)"
 t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/
@@ -181,6 +185,68 @@ t docker rmi "$id" >/dev/null 2>&1; check "remove untagged" "0" $?
 t docker tag capillary-e2e capillary-e2e:two; t docker rmi capillary-e2e >/dev/null
 check "tag"                  "hi there me fallback" "$(run capillary-e2e:two)"
 t docker rmi capillary-e2e:two >/dev/null
+# Volumes
+vols() { docker volume ls -q "$@" | grep -vx e2evol | wc -l; }
+docker volume rm -f e2e-a e2e-b >/dev/null; had=$(vols)
+file 'RUN mkdir -p /data/sub && echo seed > /data/sub/f && chown -R 5:6 /data && chmod 750 /data && ln -s /data /link\nVOLUME ["/data"]'
+b -t capillary-e2e:vol "$d" >/dev/null
+own='echo $(cat /data/sub/f; stat -c "%u:%g %a" /data; stat -c %u:%g /data/sub/f)'
+check "volume create"        "e2e-a k"   "$(docker volume create --label k=v e2e-a) $(docker volume inspect -f '{{range $k, $v := .Labels}}{{$k}}{{end}}' e2e-a)"
+check "new volume is filled" "seed 5:6 750 5:6" "$(run -v e2e-a:/data capillary-e2e:vol sh -c "$own")"
+run -v e2e-a:/data capillary-e2e:vol sh -c 'echo mine > /data/sub/f'
+check "volume is kept"       "mine"      "$(run -v e2e-a:/data capillary-e2e:vol cat /data/sub/f)"
+check "filled through a link" "seed"     "$(run -v e2e-b:/link capillary-e2e:vol cat /link/sub/f)"
+docker volume rm e2e-b >/dev/null
+check "nocopy"               "0"         "$(run -v e2e-b:/data:nocopy capillary-e2e:vol ls /data | wc -l)"
+nap .3; check "--rm takes unnamed volumes" "$((had + 2))" "$(run -v /more capillary-e2e:vol true; nap .3; vols)"
+t docker run -d --name e2e --network none -v e2e-a:/a:ro -v $d:/more/b -v /more capillary-e2e:vol ls /more/b >/dev/null
+check "mounts in inspect"    "volume e2e-a /a false;volume /data true;volume /more true;bind  /more/b true; app" "$(docker inspect -f '{{range .Mounts}}{{.Type}} {{if lt (len .Name) 64}}{{.Name}} {{end}}{{.Destination}} {{.RW}};{{end}}' e2e) $(docker logs e2e | grep -x app)"
+docker volume rm e2e-a >/dev/null 2>&1; check "volume in use is kept" "1 $((had + 4))" "$? $(vols)"
+t docker rm e2e >/dev/null; check "rm keeps volumes" "$((had + 4))" "$(vols)"
+t docker run -d --name e2e --network none -v /more capillary-e2e:vol true >/dev/null; nap .2
+t docker rm -v e2e >/dev/null; check "rm -v takes unnamed ones" "$((had + 4))" "$(vols)"
+check "filter volumes"       "e2e-a"     "$(docker volume ls -q -f label=k=v -f dangling=true)"
+t docker volume prune -f >/dev/null; check "volume prune keeps named ones" "e2e-a e2e-b" "$(echo $(docker volume ls -q -f name=e2e-))"
+docker volume rm e2e-a e2e-b >/dev/null; check "volume rm" "0 1" "$? $(docker volume rm e2e-a >/dev/null 2>&1; echo $?)"
+docker volume create ../x >/dev/null 2>&1; check "bad volume name refused" 1 $?
+t docker rmi capillary-e2e:vol >/dev/null
+# docker cp, first with a container that has not started and then while it runs
+mkdir "$d/cp"; echo in >"$d/cp/f"; ln -s f "$d/cp/l"; chmod 640 "$d/cp/f"; echo evil >"$d/ev"; head -c 5000000 /dev/urandom >"$d/r"
+t docker create --name e2e --network none -v e2evol:/v $IMG sh -c 'ln -s / /up; ln -s /etc /abs; ln -s ../../../../etc /rel; mkfifo /tmp/p; sleep 99' >/dev/null
+for when in created running; do
+  cp_() { t docker cp "$@" 2>/dev/null; }
+  cp_ "$d/cp" e2e:/$when; cp_ "$d/r" e2e:/v/r; cp_ e2e:/v/r "$d/r2"; rm -rf "$d/out"; cp_ e2e:/$when "$d/out"
+  check "cp both ways ($when)" "in 640 f" "$(echo $(cat "$d/out/f"; stat -c %a "$d/out/f"; readlink "$d/out/l"))"
+  check "cp keeps contents ($when)" "same" "$(cmp "$d/r" "$d/r2" && echo same)"
+  check "cp to stdout ($when)" "in"      "$(cp_ e2e:/$when/f - | tar xO)"
+  o=$(t docker cp e2e:/nope "$d/x" 2>&1); check "cp of a missing file ($when)" "1 1" "$? $(echo "$o" | grep -c 'Could not find')"
+  [ $when == created ] && { t docker start e2e >/dev/null; nap .3; }
+done
+check "cp of everything skips /proc" "0 0" "$(cp_ e2e:/ - >"$d/all.tar"; echo $? $(tar tf "$d/all.tar" 2>/dev/null | grep -c '^/*proc/.'))"
+for l in up/etc abs rel; do cp_ "$d/ev" e2e:/$l/e2e-$(basename $l); done
+check "cp follows links inside only" "0 3" "$(ls /etc | grep -c '^e2e-') $(t docker exec e2e ls /etc | grep -c '^e2e-')"
+python3 -I - "$d" <<'P'
+import tarfile, io, sys
+def f(t, n, kind=tarfile.REGTYPE, to=''):
+    i = tarfile.TarInfo(n); i.type = kind; i.linkname = to; i.size = 4 if kind == tarfile.REGTYPE else 0; t.addfile(i, io.BytesIO(b'evil'))
+with tarfile.open(sys.argv[1] + '/evil.tar', 'w') as t: f(t, '../../../../tmp/e2e-1'); f(t, 's', tarfile.SYMTYPE, '/../../../../tmp'); f(t, 's/e2e-2')
+with tarfile.open(sys.argv[1] + '/dev.tar', 'w') as t: f(t, 'dev', tarfile.CHRTYPE)
+P
+cp_ - e2e:/mnt <"$d/evil.tar"
+check "cp archive cannot escape" "0 /mnt/tmp/e2e-1 /tmp/e2e-2" "$(ls /tmp | grep -c '^e2e-') $(echo $(t docker exec e2e ls /mnt/tmp/e2e-1 /tmp/e2e-2))"
+cp_ - e2e:/mnt <"$d/dev.tar"; check "cp refuses device files" "1" $?
+t docker rm -f e2e >/dev/null
+t docker create --name e2e --read-only $IMG true >/dev/null; cp_ "$d/ev" e2e:/x; check "cp respects --read-only" "1" $?
+t docker rm e2e >/dev/null
+# Start and remove a container while a slow client still copies from it, in both orders
+for first in start "rm -f"; do
+  id=$(t docker create --name e2e --network none $IMG sleep 7654); cp_ "$d/r" e2e:/r
+  curl -s -o /dev/null --limit-rate 2M --unix-socket /run/capillary.sock "http://x/containers/e2e/archive?path=/r" & nap .3
+  t docker $first e2e >/dev/null 2>&1 & nap .3
+  if [ "$first" == start ]; then t docker rm -f e2e >/dev/null; else t docker start e2e >/dev/null 2>&1; fi; code=$?; wait
+  check "$first and its opposite during cp" "$([ "$first" == start ] && echo 0 || echo 1) 0 0 0" "$code $(pgrep -fxc 'sleep 7654') $(docker ps -aq | wc -l) $(ls -d /var/lib/capillary/containers/$id 2>/dev/null | wc -l)"
+done
+rm -rf "$d/cp" "$d/out" "$d"/r "$d"/r2 "$d/ev" "$d"/*.tar
 file 'RUN sleep 60';         timeout $((2*SLOW)) docker build "$d" >/dev/null 2>&1; nap .5
 check "cancelled build stops" "0 0"      "$(echo $(docker ps -q | wc -l) $(ls /var/lib/capillary/tmp | wc -l))"
 head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$d/Dockerfile"
@@ -192,6 +258,14 @@ t docker pull -q mirror.gcr.io/library/busybox:latest >/dev/null; t docker rmi m
 check "no leftover files"    "0"         "$(ls /var/lib/capillary/tmp | wc -l)"
 t docker image prune -f >/dev/null 2>&1
 check "clear build cache"    "0 0"       "$(t docker builder prune -af >/dev/null 2>&1; echo $? $(ls /var/lib/capillary/layers/*.built 2>/dev/null | wc -l))"
+
+# Usage
+t docker run -d --name e2e -m 100m $IMG sh -c 'while :; do :; done' >/dev/null
+check "stats"                "busy 100MiB 1" "$(t docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' e2e | awk '{print ($1+0 > 30 ? "busy" : $1), $4, $5}')"
+check "stats keep coming"    "yes"       "$(curl -s -m $((5*SLOW)) --unix-socket /run/capillary.sock http://x/containers/e2e/stats | awk 'END {print (NR > 1 ? "yes" : NR)}')"
+t docker rm -f e2e >/dev/null; t docker create --name e2e -v e2evol:/v $IMG true >/dev/null
+check "system df"            "0/1 1/$(docker volume ls -q | wc -l)" "$(t docker system df --format '{{.Type}} {{.Active}}/{{.TotalCount}}' | awk '/^Containers|^Local/ {print $NF}' | xargs)"
+t docker rm e2e >/dev/null
 
 # Dashboard
 W=http://127.0.0.1:${PORT:-7117}; T="X-Capillary-Token: $(cat /var/lib/capillary/token)"
