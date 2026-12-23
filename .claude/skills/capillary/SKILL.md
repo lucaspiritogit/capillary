@@ -90,7 +90,7 @@ Changed a file? Run `up -d` again, with `--build` if an image has to be built ag
 
 With plain `docker compose` instead of `cap-docker`, run `export DOCKER_BUILDKIT=0` first, or builds can fail with a message that says so. It has no effect in a `.env` file.
 
-A file that uses something from the list at the end is refused, with the name of the option. Tell the user before you change their file. `logging` options such as `max-size` can usually be left out.
+A file that uses something from the list at the end is refused, with the name of the option. Tell the user before you change their file. `logging` options such as `max-size` can usually be left out. One thing is not refused: Compose itself drops `shm_size`, `ulimits`, `platforms`, `cache_from` and `dockerfile_inline` below `build`.
 
 ## Look inside
 
@@ -145,8 +145,8 @@ Never remove containers, images, volumes or networks that you did not create, an
 
 Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
-- **No** registry logins, `push`, `top`, `logs -t`, log options, `--gpus`, `--device`, `--group-add`, `--volumes-from`, `--pid host` or `--ipc host`.
-- **Only** images for this computer's own processor type, and only TCP ports.
+- **No** registry logins, `push`, `top`, `logs -t`, `logs --until`, `ps -s`, log options, `--gpus`, `--device`, `--group-add`, `--volumes-from`, `--pid host` or `--ipc host`.
+- **Only** images for this computer's own processor type, and only TCP ports, without a range of host ports for one container port.
 - **Weaker isolation than Docker.** Don't run images or code you don't trust.
 
 The dashboard link in `/var/log/capillary.log` holds a secret token that gives full control. Don't print it, save it or share it unless the user asks for the link.

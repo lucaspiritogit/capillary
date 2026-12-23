@@ -58,6 +58,7 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         let from = param(r, "fromImage")
         if from.contains("moby/buildkit") { fail fault(501, "capillary has its own builder: run export DOCKER_BUILDKIT=0 first, then the same command again") }
         let name = if tag.is_empty() { from } else if tag.contains(":") { "${from}@${tag}" } else { "${from}:${tag}" }
+        check_platform(param(r, "platform"))?
         begin_chunks(conn, json)?
         progress(conn, "Pulling from ${name}", "")
         let end = try { let i = pull(name, conn)?; "{\"status\":${q("Digest: ${i.digest}")}}\r\n" } catch {
@@ -104,7 +105,10 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         let out: Vec<str> = []
         let want = filters(r)?
         for f in want { if f.0 == "status" { all = true } }
-        for s in all_specs() { if (all || pid_of(s.id) > 0 || restarting(s.id)) && wanted(s, want)? { out.push(row(s)) } }
+        if flag(r, "size") { fail fault(501, "capillary does not support the size of containers yet") }
+        let limit = std.num.parse_u64(param(r, "limit")) ?? 0
+        if limit > 0 { all = true }
+        for s in all_specs() { if (limit == 0 || out.len() < limit) && (all || pid_of(s.id) > 0 || restarting(s.id)) && wanted(s, want)? { out.push(row(s)) } }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "containers" && b == "create" {
         let s = create(param(r, "name"), param(r, "platform"), r.body.view_of())?
@@ -208,11 +212,17 @@ fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
     match c.opt_field(key)? { .Some(v) => v.decode<Vec<str>>()?, .None => [] }
 }
 
+/// There is no emulation, so only this computer's own platform will do. Any 64-bit Arm is `v8`.
+pub fn check_platform(p: str) fails { Fault } {
+    let mine = "linux/${arch()}"
+    if !p.is_empty() && p != mine && !(mine == "linux/arm64" && p == "${mine}/v8") { fail fault(501, "capillary only supports the platform ${mine} here, not ${p}") }
+}
+
 fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
     let c = std.json.Cursor.new(body)
     let image = c.str_or("Image", "")?
     let .Some(i) = load_image(image) else { fail fault(404, "No such image: ${canonical(image)}") }
-    if !platform.is_empty() && platform != "linux/${arch()}" { fail fault(501, "capillary can only run linux/${arch()} images here") }
+    check_platform(platform)?
     refuse(c, " Image Entrypoint Cmd Env Hostname Domainname MacAddress Tty WorkingDir User Labels OpenStdin AttachStdin AttachStdout AttachStderr StdinOnce StopSignal StopTimeout Healthcheck Volumes ExposedPorts HostConfig NetworkingConfig ")?
     let id = new_id()?
     let name = if want.is_empty() { "capillary-${sub(id, 0, 8)}" } else { want.clone() }
@@ -238,7 +248,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     let labels = match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }
 
     let s = Spec {
-        id, name, image: canonical(image), image_id: i.id.clone(), created: C.time(0), layers: i.layers.clone(),
+        id, name, image: canonical(image), image_id: i.id.clone(), created: C.time(0), born: now_ns(), layers: i.layers.clone(),
         argv, env, cwd, user, hostname: host, domainname: c.str_or("Domainname", "")?, labels, tty,
         open_stdin: c.bool_or("OpenStdin", false)?, attach_stdin: c.bool_or("AttachStdin", false)?,
         auto_remove: false, privileged: false, readonly: false, net: "bridge", binds: [], memory: 0, pids: 0, publish: [],
@@ -287,7 +297,9 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
                 if kind == "volume" && from.starts_with("/") { fail fault(400, "a volume mount needs a volume name, not a path: ${from}") }
                 let to = bind(from, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
                 if kind == "bind" && !volume_of(to).is_empty() { fail fault(400, "a bind mount needs an absolute path on the host") }
-                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint ")? }
+                let make = false
+                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint ")?; make = o.bool_or("CreateMountpoint", false)? }
+                if kind == "bind" && !make && !exists(to.src) { fail fault(400, "invalid mount config for type \"bind\": bind source path does not exist: ${to.src}") }
                 if m.opt_field("VolumeOptions")? is .Some(o) {
                     if o.bool_or("NoCopy", false)? { bare.push(to.dst.clone()) }
                     if !o.str_or("Subpath", "")?.is_empty() || o.opt_field("DriverConfig")?.is_some() || o.opt_field("Labels")?.is_some() { fail fault(501, "capillary only supports the mount option volume-nocopy") }
@@ -509,6 +521,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         let ip = address_on(s.id, builtin("bridge").id)
         send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":${state == "paused"},\"Restarting\":${state == "restarting"},\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${if up { 0 } else { exit_of(s.id) ?? 0 }},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}${health_json(s)}},\"RestartCount\":${count_in("${cdir(s.id)}/restarts")},\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"RestartPolicy\":{\"Name\":${q(s.restart)},\"MaximumRetryCount\":${s.tries}},\"Dns\":${list(s.dns)},\"DnsSearch\":${list(s.dns_search)},\"DnsOptions\":${list(s.dns_options)},\"ExtraHosts\":${list(s.hosts)},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":${mounts(s)},\"Config\":{\"Hostname\":${q(s.hostname)},\"Domainname\":${q(s.domainname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}${health_config(s.health, s.stop_signal)}${if s.stop_timeout is .Some(n) { ",\"StopTimeout\":${n}" } else { "" }}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if up { ports_of(s.id) } else { [] })},\"Networks\":${network_rows(s)}}}")?
     } else if r.method == "GET" && what == "logs" {
+        if !param(r, "until").is_empty() { fail fault(501, "capillary does not support logs --until yet") }
         if flag(r, "timestamps") { fail fault(501, "capillary does not support log timestamps yet") }
         let part = log_part(s, param(r, "since"))?
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
@@ -570,10 +583,24 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         if !c.str_or("WorkingDir", "")?.is_empty() { e.cwd = c.str_or("WorkingDir", "")? }
         if !c.str_or("User", "")?.is_empty() { e.user = c.str_or("User", "")? }
         if e.tty && !has(e.env, "TERM=") { e.env.push("TERM=xterm") }
+        // Clients ask for the exit code after the end, so these files stay for a minute.
+        for f in (try std.sys.Fs.list("${ROOT}/execs")).ok() ?? [] {
+            if f.name.ends_with(".exit") { if (try std.sys.Fs.lstat("${ROOT}/execs/${f.name}")) is .Ok(st) { if aged(st) { drop_exec(sub(f.name, 0, f.name.len() - 5)) } } }
+        }
         spit("${ROOT}/execs/${e.id}.json", std.json.encode<Exec>(e))?
         send(conn, 201, json, "{\"Id\":${q(e.id)}}")?
     } else { fail fault(501, "capillary does not support ${r.method} ${what} yet") }
     false
+}
+
+fn drop_exec(id: str) needs { C } { for end in ["json", "exit", "pid"] { let _ = (try C.unlink(z("${ROOT}/execs/${id}.${end}"))).ok() } }
+
+/// Forgets every exec call of a container that is gone, because their files hold its environment.
+pub fn drop_execs(container: str) needs { C, std.sys.Fs } {
+    for f in (try std.sys.Fs.list("${ROOT}/execs")).ok() ?? [] {
+        if !f.name.ends_with(".json") { continue }
+        if (try std.json.decode<Exec>(slurp("${ROOT}/execs/${f.name}") ?? "")) is .Ok(e) { if e.container == container { drop_exec(e.id) } }
+    }
 }
 
 fn signal_number(name: str) -> i32 fails { Fault } {

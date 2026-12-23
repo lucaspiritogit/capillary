@@ -92,6 +92,7 @@ cap-docker compose down        # volumes stay, unless you add -v
 - **Commands:** `up` with and without `-d`, `ps`, `logs`, `exec`, `run`, `build`, `stop`, `start`, `restart`, `pause`, `kill`, `cp` and `down`, also with `--scale`, `--profile` and several projects at once. A second `up` only replaces the services that changed.
 - **Services:** `build`, `depends_on` with all its conditions, health checks, restart policies, `env_file`, `configs` and `secrets` from files, networks, volumes, `tmpfs`, `init`, `ulimits`, `shm_size`, `sysctls`, `cap_add`, `cap_drop`, `extra_hosts`, `post_start`, and limits for processors, memory and processes.
 - **Refused by name:** what is on [the list below](#what-is-missing). In public files, the usual ones are `logging` options such as `max-size`, and `RUN --mount` or heredocs in a Dockerfile.
+- **Dropped by Compose:** with this kind of builder, Compose ignores `shm_size`, `ulimits`, `platforms`, `cache_from` and `dockerfile_inline` below `build`. Capillary never sees them, so it cannot refuse them. With `dockerfile_inline`, Compose builds the `Dockerfile` in the folder instead.
 
 **If you have the buildx plugin,** Compose builds with BuildKit unless `DOCKER_BUILDKIT=0` is set. `cap-docker` sets it. With plain `docker compose`, run `export DOCKER_BUILDKIT=0` first. It has no effect in the project's `.env` file. Without buildx you need no setting: Compose prints a warning and uses Capillary's builder.
 
@@ -258,10 +259,11 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 
 ## What is missing
 
-- **UDP or IPv6 ports, IPv6 networks, and network drivers other than bridge.**
+- **UDP or IPv6 ports, a range of host ports for one container port, IPv6 networks, and network drivers other than bridge.**
 - **Registry logins and `push`.**
 - **Log options and drivers, and times in logs.** Logs are plain files that containers write to directly, so they are not rotated.
 - **`docker top`, devices, `--gpus`, `--group-add`, `--volumes-from`,** and sharing the process, IPC, host name or user namespace of the host or of another container.
+- **Build options** for limits, extra hosts, security or a cache from another image, and the size of containers in `docker ps -s`.
 - **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
 - **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
 - **On macOS:** Intel processors, and ports that other computers can reach.
@@ -284,7 +286,8 @@ Known problems:
 
 ```sh
 sudo ./tests/e2e.sh     # Linux, with the daemon running
+sudo ./tests/restart.sh # Linux, with the daemon running. Restarts it, which stops all containers
 ./tests/mac.sh          # macOS, after vm/package.sh app. Starts its own virtual machine
 ```
 
-Both include Compose, with a Postgres, Redis and web app stack, if its plugin is installed, on Linux for root. Otherwise they say that they skip it. On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
+`e2e.sh` and `mac.sh` include Compose, with a Postgres, Redis and web app stack, if its plugin is installed, on Linux for root. Otherwise they say that they skip it. On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.

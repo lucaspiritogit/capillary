@@ -65,6 +65,7 @@ nap 0.3
 check "ps"                "e2e"       "$(docker ps --format '{{.Names}}' | grep -x e2e)"
 check "logs"              "one two"   "$(docker logs e2e | xargs)"
 check "logs --tail"       "two"       "$(docker logs --tail 1 e2e)"
+check "logs --until refused" "1"      "$(docker logs --until 2020-01-01T00:00:00Z e2e 2>&1 | grep -c 'does not support logs --until')"
 check "exec"              "in 1"      "$(t docker exec e2e sh -c 'echo in $(cat /proc/1/comm | wc -l)')"
 t docker exec e2e sh -c 'exit 5'; check "exec exit code" 5 $?
 t docker exec -d e2e sh -c 'head -c 200000 /dev/zero; echo done > /d'; nap .2; check "exec -d" "done" "$(t docker exec e2e cat /d)"
@@ -73,7 +74,10 @@ check "exec cannot mount" "denied"    "$(t docker exec e2e sh -c 'mount -t tmpfs
 s=$(date +%s); t docker stop e2e >/dev/null; check "stop is quick" "1" "$(( $(date +%s)-s < (SLOW > 1 ? 9 : 3) ))"
 check "ps shows exit"     "exited 0"  "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' e2e)"
 t docker start e2e >/dev/null; check "start again" "running" "$(docker inspect -f '{{.State.Status}}' e2e)"
+left() { ls /var/lib/capillary/execs | wc -l; }
+had=$(left); touch -d '2 minutes ago' /var/lib/capillary/execs/*.exit; t docker exec -e A=secret e2e true; check "old exec files go" "1 1" "$((had > 2)) $(($(left) <= 3))"
 t docker rm -f e2e >/dev/null; check "rm" "" "$(docker ps -a --format '{{.Names}}' | grep -x e2e)"
+check "rm takes the exec files" "0"   "$(grep -ls secret /var/lib/capillary/execs/* | wc -l)"
 
 out=$(for i in $(seq 20); do run $IMG echo $i & done; wait); check "20 at once" "210" "$(echo "$out" | awk '{s+=$1} END {print s}')"
 check "bad digest name refused" "1" "$(t docker pull "mirror.gcr.io/library/alpine:nope-$$" >/dev/null 2>&1; echo $?)"
@@ -98,10 +102,13 @@ check "filter by status"     "e2e-two"   "$(names -f status=exited)"
 check "filter by image"      "e2e-one e2e-two" "$(names -f ancestor=$IMG)"
 check "filter by missing network" "0"    "$(docker ps -q -f network=nosuchnet | wc -l; [ ${PIPESTATUS[0]} == 0 ] || echo failed)"
 docker ps -f before=e2e-one >/dev/null 2>&1; check "unknown filter refused" 1 $?
+check "ps -n and -l"         "2 e2e-two" "$(docker ps -q -n 2 | wc -l) $(docker ps -l --format '{{.Names}}')"
 check "images filter"        "$IMG"      "$(docker images --format '{{.Repository}}:{{.Tag}}' $IMG)"
 check "images without match" ""          "$(docker images -q nosuchimage)"
 t docker rm -f e2e-one e2e-two >/dev/null
-for o in "-v e2evol:/x:odd" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+for o in "-v e2evol:/x:odd" "--platform linux/s390x" "--mount type=bind,src=$d/none,dst=/x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+check "missing folder is not made" "1"   "$([ -e "$d/none" ]; echo $?)"
+[ "$(uname -m)" != aarch64 ] || check "platform with v8" "ok" "$(run --platform linux/arm64/v8 $IMG echo ok)"
 check "own address"          "10.213."   "$(n $IMG hostname -i | grep -o '^10\.213\.')"
 check "none stays offline"   "lo"        "$(run $IMG ls /sys/class/net | xargs)"
 t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/
@@ -338,6 +345,9 @@ check "links cannot reach the host" "$(run $IMG sh -c 'wc -l < /etc/passwd')" "$
 file 'COPY secret /';        check "dockerignore" "1" "$(b "$d" | grep -c 'no such file')"
 file 'RUN --mount=type=cache,target=/x true'
 check "unsupported is refused" "1"       "$(b "$d" | grep -c 'does not support RUN --mount')"
+file 'RUN true'
+for o in "--add-host a:1.2.3.4" "--platform linux/s390x" "--ulimit nofile=77" "--cpuset-cpus 0" "--cgroup-parent x" "--cache-from x"; do out=$(b $o "$d"); check "build refused: $o" "1 1" "$? $(echo "$out" | grep -c 'capillary .*support')"; done
+check "build --pull"         "1"         "$(b --pull "$d" | grep -c "^Pulling $IMG")"
 file 'HEALTHCHECK --interval=1m30s --retries=5 CMD ["true"]\nSTOPSIGNAL SIGQUIT'; b -t capillary-e2e:h "$d" >/dev/null
 t docker create --name e2e --health-timeout 2s capillary-e2e:h true >/dev/null
 check "HEALTHCHECK and STOPSIGNAL" "[CMD true] 1m30s 2s 5 SIGQUIT" "$(docker inspect -f '{{with .Config.Healthcheck}}{{.Test}} {{.Interval}} {{.Timeout}} {{.Retries}}{{end}} {{.Config.StopSignal}}' e2e)"

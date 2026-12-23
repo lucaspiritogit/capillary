@@ -8,7 +8,7 @@ struct Stage { name: str, img: Image, key: str }
 struct Line { op: str, rest: str, text: str }
 
 struct Build {
-    conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool,
+    conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool, pull: bool,
     given: Vec<(str, str)>, outer: Vec<(str, str)>, args: Vec<(str, str)>,
     stages: Vec<Stage>, img: Image, key: str, name: str, shell: Vec<str>, cmd_set: bool, open: bool, quiet: bool,
 }
@@ -16,10 +16,14 @@ struct Build {
 pub fn build(conn: i32, r: Req, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
     if !param(r, "remote").is_empty() { fail fault(501, "capillary can only build from a local folder") }
     if param(r, "version") == "2" { fail fault(501, "capillary uses the classic builder: run with DOCKER_BUILDKIT=0") }
-    for k in ["memory", "memswap", "cpushares", "cpuquota", "cpuperiod", "shmsize"] {
-        let v = param(r, k)
-        if !v.is_empty() && v != "0" { fail fault(501, "capillary does not support the build option ${k} yet") }
+    for p in r.query.split("&") {
+        let f = p.split("=")
+        let v = if f.len() > 1 { decode(f[1]) } else { "" }
+        // Clients send most options every time, with such a value if nobody asked for them.
+        if v.is_empty() || (" 0 false null [] {} ".contains(" ${v} ") && !f[0].starts_with("cpuset")) || " buildargs dockerfile forcerm labels networkmode nocache platform pull q rm t target version ".contains(" ${f[0]} ") { continue }
+        fail fault(501, "capillary does not support the build option ${f[0]} yet")
     }
+    check_platform(param(r, "platform"))?
     let id = sub(new_id()?, 0, 12)
     let dir = "${ROOT}/tmp/build-${id}"
     let ctx = "${dir}/ctx"
@@ -85,7 +89,7 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     if net != "bridge" && net != "host" && net != "none" { fail fault(501, "capillary does not support custom networks yet") }
     let target = param(r, "target")
     let b = Build {
-        conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), given, outer: [], args: [], stages: [],
+        conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), pull: flag(r, "pull"), given, outer: [], args: [], stages: [],
         img: blank(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: false, quiet: flag(r, "q"),
     }
     let n: u64 = 0
@@ -375,7 +379,7 @@ fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
     for o in opts {
         if o.0 != "platform" { fail fault(400, "unknown option --${o.0}") }
         let want = single(b, o.1)?
-        if !want.is_empty() && !want.contains("PLATFORM") && want != "linux/${arch()}" { fail fault(501, "capillary can only build for linux/${arch()}") }
+        if !want.contains("PLATFORM") { check_platform(want)? }
     }
     let w = words(b, tail, true)?
     if w.len() != 1 && !(w.len() == 3 && lower(w[1]) == "as") { fail fault(400, "FROM needs an image name") }
@@ -394,7 +398,7 @@ fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
 /// An earlier stage, or an image, which is downloaded if needed.
 fn source(b: Build, name: str) -> (Image, str) needs { C, std.sys.Fs } fails { Fault } {
     if stage(b, lower(name)) is .Some(s) { return s.clone() }
-    if load_image(name) is .Some(i) { return (i.clone(), i.id.clone()) }
+    if !b.pull { if load_image(name) is .Some(i) { return (i.clone(), i.id.clone()) } }
     say(b, "Pulling ${name}\n")
     let i = pull(name, b.conn)?
     let id = i.id.clone()

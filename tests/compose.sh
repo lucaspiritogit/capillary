@@ -39,6 +39,8 @@ check "compose: attached"        "0 job-1 | job done" "$(o up --exit-code-from j
 check "compose: profile"         "0 1"       "$(o ps -q extra | wc -l | xargs) $(o --profile more up -d extra; o ps -q extra | wc -l | xargs)"
 printf 'services: {a: {image: "%s", logging: {options: {max-size: 1m}}}}' "$IMG" >"$s/bad.yaml"
 check "compose: refusal names the option" "1" "$(dc -f "$s/bad.yaml" -p cape2e-bad up -d 2>&1 </dev/null | grep -q 'logging option max-size'; echo $((1 - $?)))"
+printf 'services: {a: {image: "%s", volumes: [{type: bind, source: ./none, target: /x, bind: {create_host_path: false}}]}}' "$IMG" >"$s/bad.yaml"
+check "compose: missing folder is refused" "path does not exist 1" "$(dc -f "$s/bad.yaml" -p cape2e-bad up -d 2>&1 </dev/null | grep -o 'path does not exist' | head -1) $([ -e "$s/none" ]; echo $?)"
 dc -f "$s/bad.yaml" -p cape2e-bad down >/dev/null 2>&1; o --profile more down -v
 check "compose: options are gone" "0 0"      "$(echo $(dk ps -aq -f name=cape2e | wc -l; dk volume ls -q -f name=cape2e | wc -l))"
 rm -rf "${s:?}"

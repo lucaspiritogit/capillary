@@ -195,6 +195,7 @@ pub fn published(h: std.json.Cursor, declared: Vec<str>, all: bool) -> Vec<Port>
                 if ip.is_empty() { ip = "0.0.0.0" }
                 if parse_ip(ip).is_none() { fail fault(501, "capillary can only publish ports on IPv4 addresses, not ${ip}") }
                 let want = b.str_or("HostPort", "")?
+                if want.contains("-") { fail fault(501, "capillary does not support a range of host ports for one container port yet: ${want}") }
                 let host = if want.is_empty() { 0 } else { std.num.parse_u64(want) ?? 65536 }
                 if host > 65535 { fail fault(400, "invalid host port: ${want}") }
                 out.push(Port { ip, host: host.to_u16(), port })

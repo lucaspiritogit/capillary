@@ -52,6 +52,7 @@ fn users(name: str) -> Vec<str> needs { C, std.sys.Fs } {
 /// Deletes a container's files and, with `volumes`, the ones made only for it.
 pub fn discard(s: Spec, volumes: bool) needs { C, std.sys.Fs } {
     let _ = (try std.sys.Fs.remove_tree(cdir(s.id))).ok()
+    drop_execs(s.id)
     if !volumes { return }
     for b in s.binds { if b.anon && users(volume_of(b)).is_empty() { drop_volume(volume_of(b)) } }
 }
