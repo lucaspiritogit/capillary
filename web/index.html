@@ -566,7 +566,7 @@ async function call(method,path,body,signal){
   let r;
   try{r=await fetch(path,{method,signal,headers:{'X-Capillary-Token':token,...(body?{'Content-Type':'application/json'}:{})},body:body&&JSON.stringify(body)})}
   catch(e){if(e.name=='AbortError')throw e;throw Error('Capillary is not answering. Is it still running?')}
-  if(!r.ok){let m='Request failed';try{m=(await r.json()).message}catch{}const e=Error(m);e.status=r.status;throw e}
+  if(!r.ok&&r.status!=304){let m='Request failed';try{m=(await r.json()).message}catch{}const e=Error(m);e.status=r.status;throw e}
   return r}
 const get=async p=>(await call('GET',p,null,AbortSignal.timeout(15000))).json();
 function size(n){if(n<1e3)return n+' B';for(const u of['KB','MB','GB']){n/=1e3;if(n<1e3||u=='GB')return(n<10?n.toFixed(1):Math.round(n))+' '+u}}
@@ -751,7 +751,7 @@ function badge(){
   b.draw=(c,busy,gone)=>{
     const on=c.State=='running',x=/^Exited \((\d+)\)/.exec(c.Status);
     b.dataset.s=gone?'':busy?'busy':on?'on':failed(c)?'bad':'';
-    put(tag,gone?'Removed':busy?busy+'…':on?'Running':x?'Exited ('+x[1]+')':'Created')};
+    put(tag,gone?'Removed':busy?busy+'…':on?'Running':x?'Exited ('+x[1]+')':c.State[0].toUpperCase()+c.State.slice(1))};
   return b}
 function controls(id,name,text){
   const u='/containers/'+id,cls=text?'small':'icon',word=w=>text?w:'';let on;
@@ -759,7 +759,7 @@ function controls(id,name,text){
   const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart?t=5')));
   const del=button(cls+' danger',()=>{if(sure(id,name))act(id,'Removing','Removed '+name,async()=>{await call('DELETE',u);if(shown==id)close_panel()})});
   return{all:[flip,again,del],paint(c,busy){
-    on=c.State=='running';const f=document.activeElement,w=on?'Stop':'Start';
+    on=!/created|exited/.test(c.State);const f=document.activeElement,w=on?'Stop':'Start';
     face(flip,on?'stop':'play',w,name,word(w),busy);face(again,'restart','Restart',name,word('Restart'),busy);again.hidden=!on;
     bin(del,id,name,busy,text);del.hidden=on;
     if(f==again&&!on||f==del&&on)flip.focus()}}}

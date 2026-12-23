@@ -8,6 +8,7 @@ pub const SOCK: str = "/run/capillary.sock"
 pub struct Image {
     name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
     env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>, volumes: Vec<str> = [],
+    health: Option<Health> = .None, stop_signal: str = "",
 }
 
 /// `anon` marks a volume that was made only for this container.
@@ -18,13 +19,15 @@ pub struct Bind { src: str, dst: str, ro: bool, anon: bool = false }
 @derive(std.Json)
 pub struct Port { ip: str, host: u16, port: u16 }
 
-/// Everything needed to start a container, fixed when it is created.
+/// Everything needed to start a container. Only its name and restart policy change after it is created.
+/// `tries` limits the policy `on-failure`, and a negative `stop_timeout` is the usual 10 seconds.
 @derive(std.Json)
 pub struct Spec {
     id: str, name: str, image: str, image_id: str, created: i64, layers: Vec<str>,
     argv: Vec<str>, env: Vec<str>, cwd: str, user: str, hostname: str, labels: str,
     tty: bool, open_stdin: bool, attach_stdin: bool, auto_remove: bool, privileged: bool, readonly: bool,
     net: str, binds: Vec<Bind>, memory: u64, pids: u64, publish: Vec<Port>,
+    health: Option<Health> = .None, restart: str = "no", tries: u64 = 0, stop_signal: str = "", stop_timeout: i64 = -1,
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }
@@ -61,9 +64,17 @@ pub fn pid_of(id: str) -> i32 needs { C } {
     (std.num.parse_i64(text) ?? 0).to_i32()
 }
 
+/// How the last run ended. The file holds the exit code and the `ident` of that run, so an old end is
+/// never taken for the end of a run that came after it.
 pub fn exit_of(id: str) -> Option<i64> needs { C } {
     let text = slurp(exit_path(id))?
-    (try std.num.parse_i64(text)).ok()
+    (try std.num.parse_i64(text.split(" ")[0])).ok()
+}
+
+/// True if the end of the newest run is recorded, or if there was no run yet.
+pub fn settled(id: str) -> bool needs { C } {
+    let run = slurp("${cdir(id)}/ident") ?? ""
+    run.is_empty() || (slurp(exit_path(id)) ?? "").ends_with(" ${run}")
 }
 
 pub fn image_path(name: str) -> str { "${ROOT}/images/${name.replace("/", "%")}.json" }

@@ -55,7 +55,7 @@ With the context, set `DOCKER_BUILDKIT=0` to build images.
 - **The window** is a native app, not a web page. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
 - **Published ports** open on `127.0.0.1`, also those below 1024. Unlike in Docker, other computers cannot reach them. If another program has the port, the container runs without it, and the window and the terminal say so.
 - **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
-- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost.
+- **Your data** is in `~/.capillary/vm`. The disk grows up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last two seconds or so of changes can be lost.
 - **Memory:** the virtual machine can use up to 2 GB and 4 processors. Idle, it takes about 180 MB.
 
 The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
@@ -75,7 +75,21 @@ cap-docker run --rm my-app
 
 Capillary has its own builder. `DOCKER_BUILDKIT=0`, which `cap-docker` sets, tells the Docker CLI to use it. The CLI prints a deprecation note each time, which you can ignore. Unchanged steps are reused. `cap-docker builder prune -a` clears the ones no image uses.
 
-It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive. It ignores `HEALTHCHECK` and `STOPSIGNAL`, and says so.
+It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive.
+
+### Keep a container running
+
+```sh
+cap-docker run -d --name web --restart unless-stopped --health-cmd 'wget -qO- localhost' nginx:alpine
+cap-docker ps       # Up 40 seconds (healthy)
+cap-docker events   # what happens, as it happens
+```
+
+Restart policies work as in Docker: a program that keeps failing is started again after 100 ms, then after twice as long each time, up to a minute. They also start containers again when Capillary itself starts. `docker update` can change the policy, but nothing else.
+
+A health check comes from the image or from the `--health-` options. One that takes too long is ended. The engine keeps the latest few thousand events, which `docker events --since` shows.
+
+`docker pause` needs cgroup v2. `docker logs --since` only works with a time before the container was created, because the logs hold no times.
 
 ### Volumes and files
 
@@ -178,7 +192,7 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 
 ## How it works
 
-- **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections and for finished containers.
+- **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections, for finished containers, and for the next restart or health check that is due.
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
 - **No helper per container.** The daemon adopts each container directly, and containers write straight to their log files. Only containers with a terminal (`-t`) or published ports (`-p`) need one extra process, which takes about 0.7 MB.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks.
@@ -191,6 +205,9 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `build.blood` | Building images from a Dockerfile |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
 | `run.blood` | Namespaces, overlayfs, limits, starting and stopping |
+| `life.blood` | Restart policies, `stop`, `wait`, `pause`, `rename` and `update` |
+| `health.blood` | Health checks |
+| `events.blood` | `docker events` |
 | `volumes.blood` | Volumes |
 | `copy.blood` | `docker cp` |
 | `usage.blood` | `docker stats` and `docker system df` |
@@ -209,7 +226,7 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 ## What is missing
 
 - **Custom networks, container names in DNS, and UDP or IPv6 ports.**
-- **Compose, restart policies, CPU limits, health checks and registry logins.**
+- **Compose, CPU limits and registry logins.**
 - **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
 - **On macOS:** Intel processors, and ports that other computers can reach.
 - **A Windows app.**
@@ -222,9 +239,9 @@ Known problems:
 - Published connections reach the container from the engine's address, so it does not see the client's.
 - `sudo` and other set-user-ID programs don't gain privileges inside a container.
 - A program that runs `echo x > /dev/stdout` clears its earlier log.
-- Restarting the daemon stops running containers.
+- Restarting the daemon stops running containers. Those with a restart policy start again.
 - Device files and named pipes in an image are left out, and device files do not work inside containers except for the usual ones in `/dev`.
-- `docker stats` needs container names or `--no-stream`, and always shows 0 for block I/O.
+- `docker stats` always shows 0 for block I/O.
 - Process limits have been tested with cgroup v1 only. WSL2 and most current systems use v2. Memory limits have been tested with both.
 
 ## Tests

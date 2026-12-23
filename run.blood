@@ -9,23 +9,27 @@ const CAPS: u64 = 0xa00425fb
 
 /// Keeps a container from being started twice, and from being started or removed while its files are being copied.
 pub fn lock_container(s: Spec) -> i32 needs { C, std.sys.Fs } fails { Fault } {
-    let lock = must(try C.open(z("${cdir(s.id)}/spec.json"), O_RDONLY | O_CLOEXEC, 0), "open container lock")?
+    let lock = try { C.open(z(cdir(s.id)), O_RDONLY | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail fault(404, "No such container: ${s.name}") }
     let _ = must(try C.flock(lock, 2), "container lock")?
     // It may have been removed while this waited.
     if !exists("${cdir(s.id)}/spec.json") { let _ = C.close(lock); fail fault(404, "No such container: ${s.name}") }
     lock
 }
 
-/// Starts a created container. Returns once its program is running, or fails with the reason.
-pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+/// Starts a container for a user. Returns once its program is running, or fails with the reason.
+pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } { launch(s, false)? }
+
+/// `again` is a start by the restart policy, which only happens if nobody stopped the container since.
+pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
     if pid_of(s.id) > 0 { return }
     let lock = lock_container(s)?
     // Unlocked by hand, because the processes started here hold copies of the file.
     defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
     if pid_of(s.id) > 0 { return }
-    let _ = (try C.unlink(z(exit_path(s.id)))).ok()
+    // The daemon may still be writing down how the last run ended.
+    for _ in 0..1000u32 { if settled(s.id) { break }; let _ = C.usleep(1000) }
+    if !begin(s.id, again) { return }
     let dir = cdir(s.id)
-    for f in ["ready", "drained"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
     for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
     let go = Pair { r: 0, w: 0 }
     let up = Pair { r: 0, w: 0 }
@@ -54,6 +58,9 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
             let _ = C.close(bad.r)
             let why = try { first_process(s, go.r, pty)?; "" } catch { Fault { msg, .. } => msg }
             let _ = (try write_all(bad.w, why)).ok()
+            // Ends only once the reason is on disk, so the daemon knows that the program never ran.
+            let _ = C.close(bad.w)
+            let _ = read_fd(go.r)
             C.exit_now(127)
         }
         let _ = (try write_all(up.w, "${kid}")).ok()
@@ -70,9 +77,12 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     if pid > 0 {
         limit(s, pid)?
         spit("${ROOT}/pids/${pid}", s.id)?
-        spit("${dir}/pid", "${pid}")?
         spit("${dir}/ident", identity(pid))?
+        spit("${dir}/unborn", "1")?
         spit("${dir}/started", "${C.time(0)}")?
+        let sizes = [if (try std.sys.Fs.lstat("${dir}/${l}")) is .Ok(st) { "${st.len}" } else { "0" } for l in ["stdout.log", "stderr.log"]]
+        spit("${dir}/log-start", std.text.join(sizes, " "))?
+        spit("${dir}/pid", "${pid}")?
         if bridged(s) {
             blocked = try { doors = open_ports(s)?; connect(s, pid)?; "" } catch { Fault { msg, .. } => msg }
         }
@@ -83,14 +93,16 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
         if blocked.is_empty() { let _ = (try write_all(go.w, "1")).ok() }
     }
     if pty >= 0 { let _ = C.close(pty) }
-    let _ = C.close(go.w)
-    let why = read_fd(bad.r).to_str() ?? ""
+    let why = if blocked.is_empty() { read_fd(bad.r).to_str() ?? "" } else { blocked }
     let _ = C.close(bad.r)
-    if !blocked.is_empty() { why = blocked }
+    if !why.is_empty() { spit("${dir}/failed", "1")? }
+    let _ = C.close(go.w)
     if pid > 0 && why.is_empty() && doors.len() > 0 { if must(try C.fork(), "fork")? == 0 { forward(s, doors, pid) } }
     for d in doors { let _ = C.close(d) }
     if pid <= 0 || !why.is_empty() { fail fault(400, if why.is_empty() { "could not start the container" } else { why }) }
     spit("${dir}/ready", "1")?
+    emit_start(s)
+    begin_checks(s)?
 }
 
 /// Applies memory and process limits through whichever cgroup version the host uses.
@@ -404,7 +416,7 @@ fn pump(s: Spec, pty: i32) needs { C, std.sys.Fs } {
             let _ = (try write_all(log, buf[0..got.to_u64()])).ok()
         } else if set.a.revents & POLLGONE != 0 {
             // Before the program opens the terminal, the kernel also reports it as closed.
-            if seen || exists(exit_path(s.id)) { break }
+            if seen || pid_of(s.id) <= 0 { break }
             let _ = C.usleep(2000)
         }
     }
@@ -423,45 +435,30 @@ pub fn reap() needs { C, std.sys.Fs } {
         let sig = st.v & 127
         let code = if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }
         let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
-        let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
         for f in ["ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
         drop_groups(id)
         let _ = (try spit("${cdir(id)}/finished", "${C.time(0)}")).ok()
         let spec = load_spec(id)
-        let _ = (try spit(exit_path(id), "${code}")).ok()
-        if spec is .Some(s) { if s.auto_remove { discard(s, true) } }
+        let again: Option<i64> = if spec is .Some(s) { again_after(s, code) } else { .None }
+        let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
+        if spec is .Some(s) { announce_end(s, code) }
+        // Last, because this is what others wait for.
+        let _ = (try spit(exit_path(id), "${code} ${slurp("${cdir(id)}/ident") ?? ""}")).ok()
+        if spec is .Some(s) { ended(s, again) }
     }
 }
 
-/// Asks a container to stop, then forces it after `wait` seconds.
+/// Asks a container to stop, then forces it after `wait` seconds. A negative time waits forever.
 pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
+    let old = slurp(exit_path(s.id)) ?? ""
     let pid = pid_of(s.id)
     if pid <= 0 { return }
+    let _ = (try spit("${cdir(s.id)}/manual", "1")).ok()
     let _ = (try C.kill(pid, sig)).ok()
-    if wait_exit(s.id, wait * 1000, -1) { return }
+    thaw(s.id)
+    if wait_for(s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_some() { return }
     let _ = (try C.kill(pid, 9)).ok()
-    let _ = wait_exit(s.id, 10000, -1)
-}
-
-/// Sleeps until the container's exit is recorded. A negative time waits forever,
-/// or until the client on `client` leaves.
-pub fn wait_exit(id: str, ms: i64, client: i32) -> bool needs { C, std.sys.Fs } {
-    let ino = C.inotify_init(O_CLOEXEC) ?? -1
-    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
-    let buf: [u8; 4096] = [0; 4096]
-    let end = C.time(0) + ms / 1000
-    let done = false
-    loop {
-        if exists(exit_path(id)) { done = true; break }
-        let left: i64 = if ms < 0 { -1 } else { (end - C.time(0)) * 1000 }
-        if ms >= 0 && left <= 0 { break }
-        let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
-        if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
-        if set.b.revents != 0 && (C.read(client, mut buf) ?? 0) <= 0 { break }
-    }
-    let _ = C.close(ino)
-    done
+    let _ = wait_for(s.id, "next-exit", old, 10000, -1)
 }
 
 /// Tells a process apart from a later one that happens to reuse its number.
@@ -470,5 +467,5 @@ pub fn identity(pid: i32) -> str needs { C } {
     let end = stat.find(") ") ?? stat.len()
     let rest = sub(stat, end, stat.len()).split(" ")
     let since = if rest.len() > 20 { rest[20].clone() } else { "gone" }
-    "${(slurp("/proc/sys/kernel/random/boot_id") ?? "").trim()} ${since}"
+    "${(slurp("/proc/sys/kernel/random/boot_id") ?? "").trim()} ${since} ${pid}"
 }

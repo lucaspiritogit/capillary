@@ -33,11 +33,13 @@ pub fn make_volume(name: str, labels: str) needs { C, std.sys.Fs } fails { Fault
     if exists(vdir(name)) { return }
     spit(info_path(name), std.json.encode<VolumeInfo>(VolumeInfo { created: C.time(0), labels: labels.clone() }))?
     mkdirs(vdir(name))
+    emit("volume", "create", name, [("driver", "local")])
 }
 
 fn drop_volume(name: str) needs { C, std.sys.Fs } {
     let _ = (try std.sys.Fs.remove_tree(vdir(name))).ok()
     let _ = (try C.unlink(z(info_path(name)))).ok()
+    emit("volume", "destroy", name, [("driver", "local")])
 }
 
 /// The names of the containers that use a volume, running or not.

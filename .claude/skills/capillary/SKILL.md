@@ -37,7 +37,7 @@ sleep 1; cap-docker version
 
 The user can open the window with `capillary-dashboard`.
 
-On Linux, do not restart an engine that is already running: that stops every container.
+On Linux, do not restart an engine that is already running: that stops every container, and only those with a restart policy start again.
 
 ## Run something
 
@@ -58,6 +58,8 @@ curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8080/
 - Use `-p 127.0.0.1:PORT:PORT` unless other computers must connect. `-p PORT:PORT` opens the port to the whole network.
 - For any free port, use `-p 127.0.0.1::80` and read it with `cap-docker port web 80`.
 - `-d` returns as soon as the program starts, not when it is ready. Retry the first connection, as above.
+- To start it again when it fails or when the engine restarts, add `--restart unless-stopped`.
+- To know when it is ready, add a health check such as `--health-cmd 'redis-cli ping' --health-interval 2s`, and wait until `cap-docker inspect -f '{{.State.Health.Status}}' NAME` says `healthy`.
 - Keep data between containers with a named volume, `-v dbdata:/var/lib/data`.
 - Files that a container writes into a mounted folder belong to root, unless you add `--user "$(id -u):$(id -g)"`.
 
@@ -126,7 +128,7 @@ Never remove containers, images or volumes that you did not create, and never re
 Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
 - **No Compose.** Start each service with `run`, and connect them as shown above.
-- **No** custom networks, `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.
+- **No** custom networks, `network` commands, registry logins, `push`, `--cpus`, `--gpus` or `--init`.
 - **Only** images for this computer's own processor type, and only TCP ports.
 - **Weaker isolation than Docker.** Don't run images or code you don't trust.
 
