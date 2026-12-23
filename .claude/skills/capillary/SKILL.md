@@ -63,15 +63,28 @@ curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8080/
 
 ## Connect two containers
 
-Containers reach each other by IP address. Names do not resolve, and there are no custom networks.
+Put them on a network of their own. There, containers find each other by name:
 
 ```sh
-cap-docker run -d --name cache redis:alpine
-ip=$(cap-docker inspect -f '{{.NetworkSettings.IPAddress}}' cache)
-cap-docker run --rm redis:alpine redis-cli -h "$ip" ping
+cap-docker network create app
+cap-docker run -d --name cache --network app redis:alpine
+cap-docker run --rm --network app redis:alpine redis-cli -h cache ping
 ```
 
-The address can change when a container restarts, so read it again afterwards.
+Names do not resolve on the default network, only on one made with `network create`. Different networks cannot reach each other. `network create --internal` makes one without internet access.
+
+## Compose
+
+If `cap-docker compose version` works, use Compose files as usual, always with `-d`:
+
+```sh
+cap-docker compose up -d
+cap-docker compose ps
+cap-docker compose logs --tail 50
+cap-docker compose down        # add -v to delete its volumes too
+```
+
+A file that uses something from the list at the end is refused, with the name of the option. Tell the user before you change their file.
 
 ## Look inside
 
@@ -115,18 +128,18 @@ Remove what you started, by name, when you are done:
 
 ```sh
 cap-docker rm -fv web cache
+cap-docker network rm app
 ```
 
 `-v` also removes the unnamed volumes of those containers. Named volumes stay until `cap-docker volume rm NAME`.
 
-Never remove containers, images or volumes that you did not create, and never remove everything at once, unless the user asks for that.
+Never remove containers, images, volumes or networks that you did not create, and never remove everything at once, unless the user asks for that.
 
 ## What it cannot do
 
 Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
-- **No Compose.** Start each service with `run`, and connect them as shown above.
-- **No** custom networks, `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.
+- **No** registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`, and no `compose up` without `-d`.
 - **Only** images for this computer's own processor type, and only TCP ports.
 - **Weaker isolation than Docker.** Don't run images or code you don't trust.
 

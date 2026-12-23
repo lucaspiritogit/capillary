@@ -120,6 +120,68 @@ if command -v ip >/dev/null; then # A second network stands in for the outside w
   kill $world; wait $world 2>/dev/null; t docker rm -f e2e >/dev/null; ip link del capw0; ip netns del cape2e
 fi
 
+# Networks
+docker rm -f e2e-1 e2e-2 e2e-3 e2e-4 >/dev/null 2>&1; docker network rm e2e-a e2e-b >/dev/null 2>&1
+nets() { docker network ls --format '{{.Name}}' "$@" | sort | xargs; }
+addr() { docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1"; }
+ask() { t docker exec "$1" getent ahostsv4 "$2" | awk '/STREAM/ {print $1}' | sort | xargs; } # container and name
+reach() { t docker exec "$1" ping -c1 -W"$3" "$2" >/dev/null 2>&1 && echo open || echo closed; }
+docker network create e2e-a >/dev/null; docker network create --internal --subnet 10.99.1.0/24 --label k=v e2e-b >/dev/null
+check "networks"             "bridge e2e-a e2e-b host none" "$(nets)"
+check "network filters"      "e2e-b e2e-a e2e-a e2e-b bridge host none" "$(echo $(nets -f label=k=v) $(nets -f 'name=^e2e-a$') $(nets -f type=custom) $(nets -f type=builtin))"
+check "network inspect"      "10.99.1.0/24 10.99.1.1 true v bridge" "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}} {{.Internal}} {{.Labels.k}} {{.Driver}}' e2e-b)"
+for o in "-d overlay" --ipv6 "-o a=b" "--subnet 10.99.1.128/25" "--subnet 10.99.2.1/24" "--ip-range 10.9.0.0/25 --subnet 10.9.0.0/24"; do docker network create $o e2e-c >/dev/null 2>&1; check "refused: network $o" 1 $?; done
+check "built-in networks stay" "1 1 1"   "$(for i in bridge host none; do docker network rm $i >/dev/null 2>&1; echo $?; done | xargs)"
+t docker run -d --name e2e-1 --network e2e-a --network-alias twin $IMG sleep 300 >/dev/null
+t docker run -d --name e2e-2 --network e2e-a --network-alias twin --add-host far:10.1.2.3 --add-host up:host-gateway -p 127.0.0.1:18080:80 $BIG sh -c "$SRV" >/dev/null
+t docker run -d --name e2e-3 --network e2e-b --ip 10.99.1.77 $IMG sleep 300 >/dev/null
+one=$(addr e2e-1 e2e-a); two=$(addr e2e-2 e2e-a)
+check "names"                "$two $two $one" "$(ask e2e-1 e2e-2) $(ask e2e-1 "$(docker ps -qf name=e2e-2)") $(ask e2e-2 E2E-1.e2e-a)"
+check "one alias for two"    "$(printf '%s\n' $one $two | sort | xargs)" "$(ask e2e-1 twin)"
+check "reverse lookup"       "e2e-2.e2e-a" "$(t docker exec e2e-1 nslookup $two | sed -n 's/.*name = //p')"
+check "extra hosts"          "10.1.2.3 $(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' e2e-a)" "$(ask e2e-2 far) $(ask e2e-2 up)"
+check "fixed address"        "10.99.1.77 refused" "$(addr e2e-3 e2e-b) $(n --network e2e-b --ip 10.99.1.77 $IMG true 2>&1 | grep -q 'already in use' && echo refused)"
+check "outside names"        "yes no"    "$(for c in e2e-1 e2e-3; do [ "$(ask $c mirror.gcr.io)" ] && echo yes || echo no; done | xargs)"
+up http://127.0.0.1:18080/;  check "port on a network" "page" "$(curl -s --noproxy '*' -m $((5*SLOW)) http://127.0.0.1:18080/)"
+check "networks are apart"   "open closed closed" "$(reach e2e-1 $two $((5*SLOW))) $(reach e2e-1 10.99.1.77 1) $(reach e2e-3 $one 1)"
+check "names are apart"      ""          "$(ask e2e-1 e2e-3)"
+check "internal has no way out" "0"      "$(t docker exec e2e-3 ip route | grep -c default)"
+docker network connect --alias late e2e-b e2e-1
+check "connect while running" "10.99.1.77 $(addr e2e-1 e2e-b) open" "$(ask e2e-1 e2e-3) $(ask e2e-3 late) $(reach e2e-3 late $((5*SLOW)))"
+check "network in use is kept" "1 e2e-1 e2e-3" "$(docker network rm e2e-b >/dev/null 2>&1; echo $? $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' e2e-b | xargs -n1 | sort))"
+docker network disconnect e2e-a e2e-1
+check "disconnect"           "e2e-b 0"   "$(docker ps -f name=e2e-1 --format '{{.Networks}}') $(t docker exec e2e-1 ip route | grep -c default)"
+docker network connect e2e-a e2e-1; t docker rm -f e2e-2 >/dev/null
+check "names follow"         "$(addr e2e-1 e2e-a) none" "$(n --network e2e-a $IMG sh -c 'echo $(getent hosts e2e-1 | cut -d" " -f1) $(getent hosts twin || echo none)')"
+check "shared network"       "$(addr e2e-1 e2e-b)" "$(n --network container:e2e-3 $IMG sh -c 'getent hosts late | cut -d" " -f1')"
+t docker create --name e2e-2 --network e2e-a $IMG sleep 300 >/dev/null; docker network connect --alias early e2e-b e2e-2; t docker start e2e-2 >/dev/null
+check "connect before start" "$(addr e2e-2 e2e-b)" "$(ask e2e-3 early)"
+id=$(docker network inspect -f '{{.Id}}' e2e-b)
+check "networks in inspect and ps" "$id e2e-a 1" "$(docker inspect -f '{{(index .NetworkSettings.Networks "e2e-b").NetworkID}} {{.HostConfig.NetworkMode}}' e2e-2) $(curl -s --unix-socket /run/capillary.sock http://x/containers/json | grep -c "\"NetworkID\":\"$id\"")"
+docker rename e2e-2 e2e-4;   check "rename"  "$(addr e2e-4 e2e-b)" "$(ask e2e-1 e2e-4)"
+t docker rm -f e2e-1 e2e-3 e2e-4 >/dev/null
+if docker compose version >/dev/null 2>&1; then
+  c=$(mktemp -d) || exit 1
+  cat >"$c/compose.yaml" <<EOF
+services:
+  web: {image: "$IMG", command: sleep 300, networks: [front, back], depends_on: [db], links: ["db:database"]}
+  db: {image: "$IMG", command: sleep 300, networks: {back: {aliases: [store]}}}
+  side: {image: "$IMG", command: sleep 300, network_mode: "service:db"}
+networks: {front: {}, back: {internal: true}}
+EOF
+  dc() { t docker compose --project-directory "$c" -p e2ec "$@" 2>/dev/null; }
+  look() { dc exec -T $1 getent ahostsv4 $2 | grep -c STREAM; }
+  dc up -d; check "compose up" "3"       "$(dc ps -q | wc -l)"
+  check "compose names"      "1 1 1 1"   "$(echo $(look web db) $(look web store) $(look web database) $(look side web))"
+  was=$(dc ps -q | sort); dc up -d; check "compose keeps what fits" "$was" "$(dc ps -q | sort)"
+  sed -i '/web:/s/300/301/' "$c/compose.yaml"; dc up -d -t 0
+  check "compose replaces one" "1 e2ec-web-1" "$(comm -13 <(echo "$was") <(dc ps -q | sort) | wc -l) $(dc ps --format '{{.Name}}' web)"
+  dc down -t 0; check "compose down" "0 0" "$? $(docker ps -aq -f name=e2ec | wc -l)"
+  rm -rf "${c:?}"
+else echo "skipped: the docker compose plugin is not installed"; fi
+check "network prune"        "bridge host none" "$(docker network prune -f >/dev/null; nets)"
+check "bridges and rules are gone" "0 0" "$(ls /sys/class/net | grep -c '^capn-') $( (iptables -S; iptables -t nat -S) | grep -c 'capn-')"
+
 # Image builds
 export DOCKER_BUILDKIT=0
 d=$(mktemp -d) || exit 1; trap 'rm -rf "${d:?}"' EXIT

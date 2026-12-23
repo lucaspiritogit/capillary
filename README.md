@@ -64,7 +64,24 @@ The app is not notarized. If macOS blocks a copy that came from another Mac, see
 
 Each container gets its own address on a private network, internet access, and the ports you publish with `-p`. As in Docker, `-p 8080:80` can be reached from other computers too. Use `-p 127.0.0.1:8080:80` to keep it on this one.
 
-Containers can reach each other by IP address, but not by name yet. Only TCP ports over IPv4 can be published.
+On a network that you make, containers find each other by name:
+
+```sh
+cap-docker network create shop
+cap-docker run -d --name db --network shop redis:alpine
+cap-docker run --rm --network shop redis:alpine redis-cli -h db ping
+```
+
+- **Names:** the container's name, its short ID and any `--network-alias` work, also as `db.shop`. Several containers can share an alias. On the default network there are only IP addresses, as in Docker.
+- **Isolation:** networks cannot reach each other. With `--internal`, a network has no way out either, and outside names do not resolve on it. As in Docker, its containers can still reach this computer at the network's gateway address.
+- **Several networks:** give `--network` more than once, or use `network connect` and `network disconnect`, also while the container runs. `--network container:NAME` shares the network of another container.
+- **Addresses:** networks get a /24 from `10.214.0.0/16`, unless you give a `--subnet`. `--ip`, `--add-host` with `host-gateway`, and `--dns` work too. On a Mac, `host-gateway` is the Mac. It reaches programs there that listen on all addresses, not only on `127.0.0.1`.
+
+Only TCP ports over IPv4 can be published, and networks are IPv4 only. A container on a network of your own cannot run a DNS server on port 53 of all its addresses, because the engine answers names at `127.0.0.11:53` there.
+
+### Compose
+
+`docker compose up -d`, `ps`, `exec`, `logs`, `run`, `stop` and `down` work with the normal Compose plugin, for files that need nothing from [the list below](#what-is-missing). Images with a `build` section need `DOCKER_BUILDKIT=0`.
 
 ### Build an image
 
@@ -181,6 +198,7 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 - **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections and for finished containers.
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
 - **No helper per container.** The daemon adopts each container directly, and containers write straight to their log files. Only containers with a terminal (`-t`) or published ports (`-p`) need one extra process, which takes about 0.7 MB.
+- **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks.
 
 | File | What it does |
@@ -194,7 +212,9 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `volumes.blood` | Volumes |
 | `copy.blood` | `docker cp` |
 | `usage.blood` | `docker stats` and `docker system df` |
-| `net.blood` | Container networking and published ports |
+| `networks.blood` | Networks, and which containers are on them |
+| `net.blood` | Bridges, firewall rules and published ports |
+| `dns.blood` | Container names |
 | `registry.blood` | Downloading and unpacking images |
 | `store.blood` | The files on disk |
 | `sys.blood` | System calls |
@@ -208,8 +228,8 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 
 ## What is missing
 
-- **Custom networks, container names in DNS, and UDP or IPv6 ports.**
-- **Compose, restart policies, CPU limits, health checks and registry logins.**
+- **UDP or IPv6 ports, IPv6 networks, and network drivers other than bridge.**
+- **Restart policies, CPU limits, health checks, events and registry logins.** Compose files that use them are refused, and so is `docker compose up` without `-d`.
 - **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
 - **On macOS:** Intel processors, and ports that other computers can reach.
 - **A Windows app.**
@@ -234,4 +254,4 @@ sudo ./tests/e2e.sh     # Linux, with the daemon running
 ./tests/mac.sh          # macOS, after vm/package.sh app. Starts its own virtual machine
 ```
 
-On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
+The Linux tests include Compose if its plugin is installed for root. On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.

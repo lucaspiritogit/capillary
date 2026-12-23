@@ -95,6 +95,14 @@ check "20 at once"          "210"        "$(for i in $(seq 20); do run "$IMG" ec
 ip=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
 [ -z "$ip" ] || check "not on the network" "" "$(for p in $PORT $LOW; do curl -s -m 2 "http://$ip:$p/"; done)"
 
+# Networks
+t network create apart >/dev/null; t network create --internal inside >/dev/null
+t run -d --name one --network apart --network inside --network-alias uno -p $((PORT + 2)):80 "$IMG" python3 -m http.server 80 >/dev/null
+check "names on a network"  "yes"        "$(run --network apart "$IMG" sh -c 'getent hosts one uno mirror.gcr.io >/dev/null && echo yes')"
+check "internal network"    "one no"     "$(run --network inside "$IMG" sh -c 'getent hosts one >/dev/null && echo one $(getent hosts mirror.gcr.io || echo no)')"
+until_ok curl -sf -m 5 "http://127.0.0.1:$((PORT + 2))/"; check "port on a network" 0 $?
+t rm -f one >/dev/null; check "network prune" "apart inside" "$(t network prune -f | sed 1d | sort | xargs)"
+
 # Folders that the VM does not have
 mkdir "$d/new"; run -v "$d/new:/m" "$IMG" touch /m/out; check "bind mount is written to" "out" "$(ls "$d/new")"
 other=$(mktemp -d /private/tmp/capmac.XXXXXX); echo from-host >"$other/f"
