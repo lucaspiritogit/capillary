@@ -349,11 +349,15 @@ fn make_net(c: std.json.Cursor) -> Net needs { C, std.sys.Fs } fails { Fault, st
         let _ = (try setup_nets()).ok()
         fail fault(e.status, e.msg)
     }
+    emit("network", "create", n.id, [("name", n.name.clone()), ("type", "bridge")])
     n
 }
 
 /// Deletes a network. The next setup, under the same lock, removes its bridge and rules.
-fn drop_net(n: Net) needs { C } { let _ = (try C.unlink(z(net_path(n.name)))).ok() }
+fn drop_net(n: Net) needs { C, std.sys.Fs } {
+    let _ = (try C.unlink(z(net_path(n.name)))).ok()
+    emit("network", "destroy", n.id, [("name", n.name.clone()), ("type", "bridge")])
+}
 
 /// Puts a container on one more network, now if it runs and otherwise when it starts.
 fn join(s: Spec, net: Net, c: Option<std.json.Cursor>) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {

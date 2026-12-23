@@ -117,11 +117,12 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     if b.quiet { let _ = (try chunk(conn, "{\"stream\":${q("${b.img.id}\n")}}\r\n")).ok() }
     else { let _ = (try chunk(conn, "{\"aux\":{\"ID\":${q(b.img.id)}}}\r\n")).ok() }
     say(b, "Successfully built ${sub(b.img.id, 7, 19)}\n")
-    if tags.is_empty() { spit("${ROOT}/images/${sub(b.img.id, 7, 71)}.json", std.json.encode<Image>(b.img))? }
+    if tags.is_empty() { save("${ROOT}/images/${sub(b.img.id, 7, 71)}.json", std.json.encode<Image>(b.img))? }
     for t in tags {
         let _ = parse_ref(t)?
         b.img.name = canonical(t)
-        spit(image_path(b.img.name), std.json.encode<Image>(b.img))?
+        save(image_path(b.img.name), std.json.encode<Image>(b.img))?
+        emit_image("tag", b.img.id, b.img.name)
         say(b, "Successfully tagged ${b.img.name}\n")
     }
 }
@@ -328,7 +329,11 @@ fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     } else if l.op == "VOLUME" {
         let paths = match form { .Some(v) => v.clone(), .None => words(b, l.rest, true)? }
         for p in paths { let at = single(b, p)?; if !b.img.volumes.contains(at) { b.img.volumes.push(at) } }
-    } else if l.op == "STOPSIGNAL" || l.op == "HEALTHCHECK" || l.op == "MAINTAINER" {
+    } else if l.op == "STOPSIGNAL" {
+        b.img.stop_signal = single(b, l.rest)?
+        let _ = signal_number(b.img.stop_signal)?
+    } else if l.op == "HEALTHCHECK" { b.img.health = .Some(health_line(b, l.rest)?)
+    } else if l.op == "MAINTAINER" {
         say(b, " ---> Note: capillary ignores ${l.op}\n")
     } else { fail fault(400, "unknown instruction: ${l.op}") }
 }
@@ -398,6 +403,8 @@ const PROXIES: str = " HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_
 fn keep(mut b: Build, key: str, upper: str) needs { C, std.sys.Fs } fails { Fault } {
     let to = "${ROOT}/layers/${key}"
     spit("${to}.built", "${tree_size(upper)}")?
+    // The contents must reach the disk before the name does.
+    sync_disk(upper)?
     let _ = (try std.sys.Fs.rename(upper, to)).ok()
     if !exists(to) { fail fault(500, "could not store the new layer") }
 }
@@ -423,7 +430,7 @@ fn run_step(mut b: Build, argv: Vec<str>) needs { C, std.sys.Fs } fails { Fault 
         spit("${dir}/spec.json", std.json.encode<Spec>(s))?
         start(s)?
         let none = std.bytes.Bytes.new()
-        follow(b.conn, s, true, true, if b.quiet { QUIET } else { LINES }, "", mut none)
+        follow(b.conn, s, true, true, if b.quiet { QUIET } else { LINES }, "", [], mut none)
         let .Some(code) = exit_of(id) else {
             stop(s, 9, 5)
             fail fault(499, "the build was cancelled")

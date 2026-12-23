@@ -191,6 +191,7 @@ pub fn pull(name: str, conn: i32) -> Image needs { C, std.sys.Fs } fails { Fault
             env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
             cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?,
             labels: match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }, ports: keys(c, "ExposedPorts")?, volumes: keys(c, "Volumes")?,
+            health: health_in(c, strs(c, "Shell")?)?, stop_signal: c.str_or("StopSignal", "")?,
         }
         fetch_layers(layers, base, token, conn)?
         img
@@ -198,7 +199,8 @@ pub fn pull(name: str, conn: i32) -> Image needs { C, std.sys.Fs } fails { Fault
         std.json.Bad { .. } => fail fault(502, "the registry sent a manifest this engine cannot read"),
         _ => ?,
     }
-    spit(image_path(img.name), std.json.encode<Image>(img))?
+    save(image_path(img.name), std.json.encode<Image>(img))?
+    emit_image("pull", img.name, img.name)
     img
 }
 
@@ -262,7 +264,8 @@ fn fetch_layers(layers: Vec<Layer>, base: str, token: str, conn: i32) needs { C,
 fn unpack(url: str, token: str, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault } {
     let (pid, fd) = curl(blob_args(url, token))?
     let errfd = must(try C.open(z("${dir}.err"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
-    let r = try unpack_in(fd, l, dir)
+    // On disk before it gets its final name, so a layer that is there is whole, also after a crash.
+    let r = try { unpack_in(fd, l, dir)?; sync_disk("/")? }
     if r is .Err(e) { let _ = (try write_all(errfd, e.msg)).ok(); C.exit_now(1) }
     if finish(pid) != 0 { let _ = (try write_all(errfd, "layer download failed")).ok(); C.exit_now(1) }
     C.exit_now(0)

@@ -75,6 +75,7 @@ until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"
 
 check "stdout"              "hi"         "$(run "$IMG" echo hi)" &
 check "stderr"              "oops"       "$(run "$IMG" sh -c 'echo oops >&2' 2>&1 >/dev/null)" &
+check "no signal is ignored" "0000000000000000" "$(run "$IMG" awk '/^SigIgn/ {print $2}' /proc/self/status)" &
 check "exit code"           "7"          "$(run "$IMG" sh -c 'exit 7'; echo $?)" &
 check "stdin"               "piped"      "$(echo piped | run -i "$IMG" cat)" &
 check "large stdin"         "30000000"   "$(head -c 30000000 /dev/zero | run -i "$IMG" wc -c)" &
@@ -122,9 +123,13 @@ t rm -f taken >/dev/null; sleep 0.5; check "report is taken back" "" "$(cat "$HO
 t stop -t 1 web >/dev/null; until_ok closed $PORT; check "port closes" "0" "$(listens $LOW; echo $((1 - $?)))"
 t start web >/dev/null; until_ok listens $PORT; check "port opens again" 0 $?
 t run -d --name tidy "$IMG" sh -c 'trap "echo bye; exit 3" TERM; while :; do sleep 0.1; done' >/dev/null
+t run -d --name again --restart always "$IMG" sleep 1000 >/dev/null
 stop; check "stops" "" "$pid"
 check "port is closed after a stop" 0 "$(closed $PORT; echo $?)"
 start; check "starts again" 0 $?
+up_again() { [[ $(t ps --format '{{.Names}} {{.Status}}') == again\ Up* ]]; }
+until_ok up_again; check "restart policy after a stop" 0 $?
+t rm -f again >/dev/null
 check "containers are kept" "tidy Exited (3) web Exited" "$(t ps -a --format '{{.Names}} {{.Status}}' | sort | sed 's/ [0-9a-zA-Z ]* ago//; s/^\(web Exited\).*/\1/' | xargs)"
 check "containers could finish" "bye" "$(t logs tidy)"
 t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "page after a restart" "page" "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
@@ -133,9 +138,11 @@ t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "
 crash() { kill -9 "$pid"; until_ok ended "$pid"; pid=; sleep 1; } # macOS lets go of the files a little later.
 t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "" "$(t images -q)"
 limit 200 docker --context capillary pull -q "$IMG" >/dev/null
+t run -d --name again --restart unless-stopped "$IMG" sleep 1000 >/dev/null
 t run -d --name fresh "$IMG" sleep 1000 >/dev/null; sleep 4
 crash; start; check "starts after a crash" 0 $?
-check "container is kept after a crash" "fresh Exited (137)" "$(t ps -a --format '{{.Names}} {{.Status}}' | sed 's/) .*/)/')"
+until_ok up_again; check "restart policy after a crash" 0 $?
+check "container is kept after a crash" "fresh Exited (137) seconds ago" "$(t ps -a -f name=fresh --format '{{.Names}} {{.Status}}' | sed 's/) [0-9]* second[s]* /) seconds /')"
 check "image is whole after a crash" "42" "$(run "$IMG" python3 -c 'import json, ssl, sqlite3; print(42)')"
 
 # The window's engine waits for the VM before it. If the window goes in the meantime, or later, the engine goes too

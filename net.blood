@@ -101,6 +101,7 @@ pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32) needs { C, std.sys.Fs } fai
     if !exists(NET_READY) { setup_nets()? }
     for e in to { attach(s, e, pid)? }
     for e in to { if custom(e.net) { serve_names(pid)?; break } }
+    for e in to { emit("network", "connect", e.id, [("name", e.net.clone()), ("container", s.id.clone())]) }
 }
 
 fn attach(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
@@ -134,6 +135,7 @@ pub fn disconnect(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails 
         if a.id == e.id { let _ = (try tool(["env", "ip", "link", "del", veth_of(s, a.n)], "", 0)).ok() } else { left.push(a.clone()) }
     }
     spit("${cdir(s.id)}/ip", std.json.encode<Vec<At>>(left))?
+    emit("network", "disconnect", e.id, [("name", e.net.clone()), ("container", s.id.clone())])
     for a in left {
         let net = find_net(a.id)?
         if !net.internal { tool(["env", "ip", "route", "replace", "default", "via", net.gateway.clone()], "", pid)?; break }
