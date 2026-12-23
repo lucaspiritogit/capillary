@@ -32,6 +32,7 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     // The window starts this program with --app, and it then ends together with the window.
     let app = args.len() == 1 && args[0] == "--app"
     if !(args.is_empty() || app || args.len() == 2 && args[0] == "--dashboard" && args[1] == "off") { die("usage: capillary [--dashboard off]") }
+    let parent = C.getppid()
     let home = std.os.env("HOME") ?? ""
     if home == "" { die("HOME is not set") }
     let root = "$home/.capillary"
@@ -65,7 +66,11 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
         let _ = C.signal(sig.to_i32(), 1)
         watch(Mac.signalled(), sig, 0, me, Mac.signal_cb())
     }
-    if app { watch(Mac.process(), C.getppid().to_u64(), 0x8000_0000, me, Mac.signal_cb()) } // DISPATCH_PROC_EXIT
+    if app {
+        watch(Mac.process(), parent.to_u64(), 0x8000_0000, me, Mac.signal_cb()) // DISPATCH_PROC_EXIT
+        // The window may have gone while this waited for the VM before it.
+        if parent == 1 || C.getppid() != parent { C.exit_now(0) }
+    }
     let started = Mac.on_done({ error => if error is .Some(e) { die("the VM did not start: ${explain(e)}") } })
     Mac.start(vm, started)
     drop_block(move started)
@@ -210,18 +215,17 @@ fn dial(vm: Obj, port: u32, move answer: objc.OnceBlock<fn(Option<Obj>, Option<O
 /// Clients wait in the socket's queue until the guest has answered here once.
 @c_fn("capillary_vm_probe")
 pub fn probe(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
-    let s = state(me)
-    if s.stopping { return }
     let answer = Mac.on_connect({ conn, error =>
+        let s = state(me)
         if conn is .Some(c) {
+            if s.stopping { ask_to_stop(me); return }
             say("ready")
-            let s = state(me)
             save(me, State { ready: true, ports: start_ports(c), ..s })
             watch(Mac.readable(), s.door.to_u64(), 0, me, Mac.accept_cb())
             watch(Mac.readable(), state(me).ports.to_u64(), 0, me, Mac.port_cb())
         } else { Mac.after(Mac.time(0, PROBE), Mac.main_queue(), me, Mac.probe_cb()) }
     })
-    dial(s.vm, PORTS, move answer)
+    dial(state(me).vm, PORTS, move answer)
 }
 
 /// Starts the process that looks after the published ports, with `c` for its list of them. Returns
@@ -296,9 +300,14 @@ pub fn on_signal(me: Obj) needs { C, Mac, objc.BlockSys } {
     say("stopping")
     // From now on nobody can connect, and the next start takes the place of this socket.
     let _ = C.close(s.door)
+    Mac.after(Mac.time(0, 20 * SECOND), Mac.main_queue(), me, Mac.force_cb())
+    // A guest that still boots would miss this, so `probe` asks it later.
+    if s.ready { ask_to_stop(me) }
+}
+
+fn ask_to_stop(me: Obj) needs { C, Mac, objc.BlockSys } {
     let error: Option<Obj> = .None
-    let wait = if Mac.request_stop(s.vm, mut error) { 20 * SECOND } else { 0 }
-    Mac.after(Mac.time(0, wait), Mac.main_queue(), me, Mac.force_cb())
+    if !Mac.request_stop(state(me).vm, mut error) { force(me) }
 }
 
 @c_fn("capillary_vm_force")

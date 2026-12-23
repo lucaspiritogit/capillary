@@ -63,11 +63,13 @@ fn serve() -> () needs { C, std.sys.Stdio } fails { std.os.Errno } {
         }
         let _ = C.usleep(10000)
     }
+    // First, because the Mac may press it as soon as it can connect.
+    let button = power_button()
     let doors = [door(PORT)?, door(PORTS)?]
     // With these ignored, a lost connection is an error code, and finished children need no reaping.
     let _ = C.signal(13, 1)
     let _ = C.signal(17, 1)
-    let wait = [ready(doors[0]), ready(doors[1]), ready(power_button())]
+    let wait = [ready(doors[0]), ready(doors[1]), ready(button)]
     std.sys.Stdio.eprintln("capillary guest ready")
     loop {
         let _ = (try C.poll(mut wait, -1)).ok()
