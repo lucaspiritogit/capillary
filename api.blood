@@ -561,7 +561,9 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         // Read before the answer begins, because the client starts the container after that.
         let old = slurp(exit_path(s.id)) ?? ""
         begin_chunks(conn, json)?
-        let .Some(code) = wait_for(s.id, until, old, -1, conn) else { return true }
+        let ino = C.inotify_init(O_CLOEXEC) ?? -1
+        defer { let _ = C.close(ino) }
+        let .Some(code) = wait_for(ino, s.id, until, old, -1, conn) else { return true }
         chunk(conn, "{\"StatusCode\":${code}}")?
         end_chunks(conn)?
     } else if r.method == "POST" && what == "attach" {
@@ -728,6 +730,8 @@ pub fn follow(conn: i32, s: Spec, from_start: bool, keep: bool, mode: u8, tail: 
             }
         }
     }
+    // The client need not wait until the kernel has closed `ino`, which takes some milliseconds.
+    if mode == RAW { let _ = C.shutdown(conn, 1) }
     for fd in [out, err, input, ino] { if fd >= 0 { let _ = C.close(fd) } }
 }
 

@@ -88,7 +88,7 @@ fn fill(s: Spec, todo: Vec<Bind>) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.unshare(0x00020000), "unshare")?
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
     let held = hold(todo)?
-    enter_root(s)?
+    enter_root(s, false)?
     for n in 0..todo.len() {
         let from = "${todo[n].dst}/."
         // Nothing to copy unless the image has a folder there.

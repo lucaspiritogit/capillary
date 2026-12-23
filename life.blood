@@ -119,12 +119,11 @@ pub fn run_due() -> i64 needs { C, std.sys.Fs } {
 
 /// Sleeps until a container has ended for good (`not-running`), has ended once more since its exit file held
 /// `old` (`next-exit`), or is `removed`. Returns its exit code, or nothing after `ms` milliseconds or when
-/// the client leaves. A negative time waits forever.
-pub fn wait_for(id: str, what: str, old: str, ms: i64, client: i32) -> Option<i64> needs { C, std.sys.Fs } {
-    let ino = C.inotify_init(O_CLOEXEC) ?? -1
+/// the client leaves. A negative time waits forever. `ino` is an inotify descriptor, which the caller closes
+/// after it has answered, because that takes the kernel some milliseconds.
+pub fn wait_for(ino: i32, id: str, what: str, old: str, ms: i64, client: i32) -> Option<i64> needs { C, std.sys.Fs } {
     let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
     let _ = (try C.inotify_add(ino, z("${ROOT}/containers"), 512)).ok()
-    defer { let _ = C.close(ino) }
     let buf: [u8; 4096] = [0; 4096]
     let end = now_ms() + ms
     let code: i64 = 0
