@@ -67,7 +67,7 @@ fn enter(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
         if s.readonly { mnt("", "/", "", 4133, "")? }
     }
     let _ = must(try C.chdir(z("/")), "chdir /")?
-    drop_rights()?
+    drop_rights(CAPS)?
 }
 
 /// An absolute path without `..`. A final `/` or `/.` stays, because it means the folder itself.

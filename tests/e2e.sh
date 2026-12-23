@@ -47,7 +47,17 @@ check "read-only bind"    "denied"    "$(run -v $d:/m:ro $IMG sh -c 'touch /m/x 
 run -v e2evol:/v $IMG sh -c 'echo kept > /v/a'
 check "named volume"      "kept"      "$(run -v e2evol:/v $IMG cat /v/a)"
 check "memory limit"      "killed"    "$(run -m 20m $IMG sh -c 'head -c 60000000 /dev/zero | tail >/dev/null; [ $? -ne 0 ] && echo killed' 2>/dev/null)"
-t docker run --rm --cpus 1 $IMG true >/dev/null 2>&1; check "unsupported option is refused" 125 $?
+for o in "--pid host" "--log-opt max-size=1m" "--device /dev/fuse" "--security-opt systempaths=unconfined" "--sysctl kernel.shmmax=1 --tmpfs /x:foo"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+check "limits"            "50000 100000 0-0 31457280 1000 2000" "$(docker rm -f e2e >/dev/null 2>&1; t docker run -d --name e2e --network none --cpus .5 --cpuset-cpus 0-0 -m 20m --memory-swap 50m --ulimit nofile=1000:2000 $IMG sleep 9 >/dev/null; cat /sys/fs/cgroup/capillary-$(docker inspect -f '{{.Id}}' e2e)/{cpu.max,cpuset.cpus,memory.swap.max} | sed 's/^0$/0-0/' | xargs) $(t docker exec e2e sh -c 'ulimit -n; ulimit -Hn' | xargs)"
+check "memory folders"    "noexec,relatime,size=1024k,mode=700 exec 2048" "$(run --shm-size 2m --tmpfs /run/a:size=1m,mode=700 --mount type=tmpfs,dst=/b --tmpfs /c:exec $IMG sh -c 'mount | sed -n "s/.* .run.a .*nodev,\(.*\)).*/\1/p"; cp /bin/busybox /c/echo; /c/echo exec; df -k /dev/shm | awk "NR > 1 {print \$2}"' | xargs)"
+check "capabilities"      "0000000000000400 000001ffffdfffff" "$(cap() { run "$@" $IMG awk '/CapEff/ {print $2}' /proc/self/status; }; echo $(cap --cap-drop ALL --cap-add NET_BIND_SERVICE; cap --cap-add ALL --cap-drop cap_sys_admin))"
+check "low ports for everyone" "ok"       "$(run -u nobody $IMG sh -c 'nc -l -p 80 2>/dev/null & sleep .2; kill $! && echo ok')"
+run --init $IMG sh -c 'exit 7'; check "init: exit code" 7 $?
+run --init $IMG nosuchprogram >/dev/null 2>&1; check "init: missing program" 127 $?
+t docker rm -f e2e >/dev/null; t docker run -d --name e2e --network none --init $IMG sh -c 'trap "echo bye; exit 3" TERM; (true &); while :; do sleep .1; done' >/dev/null; nap .3
+check "init: no dead processes" "0"       "$(t docker exec e2e ps -o stat | grep -c Z)"
+t docker exec e2e cat /proc/1/exe >/dev/null 2>&1; check "init: engine cannot be opened" 1 $?
+t docker stop e2e >/dev/null;  check "init: signals are passed on" "bye 3" "$(docker logs e2e) $(docker inspect -f '{{.State.ExitCode}}' e2e)"
 
 docker rm -f e2e >/dev/null 2>&1
 t docker run -d --name e2e --network none $IMG sh -c 'echo one; echo two; trap "exit 0" TERM; while :; do sleep 0.1; done' >/dev/null 2>&1
@@ -57,6 +67,7 @@ check "logs"              "one two"   "$(docker logs e2e | xargs)"
 check "logs --tail"       "two"       "$(docker logs --tail 1 e2e)"
 check "exec"              "in 1"      "$(t docker exec e2e sh -c 'echo in $(cat /proc/1/comm | wc -l)')"
 t docker exec e2e sh -c 'exit 5'; check "exec exit code" 5 $?
+t docker exec -d e2e sh -c 'head -c 200000 /dev/zero; echo done > /d'; nap .2; check "exec -d" "done" "$(t docker exec e2e cat /d)"
 check "exec stdin"        "zz"        "$(echo zz | t docker exec -i e2e cat)"
 check "exec cannot mount" "denied"    "$(t docker exec e2e sh -c 'mount -t tmpfs x /mnt 2>/dev/null || echo denied')"
 s=$(date +%s); t docker stop e2e >/dev/null; check "stop is quick" "1" "$(( $(date +%s)-s < (SLOW > 1 ? 9 : 3) ))"
@@ -90,7 +101,7 @@ docker ps -f before=e2e-one >/dev/null 2>&1; check "unknown filter refused" 1 $?
 check "images filter"        "$IMG"      "$(docker images --format '{{.Repository}}:{{.Tag}}' $IMG)"
 check "images without match" ""          "$(docker images -q nosuchimage)"
 t docker rm -f e2e-one e2e-two >/dev/null
-for o in --init "--shm-size 128m" "-v e2evol:/x:odd" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
+for o in "-v e2evol:/x:odd" "--platform linux/s390x"; do run $o $IMG true >/dev/null 2>&1; check "refused: $o" 125 $?; done
 check "own address"          "10.213."   "$(n $IMG hostname -i | grep -o '^10\.213\.')"
 check "none stays offline"   "lo"        "$(run $IMG ls /sys/class/net | xargs)"
 t docker run -d --name e2e -p 18080:80 -p 127.0.0.1::80 $BIG sh -c "$SRV" >/dev/null; up http://127.0.0.1:18080/
@@ -203,6 +214,8 @@ EOF
   check "compose replaces one" "1 e2ec-web-1" "$(comm -13 <(echo "$was") <(dc ps -q | sort) | wc -l) $(dc ps --format '{{.Name}}' web)"
   dc down -t 0; check "compose down" "0 0" "$? $(docker ps -aq -f name=e2ec | wc -l)"
   rm -rf "${c:?}"
+  dk() { t docker "$@"; }; dc() { timeout $((300*SLOW)) docker compose "$@"; }; WEB=18082
+  . tests/compose.sh
 else echo "skipped: the docker compose plugin is not installed"; fi
 check "network prune"        "bridge host none" "$(docker network prune -f >/dev/null; nets)"
 check "bridges and rules are gone" "0 0" "$(ls /sys/class/net | grep -c '^capn-') $( (iptables -S; iptables -t nat -S) | grep -c 'capn-')"

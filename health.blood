@@ -144,7 +144,7 @@ pub fn check(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let argv: Vec<str> = ["/bin/sh", "-c"]
     if h.argv[0] == "CMD" { argv.clear() }
     for i in 1..h.argv.len() { argv.push(h.argv[i].clone()) }
-    let e = Exec { id: "", container: s.id.clone(), argv, env: s.env.clone(), cwd: s.cwd.clone(), user: s.user.clone(), tty: false, stdin: false, privileged: s.privileged }
+    let e = program(s, argv)
     let start = rfc3339(C.time(0))
     let (code, output) = try { look(e, pid, if h.timeout == 0 { 30 * SECOND } else { h.timeout })? } catch { Fault { msg, .. } => (-1i64, msg) }
     // This says nothing about a container that stopped, paused or started again in the meantime.

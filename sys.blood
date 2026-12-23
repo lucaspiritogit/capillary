@@ -18,6 +18,7 @@ pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } 
 @repr(C) pub struct PollSet { a: PollFd, b: PollFd, c: PollFd, d: PollFd = PollFd { fd: -1, events: 0, revents: 0 } }
 @repr(C) pub struct Pair { r: i32, w: i32 }
 @repr(C) pub struct Word { v: i32 }
+@repr(C) pub struct Rlimit { soft: u64, hard: u64 }
 @repr(C) pub struct Sigs { words: [u64; 16] }
 @repr(C) pub struct CapHead { version: u32, pid: i32 }
 @repr(C) pub struct CapData { eff0: u32, perm0: u32, inh0: u32, eff1: u32, perm1: u32, inh1: u32 }
@@ -71,6 +72,7 @@ pub shareable extern service C {
     fn prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
     fn capset(head: CapHead, data: CapData) -> i32 fails { std.os.Errno } = "capset"
     fn winsize(fd: i32, op: u64, ...size: WinSz) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_word(fd: i32, op: u64, ...arg: Word) -> i32 fails { std.os.Errno } = "ioctl"
     fn ioctl(fd: i32, op: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl"
     fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
     fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns"
@@ -80,6 +82,8 @@ pub shareable extern service C {
     fn chroot(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chroot"
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
     fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
+    fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid"
+    fn setrlimit(what: i32, to: Rlimit) -> i32 fails { std.os.Errno } = "setrlimit"
     fn setsid() -> i32 fails { std.os.Errno } = "setsid"
     fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
     fn setdomainname(name: [u8]) -> i32 fails { std.os.Errno } = "setdomainname"

@@ -104,6 +104,13 @@ check "internal network"    "one no"     "$(run --network inside "$IMG" sh -c 'g
 until_ok curl -sf -m 5 "http://127.0.0.1:$((PORT + 2))/"; check "port on a network" 0 $?
 t rm -f one >/dev/null; check "network prune" "apart inside" "$(t network prune -f | sed 1d | sort | xargs)"
 
+# Compose, with the plugin that is on this Mac
+if plugin=$(command -v docker-compose); then
+  mkdir "$DOCKER_CONFIG/cli-plugins"; ln -s "$plugin" "$DOCKER_CONFIG/cli-plugins/docker-compose"
+  dk() { t "$@"; }; dc() { limit 300 docker --context capillary compose "$@"; }; WEB=$((PORT + 10))
+  . tests/compose.sh
+else echo "skipped: docker-compose is not installed"; fi
+
 # Folders that the VM does not have
 mkdir "$d/new"; run -v "$d/new:/m" "$IMG" touch /m/out; check "bind mount is written to" "out" "$(ls "$d/new")"
 other=$(mktemp -d /private/tmp/capmac.XXXXXX); echo from-host >"$other/f"
@@ -136,7 +143,7 @@ t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "
 
 # The VM ends without a warning, right after a pull and a new container
 crash() { kill -9 "$pid"; until_ok ended "$pid"; pid=; sleep 1; } # macOS lets go of the files a little later.
-t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "" "$(t images -q)"
+t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "" "$(t images -q "$IMG")"
 limit 200 docker --context capillary pull -q "$IMG" >/dev/null
 t run -d --name again --restart unless-stopped "$IMG" sleep 1000 >/dev/null
 t run -d --name fresh "$IMG" sleep 1000 >/dev/null; sleep 4

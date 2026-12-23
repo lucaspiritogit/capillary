@@ -111,8 +111,8 @@ fn mounts(s: Spec) -> str {
     let out: Vec<str> = []
     for b in s.binds {
         let name = volume_of(b)
-        let kind = if name.is_empty() { "\"Type\":\"bind\"" } else { "\"Type\":\"volume\",\"Name\":${q(name)},\"Driver\":\"local\"" }
-        out.push("{${kind},\"Source\":${q(b.src)},\"Destination\":${q(b.dst)},\"Mode\":${q(if b.ro { "ro" } else { "" })},\"RW\":${!b.ro},\"Propagation\":\"\"}")
+        let kind = if b.src == "tmpfs" { "\"Type\":\"tmpfs\"" } else if name.is_empty() { "\"Type\":\"bind\"" } else { "\"Type\":\"volume\",\"Name\":${q(name)},\"Driver\":\"local\"" }
+        out.push("{${kind},\"Source\":${q(if b.src == "tmpfs" { "" } else { b.src.clone() })},\"Destination\":${q(b.dst)},\"Mode\":${q(if b.ro { "ro" } else { "" })},\"RW\":${!b.ro},\"Propagation\":\"\"}")
     }
     "[${std.text.join(out, ",")}]"
 }

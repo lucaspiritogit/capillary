@@ -1,0 +1,29 @@
+# One service with every option that Capillary supports, and others around it.
+x-small: &small {image: "${IMG}", command: sleep 1000, stop_grace_period: 0s}
+services:
+  main:
+    <<: *small
+    depends_on: {job: {condition: service_completed_successfully}, beat: {condition: service_healthy}, many: {condition: service_started}}
+    env_file: [file.env]
+    configs: [{source: conf, target: /etc/conf}, {source: inline, target: /etc/inline}]
+    secrets: [{source: password, target: renamed}]
+    extra_hosts: ["far:10.1.2.3"]
+    init: true
+    tmpfs: ["/run:size=1m"]
+    volumes: ["kept:/kept", {type: tmpfs, target: /mem, tmpfs: {size: 2097152, mode: 01777}}]
+    ulimits: {nofile: {soft: 1000, hard: 2000}}
+    shm_size: 10m
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    sysctls: {net.core.somaxconn: 777}
+    cpus: 0.5
+    mem_limit: 50m
+    post_start: [{command: touch /hooked}]
+  job: {<<: *small, command: "sh -c 'echo job done'"}
+  beat: {<<: *small, command: "sh -c 'sleep 1; touch /ok; exec sleep 1000'", healthcheck: {test: test -f /ok, interval: 200ms, retries: 100}}
+  many: {<<: *small, deploy: {resources: {limits: {cpus: "0.25", memory: 30M, pids: 40}, reservations: {memory: 10M}}}}
+  extra: {<<: *small, profiles: [more]}
+volumes: {kept: {}}
+configs: {conf: {file: ./file.env}, inline: {content: "in the file"}}
+secrets: {password: {file: ./password}}

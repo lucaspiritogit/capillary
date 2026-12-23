@@ -5,7 +5,7 @@ pub const SYS_OPEN_TREE: i64 = 428
 const SYS_MOVE_MOUNT: i64 = 429
 const NS_NET: i32 = 0x40000000
 /// Docker's default capability set without MKNOD, so a container cannot make device files.
-const CAPS: u64 = 0xa00425fb
+pub const CAPS: u64 = 0xa00425fb
 
 /// Keeps a container from being started twice, and from being started or removed while its files are being copied.
 pub fn lock_container(s: Spec) -> i32 needs { C, std.sys.Fs } fails { Fault } {
@@ -113,9 +113,9 @@ pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
     begin_checks(s)?
 }
 
-/// Applies memory and process limits through whichever cgroup version the host uses.
+/// Applies limits through whichever cgroup version the host uses.
 fn limit(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
-    if s.memory == 0 && s.pids == 0 { return }
+    if s.memory == 0 && s.pids == 0 && s.groups.is_empty() { return }
     let v2 = exists("/sys/fs/cgroup/cgroup.controllers")
     if v2 { let _ = (try put("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids")).ok() }
     let mem = if v2 { "/sys/fs/cgroup/capillary-${s.id}" } else { "/sys/fs/cgroup/memory/capillary-${s.id}" }
@@ -131,6 +131,13 @@ fn limit(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
         mkdirs(pids)
         put("${pids}/pids.max", "${s.pids}")?
         put("${pids}/cgroup.procs", "${pid}")?
+    }
+    for g in s.groups {
+        let cut = g.find(" ") ?? g.len()
+        let _ = (try put("/sys/fs/cgroup/cgroup.subtree_control", "+${sub(g, 0, g.find(".") ?? 0)}")).ok()
+        mkdirs(mem)
+        put("${mem}/${sub(g, 0, cut)}", sub(g, cut + 1, g.len()))?
+        put("${mem}/cgroup.procs", "${pid}")?
     }
 }
 
@@ -180,8 +187,14 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     mnt("proc", "/proc", "proc", 14, "")?
     mnt("sysfs", "/sys", "sysfs", 15, "")?
     mnt("tmpfs", "/dev", "tmpfs", 2, "mode=755,size=65536k")?
-    devices(pty)?
-    if own_net(s) { loopback()? }
+    devices(pty, s.shm)?
+    if own_net(s) {
+        loopback()?
+        // As in Docker, every user can open ports below 1024 and send a ping.
+        put("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")?
+        put("/proc/sys/net/ipv4/ping_group_range", "0 2147483647")?
+    }
+    for v in s.sysctls { let cut = v.find("=") ?? v.len(); put("/proc/sys/${sub(v, 0, cut).replace(".", "/")}", sub(v, cut + 1, v.len()))? }
     place(extra[0], Bind { src: "", dst: "/etc/resolv.conf", ro: false })?
     place(extra[1], Bind { src: "", dst: "/etc/hostname", ro: false })?
     place(extra[2], Bind { src: "", dst: "/etc/hosts", ro: false })?
@@ -194,13 +207,14 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     if s.readonly { mnt("", "/", "", 4133, "")? }
     let _ = must(try C.sethostname(s.hostname), "set host name")?
     if !s.domainname.is_empty() { let _ = must(try C.setdomainname(s.domainname), "set domain name")? }
-    become(s.user, s.privileged, s.cwd, s.argv, s.env)?
+    become(program(s, s.argv), s.init)?
 }
 
 /// Takes hold of host folders before leaving the host's file system.
 pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
     let held: Vec<i64> = []
     for b in binds {
+        if b.src == "tmpfs" { held.push(-1); continue }
         held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
     }
     held
@@ -254,7 +268,7 @@ pub fn use_terminal(tty: i32) needs { C } fails { Fault } {
     for fd in 0..3i32 { let _ = must(try C.dup2(tty, fd), "terminal")? }
 }
 
-fn devices(pty: i32) needs { C } fails { Fault } {
+fn devices(pty: i32, shm: i64) needs { C } fails { Fault } {
     let nodes: Vec<(str, u64)> = [("null", 259), ("zero", 261), ("full", 263), ("random", 264), ("urandom", 265), ("tty", 1280)]
     let old = C.umask(0)
     for n in nodes { let _ = must(try C.mknod(z("/dev/${n.0}"), 8630, n.1), "make /dev/${n.0}")? }
@@ -264,7 +278,7 @@ fn devices(pty: i32) needs { C } fails { Fault } {
     mkdirs("/dev/pts")
     mkdirs("/dev/shm")
     mnt("devpts", "/dev/pts", "devpts", 10, "newinstance,ptmxmode=0666,mode=0620,gid=5")?
-    mnt("shm", "/dev/shm", "tmpfs", 14, "mode=1777,size=65536k")?
+    mnt("shm", "/dev/shm", "tmpfs", 14, "mode=1777,size=${if shm > 0 { shm } else { 67108864 }}")?
 }
 
 fn loopback() needs { C } fails { Fault } {
@@ -288,6 +302,12 @@ fn file(path: str, text: str) needs { C } fails { Fault } {
 
 /// Attaches a held host folder or file at its place inside the container.
 pub fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
+    if b.src == "tmpfs" {
+        mkdirs(b.dst)
+        let (flags, data) = tmpfs(b.opts)?
+        mnt("tmpfs", b.dst, "tmpfs", flags, data)?
+        return
+    }
     let fd = tree.to_i32()
     let is_dir = exists_in(fd)
     if is_dir { mkdirs(b.dst) } else {
@@ -346,10 +366,16 @@ pub fn number(s: str) -> Option<u32> {
     if n <= 2147483647 { .Some(n.to_u32()) } else { .None }
 }
 
-/// Switches to the container's user with reduced privileges and runs the program.
-pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<str>) needs { C } fails { Fault } {
-    let parts = user.split(":")
-    let name = if user.is_empty() { "0" } else { parts[0].clone() }
+/// A program to run in a container, with the container's own settings.
+pub fn program(s: Spec, argv: Vec<str>) -> Exec {
+    Exec { id: "", container: s.id.clone(), argv: argv.clone(), env: s.env.clone(), cwd: s.cwd.clone(), user: s.user.clone(), tty: false, stdin: false, privileged: s.privileged, caps: s.caps, limits: s.limits.clone() }
+}
+
+/// Switches to the container's user with reduced privileges and runs the program. With `init`, this process
+/// stays and the program becomes its child.
+pub fn become(x: Exec, init: bool) needs { C } fails { Fault } {
+    let parts = x.user.split(":")
+    let name = if x.user.is_empty() { "0" } else { parts[0].clone() }
     let uid = match lookup("/etc/passwd", name, 2) {
         .Some(n) => n,
         .None => match number(name) { .Some(n) => n, .None => fail fault(400, "unable to find user ${name}") },
@@ -367,22 +393,26 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
             if f.len() > 5 && f[2] == "${uid}" { home = f[5].clone(); break }
         }
     }
-    let where = if cwd.is_empty() { "/" } else { cwd.clone() }
+    let where = if x.cwd.is_empty() { "/" } else { x.cwd.clone() }
     mkdirs(where)
     let _ = must(try C.chdir(z(where)), "enter ${where}")?
-    if !privileged {
+    let all: u64 = 0xffffffffffffffff
+    for l in x.limits { let _ = must(try C.setrlimit(l.what, Rlimit { soft: if l.soft < 0 { all } else { l.soft.to_u64() }, hard: if l.hard < 0 { all } else { l.hard.to_u64() } }), "set limit ${LIMITS[l.what.to_u64()]}")? }
+    if !x.privileged {
         for cap in 0..64u64 {
-            if (CAPS >> cap) & 1 == 0 { let _ = (try C.prctl(24, cap, 0, 0, 0)).ok() }
+            if (x.caps >> cap) & 1 == 0 { let _ = (try C.prctl(24, cap, 0, 0, 0)).ok() }
         }
     }
     let _ = must(try C.setgroups(0, 0), "set groups")?
     let _ = must(try C.setgid(gid), "set group")?
-    if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !privileged {
-        drop_rights()?
+    if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !x.privileged {
+        drop_rights(x.caps)?
     }
-    if !privileged { let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
-    if argv.is_empty() { fail fault(400, "no command specified") }
-    let full = env.clone()
+    if !x.privileged { let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
+    if x.argv.is_empty() { fail fault(400, "no command specified") }
+    if init { stay_first()? }
+    let argv = x.argv.clone()
+    let full = x.env.clone()
     if !has(full, "HOME=") { full.push("HOME=${home}") }
     let prog = argv[0].clone()
     let e: i32 = 2
@@ -397,10 +427,43 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
     fail fault(400, if e == 2 { "exec: \"${prog}\": executable file not found in $$PATH" } else if e == 13 { "exec: \"${prog}\": permission denied" } else { "exec: \"${prog}\": errno ${e}" })
 }
 
-/// Leaves this process only the capabilities of a container's root.
-pub fn drop_rights() needs { C } fails { Fault } {
-    let c = CAPS.to_u32()
-    let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: c, perm0: c, inh0: 0, eff1: 0, perm1: 0, inh1: 0 }), "drop capabilities")?
+/// Continues in a child and leaves this process as the container's first one, which passes on signals and
+/// collects every process that ends.
+fn stay_first() needs { C } fails { Fault } {
+    let every = Sigs { words: [0xffffffffffffffff; 16] }
+    let _ = must(try C.sigprocmask(2, every, 0), "block signals")?
+    let kid = must(try C.fork(), "fork")?
+    if kid == 0 {
+        // With a terminal, Ctrl-C then only reaches the program. The signal is for taking the terminal from behind.
+        let _ = C.signal(22, 1)
+        let _ = (try C.setpgid(0, 0)).ok()
+        let _ = (try C.ioctl_word(0, 0x5410, Word { v: C.getpid() })).ok()
+        reset_signals()
+        return
+    }
+    close_rest(-1, -1, -1)
+    // This is still the engine's program, which nobody in the container may open.
+    let _ = (try C.prctl(4, 0, 0, 0, 0)).ok()
+    let bell = C.signalfd(-1, every, O_CLOEXEC) ?? -1
+    let info: [u8; 128] = [0; 128]
+    while (C.read(bell, mut info) ?? 0) > 0 {
+        if info[0] != 17 { let _ = (try C.kill(kid, info[0].to_i32())).ok(); continue }
+        loop {
+            let st = Word { v: 0 }
+            let gone = C.waitpid(-1, mut st, 1) ?? 0
+            if gone <= 0 { break }
+            let sig = st.v & 127
+            if gone == kid { C.exit_now(if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }) }
+        }
+    }
+    C.exit_now(1)
+}
+
+/// Leaves this process, which is root, only these capabilities.
+pub fn drop_rights(caps: u64) needs { C } fails { Fault } {
+    let lo = (caps & 0xffffffff).to_u32()
+    let hi = (caps >> 32).to_u32()
+    let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: lo, perm0: lo, inh0: 0, eff1: hi, perm1: hi, inh1: 0 }), "drop capabilities")?
 }
 
 pub fn has(list: Vec<str>, prefix: str) -> bool {

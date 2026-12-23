@@ -11,15 +11,21 @@ pub struct Image {
     health: Option<Health> = .None, stop_signal: str = "",
 }
 
-/// `anon` marks a volume that was made only for this container.
+/// `anon` marks a volume that was made only for this container. For files in memory, `src` is `tmpfs` and
+/// `opts` holds the mount options.
 @derive(std.Json)
-pub struct Bind { src: str, dst: str, ro: bool, anon: bool = false }
+pub struct Bind { src: str, dst: str, ro: bool, anon: bool = false, opts: str = "" }
+
+/// A resource limit of each process, by its number in Linux.
+@derive(std.Json)
+pub struct Limit { what: i32, soft: i64, hard: i64 }
 
 /// A container port and where the host publishes it. Host port 0 means any free one.
 @derive(std.Json)
 pub struct Port { ip: str, host: u16, port: u16 }
 
 /// Everything needed to start a container. Only its name and restart policy change after it is created.
+/// `groups` holds limits for cgroup v2, such as `cpu.max 50000 100000`.
 /// `tries` limits the policy `on-failure`, and a negative `stop_timeout` is no limit. Without one it is 10 seconds.
 @derive(std.Json)
 pub struct Spec {
@@ -29,6 +35,7 @@ pub struct Spec {
     net: str, binds: Vec<Bind>, memory: u64, pids: u64, publish: Vec<Port>,
     dns: Vec<str> = [], dns_search: Vec<str> = [], dns_options: Vec<str> = [], hosts: Vec<str> = [], domainname: str = "",
     health: Option<Health> = .None, restart: str = "no", tries: u64 = 0, stop_signal: str = "", stop_timeout: Option<i64> = .None,
+    caps: u64 = CAPS, limits: Vec<Limit> = [], groups: Vec<str> = [], sysctls: Vec<str> = [], shm: i64 = 0, init: bool = false,
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }

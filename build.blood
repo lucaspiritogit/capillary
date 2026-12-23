@@ -107,11 +107,13 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
             b.img.labels = with_label(b.img.labels, f.key_str()?, f.value.as_str()?)
         }
     }
-    b.img.created = rfc3339(C.time(0))
     for l in b.img.layers { if exists("${ROOT}/layers/${l}.built") { b.img.size = b.img.size + (std.num.parse_u64(slurp("${ROOT}/layers/${l}.built") ?? "0") ?? 0) } }
     b.img.name = ""
     b.img.digest = ""
+    b.img.created = ""
     b.img.id = sha(std.json.encode<Image>(b.img))
+    // An image that did not change keeps its ID and date, so Compose keeps its containers.
+    b.img.created = match load_image(b.img.id) { .Some(i) => i.created, .None => rfc3339(C.time(0)) }
     let tags: Vec<str> = []
     for p in r.query.split("&") { if p.starts_with("t=") { tags.push(decode(sub(p, 2, p.len()))) } }
     if b.quiet { let _ = (try chunk(conn, "{\"stream\":${q("${b.img.id}\n")}}\r\n")).ok() }
