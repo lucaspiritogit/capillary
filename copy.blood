@@ -6,7 +6,7 @@ namespace capillary
 pub fn archive(conn: i32, r: Req, s: Spec, mut carry: std.bytes.Bytes) -> bool needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
     let path = param(r, "path")
     if path.is_empty() { fail fault(400, "the path is missing") }
-    // Starting waits for this lock, so a stopped container stays stopped while its files are in use.
+    // Starting and removing wait for this lock, so a stopped container stays as it is while its files are in use.
     let lock = lock_container(s)?
     defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
     if r.method != "PUT" {

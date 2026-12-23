@@ -7,10 +7,12 @@ const NS_NET: i32 = 0x40000000
 /// Docker's default capability set without MKNOD, so a container cannot make device files.
 const CAPS: u64 = 0xa00425fb
 
-/// Keeps a container from being started twice, or while its files are being copied.
-pub fn lock_container(s: Spec) -> i32 needs { C } fails { Fault } {
+/// Keeps a container from being started twice, and from being started or removed while its files are being copied.
+pub fn lock_container(s: Spec) -> i32 needs { C, std.sys.Fs } fails { Fault } {
     let lock = must(try C.open(z("${cdir(s.id)}/spec.json"), O_RDONLY | O_CLOEXEC, 0), "open container lock")?
     let _ = must(try C.flock(lock, 2), "container lock")?
+    // It may have been removed while this waited.
+    if !exists("${cdir(s.id)}/spec.json") { let _ = C.close(lock); fail fault(404, "No such container: ${s.name}") }
     lock
 }
 

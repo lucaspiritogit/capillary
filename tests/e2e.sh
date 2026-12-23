@@ -237,7 +237,16 @@ check "cp archive cannot escape" "0 /mnt/tmp/e2e-1 /tmp/e2e-2" "$(ls /tmp | grep
 cp_ - e2e:/mnt <"$d/dev.tar"; check "cp refuses device files" "1" $?
 t docker rm -f e2e >/dev/null
 t docker create --name e2e --read-only $IMG true >/dev/null; cp_ "$d/ev" e2e:/x; check "cp respects --read-only" "1" $?
-t docker rm e2e >/dev/null; rm -rf "$d/cp" "$d/out" "$d"/r "$d"/r2 "$d/ev" "$d"/*.tar
+t docker rm e2e >/dev/null
+# Start and remove a container while a slow client still copies from it, in both orders
+for first in start "rm -f"; do
+  id=$(t docker create --name e2e --network none $IMG sleep 7654); cp_ "$d/r" e2e:/r
+  curl -s -o /dev/null --limit-rate 2M --unix-socket /run/capillary.sock "http://x/containers/e2e/archive?path=/r" & nap .3
+  t docker $first e2e >/dev/null 2>&1 & nap .3
+  if [ "$first" == start ]; then t docker rm -f e2e >/dev/null; else t docker start e2e >/dev/null 2>&1; fi; code=$?; wait
+  check "$first and its opposite during cp" "$([ "$first" == start ] && echo 0 || echo 1) 0 0 0" "$code $(pgrep -fxc 'sleep 7654') $(docker ps -aq | wc -l) $(ls -d /var/lib/capillary/containers/$id 2>/dev/null | wc -l)"
+done
+rm -rf "$d/cp" "$d/out" "$d"/r "$d"/r2 "$d/ev" "$d"/*.tar
 file 'RUN sleep 60';         timeout $((2*SLOW)) docker build "$d" >/dev/null 2>&1; nap .5
 check "cancelled build stops" "0 0"      "$(echo $(docker ps -q | wc -l) $(ls /var/lib/capillary/tmp | wc -l))"
 head -c 60000000 /dev/urandom >"$d/big"; printf 'FROM scratch\nCOPY big /\n' >"$d/Dockerfile"

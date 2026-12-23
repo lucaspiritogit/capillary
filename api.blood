@@ -110,6 +110,8 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         send(conn, 201, json, "{\"Id\":${q(s.id)},\"Warnings\":[${warn}]}")?
     } else if a == "containers" && r.method == "DELETE" {
         let s = find(b)?
+        let lock = lock_container(s)?
+        defer { let _ = C.close(lock) }
         if pid_of(s.id) > 0 {
             if !flag(r, "force") { fail fault(409, "container ${s.name} is running: stop it first or use force") }
             stop(s, 9, 10)
