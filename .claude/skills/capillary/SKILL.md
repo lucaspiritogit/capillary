@@ -7,7 +7,7 @@ description: Run, build, inspect and clean up containers with Capillary, a small
 
 Capillary runs ordinary Docker images. You drive it with `cap-docker`, which is the normal Docker CLI pointed at Capillary's socket. The arguments are the same as for `docker`. On Linux, plain `docker` talks to a different engine, if one is installed at all.
 
-On macOS, Capillary forwards to the Docker that is already there. Plain `docker` shows the same containers, images and volumes, including the user's own, so be careful what you remove. Everything Docker supports works.
+On macOS, the engine runs in a small Linux virtual machine of its own. Plain `docker` talks to a different engine there too. Published ports open on 127.0.0.1, and only folders below `/Users` can be mounted.
 
 ## Check that it is ready
 
@@ -18,7 +18,7 @@ cap-docker version
 - **Works:** go on.
 - **`cap-docker: not found`:** Capillary is not installed. In a clone of its repository, run `./install.sh`. The Docker CLI is also needed: see the README.
 - **`docker: not found`:** only the CLI is missing. The README has the command that installs it alone.
-- **Cannot connect:** the engine is not running. Start it as below. On macOS, Docker must be running first.
+- **Cannot connect:** the engine is not running. Start it as below.
 - **`sudo` asks for a password:** you cannot type it. Ask the user to run `sudo capillary` in their own terminal.
 
 Start the engine in the background on Linux:
@@ -63,7 +63,7 @@ curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8080/
 
 ## Connect two containers
 
-On macOS, use a network as with Docker: `cap-docker network create`, then `run --network`. On Linux, containers reach each other by IP address. Names do not resolve, and there are no custom networks.
+Containers reach each other by IP address. Names do not resolve, and there are no custom networks.
 
 ```sh
 cap-docker run -d --name cache redis:alpine
@@ -119,9 +119,7 @@ Never remove containers, images or volumes that you did not create, and never re
 
 ## What it cannot do
 
-This list is for Linux. On macOS, Docker does the work and none of it applies.
-
-On Linux, Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
+Capillary refuses what it does not support, with a message such as `capillary does not support ... yet`. Do not retry the same command. Work around it, or tell the user.
 
 - **No Compose.** Start each service with `run`, and connect them as shown above.
 - **No** custom networks, `docker cp`, `stats`, `volume` or `network` commands, registry logins, `push`, restart policies, health checks, `--cpus`, `--gpus` or `--init`.
