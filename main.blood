@@ -1,0 +1,75 @@
+/// The daemon: waits for connections and finished containers, and keeps nothing else in memory.
+/// Each connection gets its own short-lived process, so a crash there cannot stop the engine.
+namespace capillary
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { C, std.os.Libc, std.sys.SystemFs } {
+        try { daemon()?; 0 } catch {
+            Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
+        }
+    }
+}
+
+fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes"] { mkdirs("${ROOT}/${d}") }
+    let _ = must(try C.chmod(z(ROOT), 448), "protect ${ROOT}")?
+    if (try std.os.unix_connect(SOCK)) is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        fail fault(500, "already running on ${SOCK}")
+    }
+    let _ = (try C.unlink(z(SOCK))).ok()
+    recover()
+    let old = C.umask(127)
+    let listener = try { std.os.unix_listen(SOCK, 128)? } catch { std.os.Errno { code } => fail fault(500, "cannot listen on ${SOCK}, errno ${code} (run as root)") }
+    let _ = C.umask(old)
+    defer std.os.close_quiet(move listener)
+    let door = listener.borrow().raw_fd()
+
+    let _ = C.signal(13, 1)
+    let mask = Sigs { words: [0; 16] }
+    mask.words[0] = 65536
+    let _ = must(try C.sigprocmask(0, mask, 0), "block SIGCHLD")?
+    let bell = must(try C.signalfd(-1, mask, O_CLOEXEC), "signalfd")?
+    // Containers become children of this process once the request that started them ends.
+    let _ = must(try C.prctl(36, 1, 0, 0, 0), "become subreaper")?
+    std.sys.Stdio.eprintln("capillary is listening on ${SOCK}")
+
+    let buf: [u8; 128] = [0; 128]
+    while true {
+        let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(-1) }
+        let _ = (try C.poll(mut set, 2, -1)).ok()
+        if set.b.revents != 0 {
+            let _ = (try C.read(bell, mut buf)).ok()
+            reap()
+        }
+        if set.a.revents != 0 {
+            let conn = C.accept4(door, 0, 0, O_CLOEXEC) ?? -1
+            if conn < 0 { continue }
+            let kid = C.fork() ?? -1
+            if kid == 0 {
+                let _ = C.close(door)
+                let _ = C.close(bell)
+                let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
+                serve(conn)
+                C.exit_now(0)
+            }
+            let _ = C.close(conn)
+        }
+    }
+}
+
+/// After a crash or reboot, marks containers that are no longer running as stopped.
+fn recover() needs { C, std.sys.Fs } {
+    for s in all_specs() {
+        let pid = pid_of(s.id)
+        if pid > 0 {
+            // Only stop it if it is really ours: the number may belong to something else by now.
+            if slurp("${cdir(s.id)}/ident") is .Some(was) { if was == identity(pid) { let _ = (try C.kill(pid, 9)).ok() } }
+            let _ = (try C.unlink(z("${cdir(s.id)}/pid"))).ok()
+            let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
+            let _ = (try spit(exit_path(s.id), "137")).ok()
+        }
+    }
+    let _ = (try std.sys.Fs.remove_tree("${ROOT}/tmp")).ok()
+    mkdirs("${ROOT}/tmp")
+}

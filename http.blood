@@ -1,0 +1,160 @@
+/// A small HTTP/1.1 server side for the Docker API: one process per connection.
+namespace capillary
+
+pub struct Req { method: str, path: str, query: str, head: str, body: std.bytes.Bytes, extra: std.bytes.Bytes }
+
+/// Reads one request. `carry` keeps bytes that arrived early for the next one.
+pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C } {
+    let buf: [u8; 16384] = [0; 16384]
+    let cut: u64 = 0
+    loop {
+        let d = carry.view_of()
+        cut = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+        if cut < d.len() { break }
+        if d.len() > 65536 { return .None }
+        let n = C.read(conn, mut buf) ?? 0
+        if n <= 0 { return .None }
+        carry.push_bytes(buf[0..n.to_u64()])
+    }
+    let head = std.text.from_utf8_lossy(carry.view_of()[0..cut])
+    carry.consume(cut + 4)
+    let words = head.lines()[0].split(" ")
+    if words.len() < 3 { return .None }
+    let target = words[1].clone()
+    let mark = target.find("?") ?? target.len()
+    let query = if mark < target.len() { sub(target, mark + 1, target.len()) } else { "" }
+    let body = std.bytes.Bytes.new()
+    if header(head, "transfer-encoding") == "chunked" {
+        loop {
+            let end: u64 = 0
+            loop {
+                let d = carry.view_of()
+                end = std.bytes.find(d, 0, d.len(), "\r\n")
+                if end < d.len() { break }
+                if !more(conn, mut carry) { return .None }
+            }
+            let size: u64 = 0
+            for b in carry.view_of()[0..end] {
+                let .Some(v) = std.enc.hex_nibble(b) else { break }
+                if size > 16777216 { return .None }
+                size = size * 16 + v.to_u64()
+            }
+            while carry.len() < end + 4 + size { if !more(conn, mut carry) { return .None } }
+            body.push_bytes(carry.view_of()[end + 2..end + 2 + size])
+            carry.consume(end + 4 + size)
+            if size == 0 { break }
+        }
+    } else {
+        let len = std.num.parse_u64(header(head, "content-length")) ?? 0
+        if len > 16777216 { return .None }
+        while carry.len() < len { if !more(conn, mut carry) { return .None } }
+        body.push_bytes(carry.view_of()[0..len])
+        carry.consume(len)
+    }
+    .Some(Req { method: words[0].clone(), path: sub(target, 0, mark), query, head, body, extra: std.bytes.Bytes.new() })
+}
+
+fn more(conn: i32, mut carry: std.bytes.Bytes) -> bool needs { C } {
+    let buf: [u8; 16384] = [0; 16384]
+    let n = C.read(conn, mut buf) ?? 0
+    if n <= 0 { return false }
+    carry.push_bytes(buf[0..n.to_u64()])
+    true
+}
+
+pub fn header(head: str, name: str) -> str {
+    for l in head.lines() {
+        let at = l.find(":") ?? 0
+        if at > 0 && lower(l[0..at]) == name { return lower(l[at + 1..l.len()].trim()) }
+    }
+    ""
+}
+
+/// A query parameter, percent-decoded, or an empty string.
+pub fn param(r: Req, name: str) -> str {
+    for p in r.query.split("&") {
+        if p.starts_with("${name}=") { return decode(p[name.len() + 1..p.len()]) }
+    }
+    ""
+}
+
+pub fn flag(r: Req, name: str) -> bool {
+    let v = param(r, name)
+    v == "1" || v == "true" || v == "True"
+}
+
+pub fn decode(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == 37 && i + 2 < d.len() {
+            if std.enc.hex_nibble(d[i + 1]) is .Some(hi) {
+                if std.enc.hex_nibble(d[i + 2]) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(if d[i] == 43 { 32 } else { d[i] })
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn send(conn: i32, status: u16, kind: str, body: str) needs { C } fails { std.os.Errno } {
+    let word = if status < 300 { "OK" } else { "Error" }
+    if status == 204 || status == 304 {
+        write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\n\r\n")?
+    } else {
+        write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\nOstype: linux\r\nServer: capillary/0.0.1 (linux)\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    }
+}
+
+pub fn begin_chunks(conn: i32, kind: str) needs { C } fails { std.os.Errno } {
+    write_all(conn, "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nContent-Type: ${kind}\r\nTransfer-Encoding: chunked\r\n\r\n")?
+}
+
+pub fn chunk(conn: i32, data: [u8]) needs { C } fails { std.os.Errno } {
+    if data.len() == 0 { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str(hexlen(data.len()))
+    out.push_bytes("\r\n")
+    out.push_bytes(data)
+    out.push_bytes("\r\n")
+    write_all(conn, out.view_of())?
+}
+
+pub fn end_chunks(conn: i32) needs { C } fails { std.os.Errno } { write_all(conn, "0\r\n\r\n")? }
+
+fn hexlen(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let shift: u64 = 28
+    loop {
+        out.push_byte(std.enc.hex_digit_lower((n >> shift) & 15))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+    out.to_str() ?? "0"
+}
+
+/// Hands the connection over to raw streaming, as `docker run` and `docker exec` expect.
+pub fn hijack(conn: i32, r: Req, tty: bool) needs { C } fails { std.os.Errno } {
+    let kind = if tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" }
+    if header(r.head, "upgrade") == "tcp" {
+        write_all(conn, "HTTP/1.1 101 UPGRADED\r\nContent-Type: ${kind}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")?
+    } else { write_all(conn, "HTTP/1.1 200 OK\r\nContent-Type: ${kind}\r\n\r\n")? }
+}
+
+/// One piece of output, labelled as stdout (1) or stderr (2) unless a terminal merges them.
+pub fn frame(tty: bool, stream: u8, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if !tty {
+        out.push_byte(stream)
+        out.push_bytes([0u8, 0u8, 0u8])
+        out.push_u32_be(data.len().to_u32())
+    }
+    out.push_bytes(data)
+    out
+}

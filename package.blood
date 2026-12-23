@@ -1,0 +1,17 @@
+/// capillary: a small container engine for Linux and WSL2 that speaks the Docker Engine API.
+Package {
+    name: "capillary"
+    version: "0.0.1"
+    entry: "capillary.main"
+    deps: [Dep { name: "tar", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: [
+            "fork", "_exit", "execve", "waitpid", "kill", "read", "write", "close", "open", "dup2", "pipe2",
+            "poll", "accept4", "shutdown", "signalfd", "sigprocmask", "signal", "prctl", "capset", "ioctl", "fcntl",
+            "unshare", "setns", "mount", "umount2", "pivot_root", "chroot", "chdir", "setsid", "sethostname",
+            "setuid", "setgid", "setgroups", "mkdir", "mkfifo", "mknod", "lchown", "chmod", "symlink", "link", "unlink",
+            "setxattr", "umask", "usleep", "time", "inotify_init1", "inotify_add_watch", "posix_openpt", "grantpt",
+            "unlockpt", "ptsname_r", "getpid", "syscall", "utimensat", "socket", "rmdir",
+        ]
+    }
+}

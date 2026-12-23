@@ -1,0 +1,104 @@
+/// What the engine keeps on disk. There is no in-memory state: every request reads these files.
+namespace capillary
+
+pub const ROOT: str = "/var/lib/capillary"
+pub const SOCK: str = "/run/capillary.sock"
+
+@derive(std.Json)
+pub struct Image {
+    name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
+    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str,
+}
+
+@derive(std.Json)
+pub struct Bind { src: str, dst: str, ro: bool }
+
+/// Everything needed to start a container, fixed when it is created.
+@derive(std.Json)
+pub struct Spec {
+    id: str, name: str, image: str, image_id: str, created: i64, layers: Vec<str>,
+    argv: Vec<str>, env: Vec<str>, cwd: str, user: str, hostname: str, labels: str,
+    tty: bool, open_stdin: bool, attach_stdin: bool, auto_remove: bool, privileged: bool, readonly: bool,
+    net: str, binds: Vec<Bind>, memory: u64, pids: u64,
+}
+
+pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }
+pub fn exit_path(id: str) -> str { "${ROOT}/exits/${id}" }
+
+pub fn load_spec(id: str) -> Option<Spec> needs { C } {
+    let text = slurp("${cdir(id)}/spec.json")?
+    (try std.json.decode<Spec>(text)).ok()
+}
+
+pub fn all_specs() -> Vec<Spec> needs { C, std.sys.Fs } {
+    let out: Vec<Spec> = []
+    let entries = (try std.sys.Fs.list("${ROOT}/containers")).ok() ?? []
+    for e in entries { if load_spec(e.name) is .Some(s) { out.push(s.clone()) } }
+    out.sort_by({ (a: Spec, b: Spec) -> Ordering => b.created.cmp(a.created) })
+    out
+}
+
+/// Finds a container by full ID, name, or an unambiguous ID prefix.
+pub fn find(key: str) -> Spec needs { C, std.sys.Fs } fails { Fault } {
+    let want = if key.starts_with("/") { sub(key, 1, key.len()) } else { key.clone() }
+    let hit: Option<Spec> = .None
+    let hits: u64 = 0
+    for s in all_specs() {
+        if s.id == want || s.name == want { return s.clone() }
+        if want.len() > 0 && s.id.starts_with(want) { hit = .Some(s.clone()); hits = hits + 1 }
+    }
+    if hits > 1 { fail fault(400, "multiple containers match ${want}") }
+    match move hit { .Some(s) => s, .None => fail fault(404, "No such container: ${want}") }
+}
+
+pub fn pid_of(id: str) -> i32 needs { C } {
+    let text = slurp("${cdir(id)}/pid") ?? "0"
+    (std.num.parse_i64(text) ?? 0).to_i32()
+}
+
+pub fn exit_of(id: str) -> Option<i64> needs { C } {
+    let text = slurp(exit_path(id))?
+    (try std.num.parse_i64(text)).ok()
+}
+
+pub fn image_path(name: str) -> str { "${ROOT}/images/${name.replace("/", "%")}.json" }
+
+pub fn load_image(name: str) -> Option<Image> needs { C, std.sys.Fs } {
+    if slurp(image_path(canonical(name))) is .Some(t) { return (try std.json.decode<Image>(t)).ok() }
+    for i in all_images() {
+        let bare = sub(i.id, 7, i.id.len())
+        if i.id == name || (name.len() >= 12 && bare.starts_with(name)) { return .Some(i.clone()) }
+    }
+    .None
+}
+
+pub fn all_images() -> Vec<Image> needs { C, std.sys.Fs } {
+    let out: Vec<Image> = []
+    let entries = (try std.sys.Fs.list("${ROOT}/images")).ok() ?? []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        if slurp("${ROOT}/images/${e.name}") is .Some(t) {
+            if (try std.json.decode<Image>(t)) is .Ok(i) { out.push(i.clone()) }
+        }
+    }
+    out
+}
+
+/// 32 random bytes as hex, for container IDs.
+pub fn new_id() -> str needs { C } fails { Fault } {
+    let fd = must(try C.open(z("/dev/urandom"), O_RDONLY | O_CLOEXEC, 0), "open urandom")?
+    let buf: [u8; 32] = [0; 32]
+    let n = must(try C.read(fd, mut buf), "read urandom")?
+    let _ = C.close(fd)
+    if n != 32 { fail fault(500, "short random read") }
+    hex(buf)
+}
+
+pub fn hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in data {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
