@@ -73,9 +73,9 @@ cap-docker run --rm --network shop redis:alpine redis-cli -h db ping
 ```
 
 - **Names:** the container's name, its short ID and any `--network-alias` work, also as `db.shop`. Several containers can share an alias. On the default network there are only IP addresses, as in Docker.
-- **Isolation:** networks cannot reach each other. With `--internal`, a network has no way out either, and outside names do not resolve on it. As in Docker, its containers can still reach this computer at the network's gateway address.
+- **Isolation:** networks cannot reach each other. With `--internal`, a network has no way out either, and outside names do not resolve on it. As in Docker, its containers can still reach this computer at the network's gateway address, and ports of a container that is only on internal networks are not published. The CLI prints a warning then. If you connect it to another network later, restart it to open them.
 - **Several networks:** give `--network` more than once, or use `network connect` and `network disconnect`, also while the container runs. `--network container:NAME` shares the network of another container.
-- **Addresses:** networks get a /24 from `10.214.0.0/16`, unless you give a `--subnet`. `--ip`, `--add-host` with `host-gateway`, and `--dns` work too. On a Mac, `host-gateway` is the Mac. It reaches programs there that listen on all addresses, not only on `127.0.0.1`.
+- **Addresses:** networks get a /24 from `10.214.0.0/16`, or from `192.168.0.0/16` if this computer already has routes there, unless you give a `--subnet`. `--ip`, `--add-host` with `host-gateway`, and `--dns` work too. On a Mac, `host-gateway` is the Mac. It reaches programs there that listen on all addresses, not only on `127.0.0.1`.
 
 Only TCP ports over IPv4 can be published, and networks are IPv4 only. A container on a network of your own cannot run a DNS server on port 53 of all its addresses, because the engine answers names at `127.0.0.11:53` there.
 

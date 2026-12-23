@@ -106,7 +106,7 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "containers" && b == "create" {
         let s = create(param(r, "name"), param(r, "platform"), r.body.view_of())?
-        let warn = if bridged(s) || s.publish.is_empty() { "" } else { q("Published ports are ignored with --network ${s.net}.") }
+        let warn = if leads_out(s) || s.publish.is_empty() { "" } else { q("Published ports are ignored with ${if bridged(s) { "an internal network" } else { "--network ${s.net}" }}.") }
         send(conn, 201, json, "{\"Id\":${q(s.id)},\"Warnings\":[${warn}]}")?
     } else if a == "containers" && r.method == "DELETE" {
         let s = find(b)?
@@ -251,7 +251,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
 
     let s = Spec {
         id, name, image: canonical(image), image_id: i.id.clone(), created: C.time(0), layers: i.layers.clone(),
-        argv, env, cwd, user, hostname: host, labels, tty,
+        argv, env, cwd, user, hostname: host, domainname: c.str_or("Domainname", "")?, labels, tty,
         open_stdin: c.bool_or("OpenStdin", false)?, attach_stdin: c.bool_or("AttachStdin", false)?,
         auto_remove: false, privileged: false, readonly: false, net: "bridge", binds: [], memory: 0, pids: 0, publish: [],
     }
@@ -391,7 +391,7 @@ fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } f
         let hit = f.0 == "label"
         for v in f.1 {
             if f.0 == "name" { if name_matches(s.name, v)? { hit = true }
-            } else if f.0 == "network" { let n = find_net(v)?; for e in endpoints(s) { if e.id == n.id { hit = true } }; if s.net == n.name { hit = true }
+            } else if f.0 == "network" { if (try find_net(v)) is .Ok(n) { for e in endpoints(s) { if e.id == n.id { hit = true } }; if s.net == n.name { hit = true } }
             } else if f.0 == "id" { if s.id.starts_with(v) { hit = true }
             } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
             } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
@@ -507,7 +507,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         for i in 1..s.argv.len() { rest.push(s.argv[i].clone()) }
         let run = state == "running"
         let ip = address_on(s.id, builtin("bridge").id)
-        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"Dns\":${list(s.dns)},\"DnsSearch\":${list(s.dns_search)},\"DnsOptions\":${list(s.dns_options)},\"ExtraHosts\":${list(s.hosts)},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":${mounts(s)},\"Config\":{\"Hostname\":${q(s.hostname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if run { ports_of(s.id) } else { [] })},\"Networks\":${network_rows(s)}}}")?
+        send(conn, 200, json, "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(rest)},\"Image\":${q(s.image_id)},\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":false,\"Restarting\":false,\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${exit_of(s.id) ?? 0},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}},\"RestartCount\":0,\"Driver\":\"overlayfs\",\"HostConfig\":{\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish)},\"AutoRemove\":${s.auto_remove},\"Dns\":${list(s.dns)},\"DnsSearch\":${list(s.dns_search)},\"DnsOptions\":${list(s.dns_options)},\"ExtraHosts\":${list(s.hosts)},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{}}},\"Mounts\":${mounts(s)},\"Config\":{\"Hostname\":${q(s.hostname)},\"Domainname\":${q(s.domainname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list(s.argv)},\"Image\":${q(s.image)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}},\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${port_map(if run { ports_of(s.id) } else { [] })},\"Networks\":${network_rows(s)}}}")?
     } else if r.method == "GET" && what == "logs" {
         if flag(r, "timestamps") || !(param(r, "since") == "" || param(r, "since") == "0") { fail fault(501, "capillary does not support log timestamps yet") }
         begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?

@@ -181,6 +181,7 @@ fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fau
     if !s.privileged { mask()? }
     if s.readonly { mnt("", "/", "", 4133, "")? }
     let _ = must(try C.sethostname(s.hostname), "set host name")?
+    if !s.domainname.is_empty() { let _ = must(try C.setdomainname(s.domainname), "set domain name")? }
     become(s.user, s.privileged, s.cwd, s.argv, s.env)?
 }
 

@@ -6,8 +6,13 @@ namespace capillary
 
 const NAMES: str = "/var/lib/capillary/dns.sock"
 
-/// A container that is served: its ID, a descriptor that reports its end, and its two sockets.
-struct Served { id: str, life: i32, udp: i32, tcp: i32 }
+/// How many questions of one container are answered at the same time. More have to wait, so a container that
+/// asks too much only holds up itself.
+const AT_ONCE: u64 = 64
+
+/// A container that is served: its ID, a descriptor that reports its end, its two sockets, and the processes
+/// that answer it right now.
+struct Served { id: str, life: i32, udp: i32, tcp: i32, busy: Vec<i32> = [] }
 
 /// Answers for the container that process `pid` belongs to. Returns once it does. Runs under the network lock.
 pub fn serve_names(pid: i32) needs { C, std.sys.Fs } fails { Fault } {
@@ -53,13 +58,22 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
         }
     }
     let buf: [u8; 4096] = [0; 4096]
-    let busy: u64 = 0
     loop {
         let set: Vec<PollFd> = [pollfd(door)]
-        for c in all { for fd in [c.life, c.udp, c.tcp] { set.push(pollfd(fd)) } }
-        let _ = (try C.poll_all(mut set, -1)).ok()
+        // The sockets of a container that has enough processes are left alone until one of them ends.
+        let wait = -1i32
+        for c in all {
+            let full = c.busy.len() >= AT_ONCE
+            if full { wait = 20 }
+            for fd in [c.life, if full { -1 } else { c.udp }, if full { -1 } else { c.tcp }] { set.push(pollfd(fd)) }
+        }
+        let _ = (try C.poll_all(mut set, wait)).ok()
         let st = Word { v: 0 }
-        while busy > 0 && (C.waitpid(-1, mut st, 1) ?? 0) > 0 { busy = busy - 1 }
+        loop {
+            let kid = C.waitpid(-1, mut st, 1) ?? 0
+            if kid <= 0 { break }
+            for i in 0..all.len() { all[i].busy = [k for k in all[i].busy if k != kid] }
+        }
         let i = all.len()
         while i > 0 {
             i = i - 1
@@ -73,23 +87,23 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
                 let from = address("0.0.0.0", 0)
                 let len = Word { v: 16 }
                 let n = C.recvfrom(all[i].udp, mut buf, 64, mut from, mut len) ?? 0
-                if n > 0 && busy < 256 {
+                if n > 0 {
                     let kid = C.fork() ?? -1
                     if kid == 0 {
-                        only(all, i)
+                        only(all, i, door)
                         let said = answer(all[i], buf[0..n.to_u64()], false)
                         if said.len() > 0 { let _ = (try C.sendto(all[i].udp, said, 0, from, 16)).ok() }
                         C.exit_now(0)
                     }
-                    if kid > 0 { busy = busy + 1 }
+                    if kid > 0 { all[i].busy.push(kid) }
                 }
             }
             if set[i * 3 + 3].revents != 0 {
                 let conn = C.accept4(all[i].tcp, 0, 0, O_CLOEXEC) ?? -1
-                if conn >= 0 && busy < 256 {
+                if conn >= 0 {
                     let kid = C.fork() ?? -1
-                    if kid == 0 { only(all, i); talk(all[i], conn); C.exit_now(0) }
-                    if kid > 0 { busy = busy + 1 }
+                    if kid == 0 { only(all, i, door); talk(all[i], conn); C.exit_now(0) }
+                    if kid > 0 { all[i].busy.push(kid) }
                 }
                 if conn >= 0 { let _ = C.close(conn) }
             }
@@ -111,8 +125,10 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
     }
 }
 
-/// In a process that answers for one container: lets go of the others, whose networks would otherwise stay.
-fn only(all: Vec<Served>, mine: u64) needs { C } {
+/// In a process that answers for one container: lets go of the others, whose networks would otherwise stay,
+/// and of `door`, where the next server would otherwise seem to be there still.
+fn only(all: Vec<Served>, mine: u64, door: i32) needs { C } {
+    let _ = C.close(door)
     for i in 0..all.len() { if i != mine { for fd in [all[i].life, all[i].udp, all[i].tcp] { let _ = C.close(fd) } } }
     let _ = C.alarm(20)
 }
@@ -143,9 +159,11 @@ fn serve_one(id: str, pid: i32, home: i32) -> Served needs { C } fails { Fault }
     c
 }
 
-/// Answers questions that come over TCP, each after its length.
+/// Answers questions that come over TCP, each after its length, until none comes for two seconds.
 fn talk(c: Served, conn: i32) needs { C, std.sys.Fs } {
     loop {
+        let set = PollSet { a: pollfd(conn), b: pollfd(c.life), c: pollfd(-1) }
+        if (C.poll(mut set, 2, 2000) ?? 0) <= 0 || set.b.revents != 0 { return }
         let ask = take_message(conn)
         if ask.is_empty() { return }
         let said = answer(c, ask, true)
@@ -217,10 +235,8 @@ fn answer(c: Served, ask: [u8], tcp: bool) -> Vec<u8> needs { C, std.sys.Fs } {
         return reply(question, 0, 1, found)
     }
     // A container that has no way out must not get one through name servers either.
-    let out = false
-    for e in endpoints(s) { if (try find_net(e.id)) is .Ok(n) { if !n.internal { out = true } } }
     // "No such name" ends the search at once, where a failure (2) makes some programs wait and try again.
-    if !out { return reply(question, 3, 1, []) }
+    if !leads_out(s) { return reply(question, 3, 1, []) }
     for server in servers(s) {
         let said = forward_query(ask, server, tcp, c.life)
         if said.len() > 0 { return said }
@@ -358,8 +374,9 @@ pub fn resolv_conf(s: Spec) -> str needs { C } {
 pub fn hosts_file(s: Spec) -> str needs { C, std.sys.Fs } {
     let out = "127.0.0.1\tlocalhost\n::1\tlocalhost\n"
     let at = addresses(s.id)
-    for a in at { out.push("${a.ip}\t${s.hostname}\n") }
-    if at.is_empty() { out.push("127.0.0.1\t${s.hostname}\n") }
+    let name = if s.domainname.is_empty() { s.hostname.clone() } else { "${s.hostname}.${s.domainname} ${s.hostname}" }
+    for a in at { out.push("${a.ip}\t${name}\n") }
+    if at.is_empty() { out.push("127.0.0.1\t${name}\n") }
     for h in s.hosts {
         let cut = h.find(":") ?? 0
         let ip = sub(h, cut + 1, h.len())

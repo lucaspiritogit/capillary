@@ -220,10 +220,11 @@ fn tcp(s: str) -> u16 fails { Fault } {
 }
 
 /// Opens the host side of every published port, so a taken port stops the container from starting.
+/// As in Docker, a container that is only on internal networks publishes nothing.
 pub fn open_ports(s: Spec) -> Vec<i32> needs { C, std.sys.Fs } fails { Fault } {
     let fds: Vec<i32> = []
     let real: Vec<Port> = []
-    for p in s.publish {
+    for p in if leads_out(s) { s.publish.clone() } else { [] } {
         let tries: u32 = 0
         loop {
             match (try listen_on(p)) {

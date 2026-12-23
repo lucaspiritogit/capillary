@@ -25,6 +25,7 @@ check "env and workdir"   "x /tmp"    "$(run -e A=x -w /tmp $IMG sh -c 'echo $A 
 check "user"              "65534"     "$(run -u nobody $IMG id -u)"
 check "root folder is open" "755"     "$(run -u nobody $IMG stat -c %a /)"
 check "host name"         "box"       "$(run --hostname box $IMG hostname)"
+check "domain name"       "box.foo.com box foo.com" "$(run --hostname box --domainname foo.com $IMG sh -c 'echo $(hostname -f; hostname; cat /proc/sys/kernel/domainname)')"
 check "entrypoint"        "a b"       "$(run --entrypoint echo $IMG a b)"
 run $IMG nosuchprogram >/dev/null 2>&1; check "missing program" 127 $?
 check "terminal"          "/dev/"     "$(script -qec "timeout --foreground -k 1 $((10*SLOW)) docker run --rm --network none -it $IMG sh -c 'test -t 0 && echo /dev/'" /dev/null </dev/null | tr -d '\r\n\0' | sed 's/^^@//')"
@@ -84,6 +85,7 @@ check "filter by exact name" "e2e-two"   "$(names -f 'name=^/e2e-two$')"
 check "filter by label"      "e2e-two"   "$(names -f label=a=2)"
 check "filter by status"     "e2e-two"   "$(names -f status=exited)"
 check "filter by image"      "e2e-one e2e-two" "$(names -f ancestor=$IMG)"
+check "filter by missing network" "0"    "$(docker ps -q -f network=nosuchnet | wc -l; [ ${PIPESTATUS[0]} == 0 ] || echo failed)"
 docker ps -f health=healthy >/dev/null 2>&1; check "unknown filter refused" 1 $?
 check "images filter"        "$IMG"      "$(docker images --format '{{.Repository}}:{{.Tag}}' $IMG)"
 check "images without match" ""          "$(docker images -q nosuchimage)"
@@ -131,6 +133,10 @@ check "networks"             "bridge e2e-a e2e-b host none" "$(nets)"
 check "network filters"      "e2e-b e2e-a e2e-a e2e-b bridge host none" "$(echo $(nets -f label=k=v) $(nets -f 'name=^e2e-a$') $(nets -f type=custom) $(nets -f type=builtin))"
 check "network inspect"      "10.99.1.0/24 10.99.1.1 true v bridge" "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}} {{.Internal}} {{.Labels.k}} {{.Driver}}' e2e-b)"
 for o in "-d overlay" --ipv6 "-o a=b" "--subnet 10.99.1.128/25" "--subnet 10.99.2.1/24" "--ip-range 10.9.0.0/25 --subnet 10.9.0.0/24"; do docker network create $o e2e-c >/dev/null 2>&1; check "refused: network $o" 1 $?; done
+check "attachable"           "true"      "$(docker network create --attachable e2e-c >/dev/null; docker network inspect -f '{{.Attachable}}' e2e-c; docker network rm e2e-c >/dev/null)"
+ip link add capd0 type dummy; ip addr add 10.214.77.1/16 dev capd0; ip link set capd0 up
+check "host routes are avoided" "192.168." "$(docker network create e2e-c >/dev/null; docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' e2e-c | grep -o '^192\.168\.'; docker network rm e2e-c >/dev/null)"
+ip link del capd0
 check "built-in networks stay" "1 1 1"   "$(for i in bridge host none; do docker network rm $i >/dev/null 2>&1; echo $?; done | xargs)"
 t docker run -d --name e2e-1 --network e2e-a --network-alias twin $IMG sleep 300 >/dev/null
 t docker run -d --name e2e-2 --network e2e-a --network-alias twin --add-host far:10.1.2.3 --add-host up:host-gateway -p 127.0.0.1:18080:80 $BIG sh -c "$SRV" >/dev/null
@@ -145,6 +151,19 @@ check "outside names"        "yes no"    "$(for c in e2e-1 e2e-3; do [ "$(ask $c
 up http://127.0.0.1:18080/;  check "port on a network" "page" "$(curl -s --noproxy '*' -m $((5*SLOW)) http://127.0.0.1:18080/)"
 check "networks are apart"   "open closed closed" "$(reach e2e-1 $two $((5*SLOW))) $(reach e2e-1 10.99.1.77 1) $(reach e2e-3 $one 1)"
 check "names are apart"      ""          "$(ask e2e-1 e2e-3)"
+out=$(t docker run -d --name e2e-4 --network e2e-b -p 127.0.0.1:18081:80 $BIG python -m http.server 80 2>&1 >/dev/null); nap .5
+check "internal publishes nothing" "1 000" "$(echo "$out" | grep -c 'ignored with an internal network') $(docker port e2e-4)$(code http://127.0.0.1:18081/)"
+t docker rm -f e2e-4 >/dev/null
+# One container keeps far more connections to the name server than it may
+t docker run -d --name e2e-4 --network e2e-a -u nobody $BIG python -c '
+import socket, threading, time
+def hold():
+    while True:
+        try: s = socket.create_connection(("127.0.0.11", 53)); s.recv(1); s.close()
+        except OSError: time.sleep(.05)
+for _ in range(400): threading.Thread(target=hold).start()' >/dev/null; nap 1.5
+check "one cannot block the names of others" "10.99.1.77 10.99.1.77 10.99.1.77" "$(for i in 1 2 3; do timeout $((2*SLOW)) docker exec e2e-3 getent hosts e2e-3.e2e-b | cut -d' ' -f1; done | xargs)"
+t docker rm -f e2e-4 >/dev/null
 check "internal has no way out" "0"      "$(t docker exec e2e-3 ip route | grep -c default)"
 docker network connect --alias late e2e-b e2e-1
 check "connect while running" "10.99.1.77 $(addr e2e-1 e2e-b) open" "$(ask e2e-1 e2e-3) $(ask e2e-3 late) $(reach e2e-3 late $((5*SLOW)))"
@@ -160,6 +179,12 @@ id=$(docker network inspect -f '{{.Id}}' e2e-b)
 check "networks in inspect and ps" "$id e2e-a 1" "$(docker inspect -f '{{(index .NetworkSettings.Networks "e2e-b").NetworkID}} {{.HostConfig.NetworkMode}}' e2e-2) $(curl -s --unix-socket /run/capillary.sock http://x/containers/json | grep -c "\"NetworkID\":\"$id\"")"
 docker rename e2e-2 e2e-4;   check "rename"  "$(addr e2e-4 e2e-b)" "$(ask e2e-1 e2e-4)"
 t docker rm -f e2e-1 e2e-3 e2e-4 >/dev/null
+# A connection to the name server that outlives its container must not hold up the next start
+t docker run -d --name e2e-1 --network e2e-a $IMG sleep 300 >/dev/null
+t docker run -d --name e2e-2 --network container:e2e-1 $BIG python -c 'import socket, time; s = socket.create_connection(("127.0.0.11", 53)); time.sleep(300)' >/dev/null; nap .5
+t docker rm -f e2e-1 >/dev/null; s=$(date +%s)
+check "start after the last named one" "ok 1" "$(n --network e2e-a $IMG echo ok) $(( $(date +%s)-s < 2*SLOW ))"
+t docker rm -f e2e-2 >/dev/null
 if docker compose version >/dev/null 2>&1; then
   c=$(mktemp -d) || exit 1
   cat >"$c/compose.yaml" <<EOF

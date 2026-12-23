@@ -25,7 +25,7 @@ pub struct Spec {
     argv: Vec<str>, env: Vec<str>, cwd: str, user: str, hostname: str, labels: str,
     tty: bool, open_stdin: bool, attach_stdin: bool, auto_remove: bool, privileged: bool, readonly: bool,
     net: str, binds: Vec<Bind>, memory: u64, pids: u64, publish: Vec<Port>,
-    dns: Vec<str> = [], dns_search: Vec<str> = [], dns_options: Vec<str> = [], hosts: Vec<str> = [],
+    dns: Vec<str> = [], dns_search: Vec<str> = [], dns_options: Vec<str> = [], hosts: Vec<str> = [], domainname: str = "",
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }

@@ -4,7 +4,7 @@ namespace capillary
 
 /// `subnet` and `gateway` are empty for `host` and `none`.
 @derive(std.Json)
-pub struct Net { name: str, id: str, created: i64, labels: str, subnet: str, gateway: str, internal: bool }
+pub struct Net { name: str, id: str, created: i64, labels: str, subnet: str, gateway: str, internal: bool, attachable: bool = false }
 
 /// A container's place on a network, in its `nets.json`. `want` is an address it asked for. Links are `NAME:ALIAS`.
 @derive(std.Json)
@@ -103,6 +103,20 @@ fn overlaps(a: str, b: str) -> bool fails { Fault } {
     x <= y + (ys - 1) && y <= x + (xs - 1)
 }
 
+/// True if the host already has a way to addresses in A.B.C.0/24, such as its own LAN or a VPN.
+fn routed(a: u32, b: u32, c: u32) -> bool needs { C } {
+    for l in (slurp("/proc/net/route") ?? "").lines() {
+        let f = l.split("\t")
+        if f.len() < 8 { continue }
+        // These numbers have their first byte last.
+        let to = (std.num.parse_u64_radix(f[1], 16) ?? 0).to_u32()
+        let mask = (std.num.parse_u64_radix(f[7], 16) ?? 0).to_u32()
+        // Routes wider than a /8 are ways to everywhere, not to a network.
+        if mask & 255 == 255 && (to ^ (a | b << 8 | c << 16)) & mask & 0xffffff == 0 { return true }
+    }
+    false
+}
+
 /// The subnet a user wants, or the first free one.
 fn choose(want: str) -> str needs { C, std.sys.Fs } fails { Fault } {
     let used: Vec<str> = []
@@ -111,12 +125,15 @@ fn choose(want: str) -> str needs { C, std.sys.Fs } fails { Fault } {
         for u in used { if overlaps(u, want)? { fail fault(403, "subnet ${want} overlaps with ${u}, which another network uses") } }
         return want.clone()
     }
-    for i in 0..256u64 {
-        let free = true
-        for u in used { if overlaps(u, "10.214.${i}.0/24")? { free = false } }
-        if free { return "10.214.${i}.0/24" }
+    for f in [(10u32, 214u32), (192u32, 168u32)] {
+        for i in 0..256u32 {
+            let one = "${f.0}.${f.1}.${i}.0/24"
+            let free = !routed(f.0, f.1, i)
+            for u in used { if overlaps(u, one)? { free = false } }
+            if free { return one }
+        }
     }
-    fail fault(500, "no free subnets left: remove a network that is not used")
+    fail fault(500, "no free subnets left: remove a network that is not used, or choose one with --subnet")
 }
 
 /// A free address on a network, or the one the container asked for. Runs under the network lock.
@@ -179,10 +196,11 @@ pub fn wanted_nets(mut s: Spec, c: std.json.Cursor) -> Vec<Endpoint> needs { C, 
     if s.net.starts_with("container:") {
         let other = find(sub(s.net, 10, s.net.len()))?
         if out.len() > 0 || s.publish.len() > 0 || s.dns.len() + s.dns_search.len() + s.dns_options.len() + s.hosts.len() > 0 { fail fault(400, "a container that uses the network of another one cannot have networks, published ports, DNS options or extra hosts of its own") }
-        if !c.str_or("Hostname", "")?.is_empty() { fail fault(400, "a container that uses the network of another one cannot have a host name of its own") }
+        if !c.str_or("Hostname", "")?.is_empty() || !s.domainname.is_empty() { fail fault(400, "a container that uses the network of another one cannot have a host name of its own") }
         if !own_net(other) { fail fault(501, "capillary cannot share the network of ${other.name}, because it has none of its own") }
         s.net = "container:${other.id}"
         s.hostname = other.hostname.clone()
+        s.domainname = other.domainname.clone()
         return []
     }
     let main = find_net(s.net)?
@@ -199,6 +217,12 @@ pub fn wanted_nets(mut s: Spec, c: std.json.Cursor) -> Vec<Endpoint> needs { C, 
     }
     if out.len() > 1 { for e in out { if e.net == "host" || e.net == "none" { fail fault(400, "a container on network ${e.net} cannot be on another one") } } }
     out
+}
+
+/// False for a container that is only on internal networks.
+pub fn leads_out(s: Spec) -> bool needs { C, std.sys.Fs } {
+    for e in endpoints(s) { if (try find_net(e.id)) is .Ok(n) { if !n.internal { return true } } }
+    false
 }
 
 /// One network of a container, in the form `inspect` and `ps` use.
@@ -234,7 +258,7 @@ fn describe_net(n: Net, containers: bool) -> str needs { C, std.sys.Fs } {
         }
     }
     let range = if n.subnet.is_empty() { "" } else { "{\"Subnet\":${q(n.subnet)},\"Gateway\":${q(n.gateway)}}" }
-    "{\"Name\":${q(n.name)},\"Id\":${q(n.id)},\"Created\":${q(rfc3339(n.created))},\"Scope\":\"local\",\"Driver\":${q(driver_of(n))},\"EnableIPv4\":true,\"EnableIPv6\":false,\"IPAM\":{\"Driver\":\"default\",\"Options\":null,\"Config\":[${range}]},\"Internal\":${n.internal},\"Attachable\":false,\"Ingress\":false,\"ConfigFrom\":{\"Network\":\"\"},\"ConfigOnly\":false,\"Containers\":{${std.text.join(inside, ",")}},\"Options\":{},\"Labels\":${n.labels}}"
+    "{\"Name\":${q(n.name)},\"Id\":${q(n.id)},\"Created\":${q(rfc3339(n.created))},\"Scope\":\"local\",\"Driver\":${q(driver_of(n))},\"EnableIPv4\":true,\"EnableIPv6\":false,\"IPAM\":{\"Driver\":\"default\",\"Options\":null,\"Config\":[${range}]},\"Internal\":${n.internal},\"Attachable\":${n.attachable},\"Ingress\":false,\"ConfigFrom\":{\"Network\":\"\"},\"ConfigOnly\":false,\"Containers\":{${std.text.join(inside, ",")}},\"Options\":{},\"Labels\":${n.labels}}"
 }
 
 fn driver_of(n: Net) -> str { if n.name == "none" { "null" } else if n.name == "host" { "host" } else { "bridge" } }
@@ -282,7 +306,6 @@ fn make_net(c: std.json.Cursor) -> Net needs { C, std.sys.Fs } fails { Fault, st
     if name == "default" { fail fault(403, "the network name default is reserved") }
     let driver = c.str_or("Driver", "")?
     if !driver.is_empty() && driver != "bridge" { fail fault(501, "capillary only supports the bridge network driver, not ${driver}") }
-    // Attachable needs nothing: containers can always join a network here.
     for k in ["EnableIPv6", "Ingress", "ConfigOnly"] { if c.bool_or(k, false)? { fail fault(501, "capillary does not support the network option ${k} yet") } }
     if !c.bool_or("EnableIPv4", true)? { fail fault(501, "capillary does not support networks without IPv4") }
     let scope = c.str_or("Scope", "")?
@@ -319,7 +342,7 @@ fn make_net(c: std.json.Cursor) -> Net needs { C, std.sys.Fs } fails { Fault, st
     let (base, _) = range_of(subnet)?
     if gateway.is_empty() { gateway = show_ip(base + 1) }
     if !fits(gateway, subnet)? { fail fault(400, "gateway ${gateway} is not in subnet ${subnet}") }
-    let n = Net { name, id: new_id()?, created: C.time(0), labels, subnet, gateway, internal: c.bool_or("Internal", false)? }
+    let n = Net { name, id: new_id()?, created: C.time(0), labels, subnet, gateway, internal: c.bool_or("Internal", false)?, attachable: c.bool_or("Attachable", false)? }
     spit(net_path(n.name), std.json.encode<Net>(n))?
     if (try setup_nets()) is .Err(e) {
         let _ = (try C.unlink(z(net_path(n.name)))).ok()
