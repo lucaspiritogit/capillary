@@ -216,9 +216,9 @@ eat 700 6 >"$d/eaten" & e=$!; high=0
 while kill -0 $e 2>/dev/null; do now=$(used); [ "$now" -le $high ] || high=$now; sleep 0.5; done
 check "a program with 700 MB" fits "$(cat "$d/eaten")"
 tries=300; until_ok is asleep; check "sleeps when nothing happens" 0 $?
-low=$(used); check "memory goes back: $high MB, then $low MB" yes "$([ $((high - low)) -ge 400 ] && echo yes)"
+low=$(used); check "memory does not grow when nothing runs: $high MB, then $low MB" yes "$([ $((low - high)) -le 100 ] && echo yes)"
 check "the window does not wake it" "asleep" "$(curl -s -m 2 --unix-socket "$HOME/.capillary/window.sock" http://x/_ping; cat "$vm/state")"
-sleep 5; o=$(ping capillary); check "wakes within 0.5 s:${o#OK}" "OK yes" "${o% *} $(awk -v t="${o#* }" 'BEGIN { print t < 0.5 ? "yes" : "no" }')"
+sleep 5; o=$(ping capillary); check "wakes within 0.5 s:${o#OK}" "OK yes" "${o% *} $(awk -v t="${o#* }" 'BEGIN { print (t < 0.5) ? "yes" : "no" }')"
 check "clock after waking" right "$(near "$(run "$IMG" date +%s)")"
 check "the window gets an answer again" OK "$(o=$(ping window); echo "${o% *}")"
 until_ok is asleep; check "sleeps again" 0 $?

@@ -136,6 +136,7 @@ pub extern service Mac {
     @c_symbol("capillary_vm_late") fn late_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_accept") fn accept_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_window") fn window_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_listen") fn listen_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_report") fn report_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_tick") fn tick_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_greeted") fn greeted_cb() -> std.ffi.CFn<fn(Obj) -> ()>

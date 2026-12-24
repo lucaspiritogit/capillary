@@ -313,7 +313,8 @@ pub fn probe(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
             ]
             s.quiet = C.clock(8)
             save(me, s)
-            listen_to(me)
+            // Not from in here: Virtualization crashes if a connection is asked for while it reports another one.
+            Mac.after(0, Mac.main_queue(), me, Mac.listen_cb())
             tick(me)
         } else { Mac.after(Mac.time(0, PROBE), Mac.main_queue(), me, Mac.probe_cb()) }
     })
@@ -418,7 +419,8 @@ fn gap() -> u64 needs { C } { C.clock(0) - C.clock(8) }
 fn say_mood(mood: Mood) needs { C } { write_file("state", if mood == .Asleep { "asleep\n" } else { "awake\n" }) }
 
 /// Opens the connection for the guest's reports. Without it, the VM keeps its memory and never sleeps.
-fn listen_to(me: Obj) needs { C, Mac, objc.BlockSys } {
+@c_fn("capillary_vm_listen")
+pub fn listen_to(me: Obj) needs { C, Mac, objc.BlockSys } {
     let answer = Mac.on_connect({ conn, error =>
         let .Some(c) = conn else { say("the guest does not report, so it keeps its memory and does not sleep"); return }
         let s = state(me)

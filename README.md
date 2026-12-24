@@ -56,7 +56,7 @@ With the context, `docker build` uses BuildKit if you have the buildx plugin. `D
 - **Published ports** open on `127.0.0.1`, also those below 1024 and those for UDP. Unlike in Docker, other computers cannot reach them with `-p 8080:80`. To let them, name the address: `-p 0.0.0.0:8080:80`. IPv6 addresses are refused. If another program has the port, the container runs without it, and the window and the terminal say so.
 - **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
 - **Your data** is in `~/.capillary/vm`. The disk takes up only what is in use, up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last four seconds or so of changes can be lost, except what a program has written with `fsync`, or left in a volume when it ended. A container that `docker create` or `run` has reported is still there, unless it has `--rm`.
-- **Memory and sleep:** what containers no longer use goes back to macOS, and the virtual machine sleeps when there is nothing to do. See [Memory, processors and sleep on a Mac](#memory-processors-and-sleep-on-a-mac).
+- **Memory and sleep:** the virtual machine keeps the memory it has used until you quit, and sleeps when there is nothing to do. See [Memory, processors and sleep on a Mac](#memory-processors-and-sleep-on-a-mac).
 
 The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
 
@@ -73,9 +73,8 @@ The app is not notarized. If macOS blocks a copy that came from another Mac, see
 
 Give them to `capillary`, or write them into `~/.capillary/options`, which the app reads too. A line there that begins with `#` is a note. Options after `capillary` come after those in the file, so they win. A change counts from the next start.
 
-- **Memory goes back.** The virtual machine takes memory when containers need it. When they end, or let go of files they read a while ago, macOS gets the memory back within seconds to a minute or two. About 256 MB stays free for whatever starts next.
-- **No container is ended for this.** While macOS has some of the memory, containers have a brake: one that suddenly needs a lot is slowed down for a moment, until the memory is back, and not killed. A new container starts once all of the memory is there, so programs that ask how much there is, such as Java, see the full size. Beyond `--memory`, Linux ends programs as on any computer.
-- **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Then it uses no processor time and keeps less memory. The next `docker` command wakes it up, which takes a fraction of a second. The open window does not keep it awake, and says when it is asleep.
+- **Memory does not go back** while Capillary runs. The virtual machine takes memory when containers need it, uses it again for the next ones, and keeps the most it has used until you quit. Giving it back is written but turned off (`BALLOON` in `vm/guest/memory.blood`), because macOS 26.5 keeps such memory and the virtual machine only grows. `--memory` limits it. Beyond that, Linux ends programs as on any computer.
+- **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Then it uses no processor time, but keeps its memory. The next `docker` command wakes it up, which takes a fraction of a second. The open window does not keep it awake, and says when it is asleep.
 - **What keeps it awake:** a running container, and any open connection to the engine, such as a build, a pull or `docker events`. Some editors and tools hold one all the time. `cat ~/.capillary/vm/state` says `awake` or `asleep`.
 - **After the Mac itself slept,** the clock in the virtual machine is set again within a few seconds.
 

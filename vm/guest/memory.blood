@@ -28,6 +28,9 @@ const HOLD: i64 = 30000
 const HOLD_FILES: i64 = 60000
 /// How much of the files in memory is let go of at a time.
 const SIP: u64 = 64
+/// Off, because macOS 26.5 keeps what the guest gives back, and even counts it as used: an idle VM of 4 GB then takes 3.9 GB of
+/// the Mac, instead of 430 MB.
+const BALLOON: bool = false
 /// Is there while the Mac has some of the memory. The engine then waits before it lets a program begin.
 const AWAY: str = "/run/capillary.away"
 const GROUPS: str = "/sys/fs/cgroup"
@@ -219,7 +222,7 @@ fn report(conn: i32) needs { C, std.sys.Fs } {
         let stall = stall_of(slurp("/proc/pressure/memory"))
         let before = plan.back
         if resting > 0 { plan.hold = 0 }
-        plan = next_plan(plan, m, short, if resting > 0 { KEEP_ASLEEP } else { KEEP }, now)
+        if BALLOON { plan = next_plan(plan, m, short, if resting > 0 { KEEP_ASLEEP } else { KEEP }, now) }
         // The brakes, and the word to the engine, come before the Mac hears of it. In the other direction, they follow what has really come back.
         let limit = room(m, plan.asked)
         if braked || limit.is_some() { brake(groups, limit) }
