@@ -26,6 +26,29 @@ pub extern service C {
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn signal(sig: i32, handler: u64) -> u64 = "signal"
     fn poll(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup"
+    fn lseek(fd: i32, at: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn sysctl(@ptr name: [u8], @ptr mut out: [u64], @ptr mut len: [u64], to: u64, size: u64) -> i32 = "sysctlbyname"
+    fn clock(which: i32) -> u64 = "clock_gettime_nsec_np"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn execv(@ptr path: [u8], @ptr argv: [u64]) -> i32 = "execv"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn getppid() -> i32 = "getppid"
+    fn getsockname(fd: i32, @ptr mut at: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockname"
+    fn sendmsg(fd: i32, msg: Obj, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, msg: Obj, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, @ptr at: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn sockopt(fd: i32, level: i32, name: i32, @ptr v: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, @ptr mut at: [u8], @ptr mut len: [u32]) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn sendto(fd: i32, buf: [u8], flags: i32, @ptr to: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto"
+    fn getrlimit(what: i32, @ptr mut limits: [u64]) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, @ptr limits: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn time(at: u64) -> i64 = "time"
+    fn calloc(n: u64, size: u64) -> Obj = "calloc"
+    fn load(@ptr mut to: [u64], from: Obj, n: u64) = "memmove"
+    fn store(to: Obj, @ptr from: [u64], n: u64) = "memmove"
 }
 
 pub extern service Mac {
@@ -37,8 +60,6 @@ pub extern service Mac {
     fn register(cls: Obj) = "objc_registerClassPair"
     fn instance(cls: Obj, extra: u64) -> Obj = "class_createInstance"
     fn state(me: Obj) -> Obj = "object_getIndexedIvars"
-    fn load(@ptr mut to: [u64], from: Obj, n: u64) = "memmove"
-    fn store(to: Obj, @ptr from: [u64], n: u64) = "memmove"
 
     @objc("alloc") fn alloc(cls: Obj) -> Obj
     @objc("new") fn new(cls: Obj) -> Obj
@@ -46,6 +67,7 @@ pub extern service Mac {
     @objc("UTF8String") fn utf8(s: Obj) -> Option<str>
     @objc("fileURLWithPath:") fn url(cls: Obj, path: Obj) -> Obj
     @objc("arrayWithObject:") fn array(cls: Obj, item: Obj) -> Obj
+    @objc("arrayByAddingObject:") fn with(list: Obj, item: Obj) -> Obj
     @objc("firstObject") fn first(list: Obj) -> Obj
     @objc("localizedDescription") fn description(error: Obj) -> Option<Obj>
     @objc("initWithFileDescriptor:") fn init_file(o: Obj, fd: i32) -> Obj
@@ -61,6 +83,8 @@ pub extern service Mac {
     @objc("initWithDirectory:") fn init_share(o: Obj, dir: Obj) -> Obj
     @objc("initWithTag:") fn init_tag(o: Obj, tag: Obj) -> Obj
     @objc("setShare:") fn set_share(o: Obj, share: Obj)
+    @objc("availability") fn availability(cls: Obj) -> i64
+    @objc("initWithError:") fn init_rosetta(o: Obj, mut error: Option<Obj>) -> Option<Obj>
 
     @objc("setCPUCount:") fn set_cpus(o: Obj, n: u64)
     @objc("setMemorySize:") fn set_memory(o: Obj, bytes: u64)
@@ -79,6 +103,10 @@ pub extern service Mac {
     @objc("startWithCompletionHandler:") fn start(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
     @objc("requestStopWithError:") fn request_stop(vm: Obj, mut error: Option<Obj>) -> bool
     @objc("stopWithCompletionHandler:") fn stop(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
+    @objc("pauseWithCompletionHandler:") fn pause(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
+    @objc("resumeWithCompletionHandler:") fn wake(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
+    @objc("memoryBalloonDevices") fn balloons(vm: Obj) -> Obj
+    @objc("setTargetVirtualMachineMemorySize:") fn set_target(balloon: Obj, bytes: u64)
     @objc("socketDevices") fn sockets(vm: Obj) -> Obj
     @objc("connectToPort:completionHandler:") fn connect(dev: Obj, port: u32, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>)
     @objc("fileDescriptor") fn descriptor(conn: Obj) -> i32
@@ -90,11 +118,16 @@ pub extern service Mac {
 
     @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
     @c_symbol("_dispatch_source_type_read") fn readable() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_proc") fn process() -> std.ffi.Ptr<u8>
     @c_symbol("_dispatch_source_type_signal") fn signalled() -> std.ffi.Ptr<u8>
     fn source(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, queue: std.ffi.Ptr<u8>) -> Obj = "dispatch_source_create"
     fn set_context(source: Obj, me: Obj) = "dispatch_set_context"
     fn set_handler(source: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_source_set_event_handler_f"
     fn resume(source: Obj) = "dispatch_resume"
+    fn suspend(source: Obj) = "dispatch_suspend"
+    fn cancel(source: Obj) = "dispatch_source_cancel"
+    /// The same as `time`, on a clock that goes on while the Mac sleeps.
+    fn walltime(base: u64, ns: i64) -> u64 = "dispatch_walltime"
     fn time(base: u64, ns: i64) -> u64 = "dispatch_time"
     fn after(when: u64, queue: std.ffi.Ptr<u8>, me: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_after_f"
     fn run() = "CFRunLoopRun"
@@ -102,6 +135,14 @@ pub extern service Mac {
     @c_symbol("capillary_vm_probe") fn probe_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_late") fn late_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_accept") fn accept_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_window") fn window_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_report") fn report_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_tick") fn tick_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_greeted") fn greeted_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_paused") fn paused_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_unpaused") fn unpaused_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_resumed") fn resumed_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_port") fn port_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_signal") fn signal_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_force") fn force_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_stopped") fn stopped_cb() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
@@ -115,7 +156,7 @@ pub fn z(s: str) -> Vec<u8> {
     out
 }
 
-pub fn say(text: str) needs { C } { let _ = (try C.write(2, "capillary-vm: ${text}\n")).ok() }
+pub fn say(text: str) needs { C } { let _ = (try C.write(2, "capillary: ${text}\n")).ok() }
 
 /// Prints why the program cannot go on, and ends it. The VM ends with it.
 pub fn die(text: str) needs { C } {
@@ -123,9 +164,45 @@ pub fn die(text: str) needs { C } {
     C.exit_now(1)
 }
 
-fn pollfd(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
+/// Empty if there is no such file.
+pub fn read_file(path: str) -> str needs { C } {
+    let fd = C.open(z(path), 0x0100_0000, 0) ?? -1 // O_RDONLY | O_CLOEXEC
+    if fd < 0 { return "" }
+    let all = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let n = C.read(fd, mut buf) ?? 0
+        if n <= 0 { break }
+        all.push_bytes(buf[0..n.to_u64()])
+    }
+    let _ = C.close(fd)
+    std.text.from_utf8_lossy(all.view_of())
+}
 
-/// Copies bytes until both sides have finished, the same way as `relay` in ../mac.blood.
+pub fn write_file(path: str, text: str) needs { C } {
+    let fd = C.open(z(path), 0x0100_0601, 384) ?? -1 // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+    let _ = (try C.write(fd, std.bytes.of_str(text))).ok()
+    let _ = C.close(fd)
+}
+
+/// Starts another program, which goes on by itself.
+pub fn run(argv: Vec<str>) needs { C } {
+    if (C.fork() ?? -1) != 0 { return }
+    for sig in [2i32, 13, 15, std.os.SIGCHLD] { let _ = C.signal(sig, 0) }
+    provide { std.mem.Arena } {
+        let a: Vec<u64> = []
+        for s in argv { if (try std.ffi.CStr.from_str(s)) is .Ok(c) { a.push(c.as_ptr()) } }
+        a.push(0)
+        let _ = C.execv(z(argv[0]), a)
+    }
+    say("could not start ${argv[0]}")
+    C.exit_now(1)
+}
+
+pub fn pollfd(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
+
+/// Copies bytes until both sides have finished. Each direction waits either for data or for room to
+/// write what it holds, so a full one never blocks the other. A quiet connection may stay for ever.
 pub fn relay(conn: i32, up: i32) needs { C, std.os.Libc } {
     let ends: [i32; 2] = [conn, up]
     let wait: [PollFd; 2] = [pollfd(conn), pollfd(up)]

@@ -1,0 +1,278 @@
+/// Which containers and images a request means: filters, and the `prune` commands.
+namespace capillary
+
+/// The filters of a list request, such as `-f name=web`. They must never be dropped silently:
+/// scripts pass the resulting list to `docker rm`.
+pub fn filters(r: Req) -> Vec<(str, Vec<str>)> fails { Fault, std.json.Bad } {
+    let out: Vec<(str, Vec<str>)> = []
+    let raw = param(r, "filters")
+    if raw.is_empty() { return out }
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let vals: Vec<str> = []
+        // Newer clients send {"value": true}, older ones a list.
+        if f.value.kind()? is .Array { vals = f.value.decode<Vec<str>>()? } else {
+            loop {
+                let .Some(v) = f.value.next_field()? else { break }
+                vals.push(v.key_str()?)
+            }
+        }
+        out.push((f.key_str()?, vals))
+    }
+    out
+}
+
+/// Checks the filters of `docker ps`, and replaces those that name another container by when that one was made.
+pub fn ready(want: Vec<(str, Vec<str>)>) -> Vec<(str, Vec<str>)> needs { C, std.sys.Fs } fails { Fault } {
+    let out: Vec<(str, Vec<str>)> = []
+    for f in want {
+        if !" ancestor before exited expose health id is-task label name network publish since status volume ".contains(" ${f.0} ") { fail fault(400, "invalid filter '${f.0}'") }
+        let vals: Vec<str> = []
+        for v in f.1 {
+            if f.0 == "before" || f.0 == "since" { vals.push("${age(find(v)?)}"); continue }
+            if f.0 == "exited" && (std.num.parse_i64(v) ?? -99) == -99 { fail fault(400, "invalid filter 'exited=${v}': strconv.Atoi: parsing ${q(v)}: invalid syntax") }
+            if f.0 == "status" && !" created restarting running removing paused exited dead ".contains(" ${v} ") { fail fault(400, "invalid filter 'status=${v}': invalid value for state (${v}): must be one of created, running, paused, restarting, removing, exited, dead") }
+            if f.0 == "health" && !" none starting healthy unhealthy ".contains(" ${v} ") { fail fault(400, "invalid filter 'health=${v}'") }
+            if f.0 == "is-task" && !" true false 1 0 ".contains(" ${v} ") { fail fault(400, "invalid filter 'is-task=${v}'") }
+            if f.0 == "publish" || f.0 == "expose" { for p in span(v)? { vals.push(p.clone()) }; continue }
+            vals.push(v.clone())
+        }
+        out.push((f.0.clone(), vals))
+    }
+    out
+}
+
+/// When a container was made, in nanoseconds. Those from older engines only have the second.
+fn age(s: Spec) -> i64 { if s.born > 0 { s.born } else { s.created * 1000000000 } }
+
+/// The ports in a filter such as `80`, `80/udp` or `8000-8010/tcp`.
+fn span(v: str) -> Vec<str> fails { Fault } {
+    let f = v.split("/")
+    let proto = if f.len() > 1 { lower(f[1]) } else { "tcp" }
+    let ends = f[0].split("-")
+    let a = std.num.parse_u64(ends[0]) ?? 0
+    let b = if ends.len() > 1 { std.num.parse_u64(ends[1]) ?? 0 } else { a }
+    if f.len() > 2 || ends.len() > 2 || a == 0 || b < a || b > 65535 || !" tcp udp sctp ".contains(" ${proto} ") { fail fault(400, "invalid port in a filter: ${v}") }
+    ["${n}/${proto}" for n in a..=b]
+}
+
+/// True if a container passes every filter. Several values of one filter mean any of them,
+/// except for labels, where all must match.
+pub fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } {
+    for f in want {
+        let hit = f.0 == "label"
+        for v in f.1 {
+            if f.0 == "name" { if name_matches(s.name, v) { hit = true }
+            } else if f.0 == "network" { if (try find_net(v)) is .Ok(n) { for e in endpoints(s) { if e.id == n.id { hit = true } }; if s.net == n.name { hit = true } }
+            } else if f.0 == "id" { if s.id.starts_with(v) { hit = true }
+            } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
+            } else if f.0 == "health" { if health_of(s) == v { hit = true }
+            } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
+            } else if f.0 == "label" { if !labelled(s.labels, v) { hit = false }
+            } else if f.0 == "before" { if age(s) < (std.num.parse_i64(v) ?? 0) { hit = true }
+            } else if f.0 == "since" { if age(s) > (std.num.parse_i64(v) ?? 0) { hit = true }
+            } else if f.0 == "exited" { let (state, _) = state_of(s); if state == "exited" && "${exit_of(s.id) ?? -1}" == v { hit = true }
+            } else if f.0 == "volume" { for b in s.binds { if b.src != "tmpfs" && (b.dst == v || b.src == v || volume_of(b) == v) { hit = true } }
+            } else if f.0 == "publish" { for p in s.publish { if "${p.port}/${p.proto}" == v { hit = true } }
+            } else if f.0 == "expose" { if s.expose.contains(v) { hit = true }
+            // There are no services here whose tasks these could be.
+            } else if f.0 == "is-task" { if v == "false" || v == "0" { hit = true } }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Matches a name filter, which is a pattern as in Go. As in Docker, one that is not valid matches nothing.
+pub fn name_matches(name: str, v: str) -> bool {
+    if name == v || "/${name}" == v { return true }
+    let plain = true
+    for b in std.bytes.of_str(v) { if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45) { plain = false } }
+    if plain { return name.contains(v) }
+    let .Ok(m) = (try regex.Matcher.compile(v, regex.CompileOptions {})) else { return false }
+    regex.is_match(m, name) || regex.is_match(m, "/${name}")
+}
+
+/// True if the labels include `key`, or `key=value`.
+pub fn labelled(labels: str, want: str) -> bool {
+    let all = std.json.decode<std.Map<str, str>>(labels) ?? Map.new<str, str>()
+    let eq = want.find("=") ?? want.len()
+    match (try all.get(sub(want, 0, eq))) {
+        .Ok(have) => eq == want.len() || have == sub(want, eq + 1, want.len()),
+        .Err(_) => false,
+    }
+}
+
+/// Matches an image name against `docker images NAME`, where the tag is optional, and `*` stands for anything but a `/`.
+pub fn refers(name: str, want: str) -> bool {
+    if want.contains("*") || want.contains("?") || want.contains("[") { return shaped(name, 0, want, 0) || shaped(repo_of(name), 0, want, 0) }
+    !name.is_empty() && (name == canonical(want) || name.starts_with("${want}:"))
+}
+
+/// Matches a text from `i` on against a pattern from `j` on, by the rules of Go's path.Match.
+fn shaped(s: str, i: u64, p: str, j: u64) -> bool {
+    if j == p.len() { return i == s.len() }
+    let c = p.byte(j)
+    if c == 42 {
+        for k in i..s.len() + 1 {
+            if shaped(s, k, p, j + 1) { return true }
+            if k < s.len() && s.byte(k) == 47 { return false }
+        }
+        return false
+    }
+    if i == s.len() { return false }
+    if c == 63 { return s.byte(i) != 47 && shaped(s, i + 1, p, j + 1) }
+    if c == 91 {
+        let at = j + 1
+        let not = at < p.len() && p.byte(at) == 94
+        if not { at = at + 1 }
+        let hit = false
+        while at < p.len() && p.byte(at) != 93 {
+            let low = p.byte(at)
+            let high = low
+            if at + 2 < p.len() && p.byte(at + 1) == 45 && p.byte(at + 2) != 93 { high = p.byte(at + 2); at = at + 2 }
+            if s.byte(i) >= low && s.byte(i) <= high { hit = true }
+            at = at + 1
+        }
+        return at < p.len() && hit != not && shaped(s, i + 1, p, at + 1)
+    }
+    if c == 92 && j + 1 < p.len() { return p.byte(j + 1) == s.byte(i) && shaped(s, i + 1, p, j + 2) }
+    c == s.byte(i) && shaped(s, i + 1, p, j + 1)
+}
+
+/// The images that `docker images` lists.
+pub fn some_images(want: Vec<(str, Vec<str>)>) -> Vec<Image> needs { C, std.sys.Fs } fails { Fault } {
+    let least: i64 = -1
+    let most: i64 = 9223372036854775807
+    let rest: Vec<(str, Vec<str>)> = []
+    for f in want {
+        if !" before dangling label label! reference since until ".contains(" ${f.0} ") { fail fault(400, "invalid filter '${f.0}'") }
+        for v in f.1 {
+            if f.0 == "before" || f.0 == "since" {
+                let .Some(i) = load_image(v) else { fail fault(404, "No such image: ${v}") }
+                if f.0 == "before" { most = std.num.min<i64>(most, epoch(i.created)) } else { least = std.num.max<i64>(least, epoch(i.created)) }
+            }
+            if f.0 == "dangling" && !" true false 1 0 ".contains(" ${v} ") { fail fault(400, "invalid filter 'dangling=${v}'") }
+        }
+        if f.0.starts_with("label") || f.0 == "until" { rest.push(f.clone()) }
+    }
+    let out: Vec<Image> = []
+    for i in all_images() {
+        let at = epoch(i.created)
+        if at >= most || at <= least || !spared(rest, at, i.labels)? { continue }
+        let ok = true
+        for f in want {
+            if f.0 == "dangling" { ok = ok && (f.1.contains("true") || f.1.contains("1")) == i.name.is_empty() }
+            if f.0 == "reference" { ok = ok && f.1.any({ v => refers(i.name, v) }) }
+        }
+        if ok { out.push(i.clone()) }
+    }
+    out
+}
+
+/// True if the filters `until`, `label` and `label!` of a `prune` let something of this age, in seconds since 1970, go.
+pub fn spared(want: Vec<(str, Vec<str>)>, created: i64, labels: str) -> bool needs { C } fails { Fault } {
+    for f in want {
+        if f.0 == "until" { for v in f.1 { if created >= until_time(v)? { return false } }
+        } else if f.0 == "label" { for v in f.1 { if !labelled(labels, v) { return false } }
+        // As in Docker, several of these only spare what has all of the labels.
+        } else if f.0 == "label!" { if !f.1.is_empty() && !f.1.any({ v => !labelled(labels, v) }) { return false }
+        } else { fail fault(400, "invalid filter '${f.0}'") }
+    }
+    true
+}
+
+/// Removes a container that does not run, and all that it has. Returns the size of its files.
+fn clear(s: Spec) -> u64 needs { C, std.sys.Fs } fails { Fault } {
+    let lock = lock_container(s)?
+    defer { let _ = C.close(lock) }
+    if pid_of(s.id) > 0 || restarting(s.id) { fail fault(409, "container ${s.name} is running") }
+    let size = tree_size("${cdir(s.id)}/upper")
+    discard(s, false)
+    emit_container(s, "destroy", [])
+    let _ = (try C.unlink(z(exit_path(s.id)))).ok()
+    size
+}
+
+fn pruned(kind: str, freed: u64) needs { C, std.sys.Fs } { emit(kind, "prune", "", [("reclaimed", "${freed}")]) }
+
+pub fn prune_containers(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    let want = filters(r)?
+    let _ = spared(want, 0, "{}")?
+    let gone: Vec<str> = []
+    let freed: u64 = 0
+    for s in all_specs() {
+        // Those without an image are the steps of a build that is under way.
+        if s.image_id.is_empty() || pid_of(s.id) > 0 || restarting(s.id) || !spared(want, s.created, s.labels)? { continue }
+        if (try clear(s)) is .Ok(n) { freed = freed + n; gone.push(s.id.clone()) }
+    }
+    pruned("container", freed)
+    send(conn, 200, "application/json", "{\"ContainersDeleted\":${list(gone)},\"SpaceReclaimed\":${freed}}")?
+}
+
+/// Untagged images that no container uses, or with `dangling=false` all of those that no container uses.
+pub fn prune_images(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    let every = false
+    let want: Vec<(str, Vec<str>)> = []
+    for f in filters(r)? { if f.0 == "dangling" { every = f.1.contains("false") || f.1.contains("0") } else { want.push(f.clone()) } }
+    let _ = spared(want, 0, "{}")?
+    if every { nothing_under_way()? }
+    let gone: Vec<str> = []
+    let freed: u64 = 0
+    let busy = [s.image_id.clone() for s in all_specs()]
+    for i in all_images() {
+        if busy.contains(i.id) || !(every || i.name.is_empty()) || !spared(want, epoch(i.created), i.labels)? { continue }
+        freed = freed + drop_image(i)
+        if !i.name.is_empty() { gone.push("{\"Untagged\":${q(i.name)}}") }
+        if load_image(i.id).is_none() { gone.push("{\"Deleted\":${q(i.id)}}") }
+    }
+    pruned("image", freed)
+    send(conn, 200, "application/json", "{\"ImagesDeleted\":[${std.text.join(gone, ",")}],\"SpaceReclaimed\":${freed}}")?
+}
+
+/// Layers that a build or a download has already put in place belong to no image yet.
+fn nothing_under_way() needs { std.sys.Fs } fails { Fault } {
+    if ((try std.sys.Fs.list("${ROOT}/tmp")).ok() ?? []).any({ e => !e.name.starts_with("gone-") }) { fail fault(409, "a build or download is running: try again when it is done") }
+}
+
+/// Removes cached build layers that no image or container uses, and the folders of `RUN --mount=type=cache`. They have no labels.
+pub fn prune_layers(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    for p in ["keep-storage", "reserved-space", "max-used-space", "min-free-space"] { if !" 0 ".contains(" ${param(r, p)} ") && !param(r, p).is_empty() { fail fault(501, "capillary does not support the option ${p} for the build cache yet") } }
+    let want = filters(r)?
+    let _ = spared(want, 0, "{}")?
+    nothing_under_way()?
+    let freed: u64 = 0
+    let gone: Vec<str> = []
+    let lock = lock_layers(2)?
+    let used = used_layers()
+    for e in (try std.sys.Fs.list("${ROOT}/layers")).ok() ?? [] {
+        if e.name.ends_with(".built") {
+            if !exists("${ROOT}/layers/${sub(e.name, 0, e.name.len() - 6)}") { let _ = (try C.unlink(z("${ROOT}/layers/${e.name}"))).ok() }
+            continue
+        }
+        if used.contains(e.name) { continue }
+        let path = "${ROOT}/layers/${e.name}"
+        let made = if (try std.sys.Fs.lstat("${path}.built")) is .Ok(st) { st.modified.ns / 1000000000 } else { 0 }
+        if !spared(want, made, "{}")? { continue }
+        freed = freed + tree_size(path)
+        drop_layer(e.name)
+        gone.push(e.name.clone())
+    }
+    let _ = C.close(lock)
+    sweep(gone)
+    for e in (try std.sys.Fs.list("${ROOT}/caches")).ok() ?? [] {
+        let path = "${ROOT}/caches/${e.name}"
+        let made = if (try std.sys.Fs.lstat("${path}/used")) is .Ok(st) { st.modified.ns / 1000000000 } else { 0 }
+        if !spared(want, made, "{}")? { continue }
+        // Held until the folder is gone, so that no step can begin to use it.
+        let lock = claim_cache(path)
+        if lock < 0 { continue }
+        freed = freed + tree_size(path)
+        let _ = (try std.sys.Fs.remove_tree(path)).ok()
+        let _ = C.close(lock)
+        gone.push(e.name.clone())
+    }
+    pruned("builder", freed)
+    send(conn, 200, "application/json", "{\"CachesDeleted\":${list(gone)},\"SpaceReclaimed\":${freed}}")?
+}

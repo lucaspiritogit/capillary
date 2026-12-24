@@ -4,26 +4,58 @@ namespace capillary
 pub const ROOT: str = "/var/lib/capillary"
 pub const SOCK: str = "/run/capillary.sock"
 
+/// An image under one name. `plat` is the platform it is for, such as `arm64`, and empty for this computer's own.
 @derive(std.Json)
 pub struct Image {
     name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
-    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>,
+    env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>, volumes: Vec<str> = [],
+    health: Option<Health> = .None, stop_signal: str = "", plat: str = "",
 }
 
+/// `anon` marks a volume that was made only for this container. For files in memory, `src` is `tmpfs` and
+/// `opts` holds the mount options. `sub` is a path inside of a volume, if not all of it is wanted.
 @derive(std.Json)
-pub struct Bind { src: str, dst: str, ro: bool }
+pub struct Bind { src: str, dst: str, ro: bool, anon: bool = false, opts: str = "", sub: str = "" }
 
-/// A container port and where the host publishes it. Host port 0 means any free one.
+/// A device of this computer for a container, where it goes there, and what may be done with it, such as `rwm`.
 @derive(std.Json)
-pub struct Port { ip: str, host: u16, port: u16 }
+pub struct Device { host: str, at: str, may: str }
 
-/// Everything needed to start a container, fixed when it is created.
+/// A resource limit of each process, by its number in Linux.
+@derive(std.Json)
+pub struct Limit { what: i32, soft: i64, hard: i64 }
+
+/// A container port and where the host publishes it. Without an `ip`, that is every address of this computer. Host port 0 means
+/// any free one, and with a `last`, any free one from `host` to that.
+/// One that is `home` was published without an address on a Mac, where only 127.0.0.1 leads to it.
+@derive(std.Json)
+pub struct Port { ip: str, host: u16, port: u16, proto: str = "tcp", last: u16 = 0, home: bool = false }
+
+/// Everything needed to start a container. Only its name and restart policy change after it is created.
+/// `res` has the limits that `docker update` can change, besides `memory` and `pids`. `groups` holds others for cgroup v2, such as
+/// `io.max 8:0 rbps=1048576`.
+/// The first `entry` parts of `argv` are the entrypoint. `from` is `--volumes-from` as given, and `rules` are for devices.
+/// `pid`, `ipc` and `uts` are empty for namespaces of its own. Others are `host`, `container:ID`, and for `ipc` also `none` and
+/// `shareable`. `cgroupns` can be `host`. `unmasked` shows all of /proc. `notes` are annotations, which only `inspect` shows.
+/// `expose` are the ports that the image and the user name, such as `80/tcp`.
+/// `born` is `created` in nanoseconds, which only tells the newest containers apart. Older ones do not have it.
+/// `plat` is the platform of its image, and empty for this computer's own.
+/// `seccomp` is a profile, and `apparmor` the name of one. Both can be `unconfined`, or empty for the default.
+/// `log` is the logging driver, and `log_opts` its options as given. A `log_size` or `log_files` of 0 is the default.
+/// `tries` limits the policy `on-failure`, and a negative `stop_timeout` is no limit. Without one it is 10 seconds.
 @derive(std.Json)
 pub struct Spec {
     id: str, name: str, image: str, image_id: str, created: i64, layers: Vec<str>,
     argv: Vec<str>, env: Vec<str>, cwd: str, user: str, hostname: str, labels: str,
     tty: bool, open_stdin: bool, attach_stdin: bool, auto_remove: bool, privileged: bool, readonly: bool,
     net: str, binds: Vec<Bind>, memory: u64, pids: u64, publish: Vec<Port>,
+    dns: Vec<str> = [], dns_search: Vec<str> = [], dns_options: Vec<str> = [], hosts: Vec<str> = [], domainname: str = "",
+    health: Option<Health> = .None, restart: str = "no", tries: u64 = 0, stop_signal: str = "", stop_timeout: Option<i64> = .None,
+    caps: u64 = CAPS, limits: Vec<Limit> = [], groups: Vec<str> = [], sysctls: Vec<str> = [], expose: Vec<str> = [], shm: i64 = 0, init: bool = false,
+    log: str = "json-file", log_size: i64 = 0, log_files: i64 = 0, log_opts: Vec<str> = [],
+    born: i64 = 0, no_new_privs: bool = false, seccomp: str = "", apparmor: str = "",
+    entry: u64 = 0, res: Res = Res {}, group_add: Vec<str> = [], oom: i64 = 0, devices: Vec<Device> = [], rules: Vec<str> = [], from: Vec<str> = [],
+    pid: str = "", ipc: str = "", uts: str = "", cgroupns: str = "", unmasked: bool = false, notes: str = "{}", plat: str = "",
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }
@@ -38,13 +70,15 @@ pub fn all_specs() -> Vec<Spec> needs { C, std.sys.Fs } {
     let out: Vec<Spec> = []
     let entries = (try std.sys.Fs.list("${ROOT}/containers")).ok() ?? []
     for e in entries { if load_spec(e.name) is .Some(s) { out.push(s.clone()) } }
-    out.sort_by({ (a: Spec, b: Spec) -> Ordering => b.created.cmp(a.created) })
+    out.sort_by({ (a: Spec, b: Spec) -> Ordering => if a.created == b.created { b.born.cmp(a.born) } else { b.created.cmp(a.created) } })
     out
 }
 
 /// Finds a container by full ID, name, or an unambiguous ID prefix.
 pub fn find(key: str) -> Spec needs { C, std.sys.Fs } fails { Fault } {
     let want = if key.starts_with("/") { sub(key, 1, key.len()) } else { key.clone() }
+    // Clients mostly send the full ID, which needs no look at the others.
+    if nameless(want) { if load_spec(want) is .Some(s) { return s.clone() } }
     let hit: Option<Spec> = .None
     let hits: u64 = 0
     for s in all_specs() {
@@ -60,20 +94,55 @@ pub fn pid_of(id: str) -> i32 needs { C } {
     (std.num.parse_i64(text) ?? 0).to_i32()
 }
 
+/// How the last run ended. The file holds the exit code and the `ident` of that run, so an old end is
+/// never taken for the end of a run that came after it.
 pub fn exit_of(id: str) -> Option<i64> needs { C } {
     let text = slurp(exit_path(id))?
-    (try std.num.parse_i64(text)).ok()
+    (try std.num.parse_i64(text.split(" ")[0])).ok()
 }
 
-pub fn image_path(name: str) -> str { "${ROOT}/images/${name.replace("/", "%")}.json" }
+/// True if the end of the newest run is recorded, or if there was no run yet.
+pub fn settled(id: str) -> bool needs { C } {
+    let run = slurp("${cdir(id)}/ident") ?? ""
+    run.is_empty() || (slurp(exit_path(id)) ?? "").ends_with(" ${run}")
+}
 
+/// The file of an image for this computer's own platform. No name has two `/` in a row, so `%%` can stand in front of another one.
+fn image_path(name: str, plat: str) -> str { "${ROOT}/images/${name.replace("/", "%")}${if plat.is_empty() { "" } else { "%%${plat.replace("/", "-")}" }}.json" }
+
+/// Where an image is kept. One name can stand for several, each for another platform.
+pub fn image_file(i: Image) -> str { if i.name.is_empty() { "${ROOT}/images/${sub(i.id, 7, 71)}.json" } else { image_path(i.name, i.plat) } }
+
+pub fn keep_image(i: Image) needs { C, std.sys.Fs } fails { Fault } { save(image_file(i), std.json.encode<Image>(i))? }
+
+/// Finds an image by name or ID. If a name stands for several, that is the one for this computer's own platform.
 pub fn load_image(name: str) -> Option<Image> needs { C, std.sys.Fs } {
-    if slurp(image_path(canonical(name))) is .Some(t) { return (try std.json.decode<Image>(t)).ok() }
+    if slurp(image_path(canonical(name), "")) is .Some(t) { return (try std.json.decode<Image>(t)).ok() }
+    let all = images_for(name)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// All images that a name stands for, with the one for this computer's own platform first. An ID stands for one.
+pub fn images_for(name: str) -> Vec<Image> needs { C, std.sys.Fs } {
+    let known = canonical(name)
+    let out: Vec<Image> = []
+    let by_id: Vec<Image> = []
     for i in all_images() {
+        if !i.name.is_empty() && i.name == known { out.push(i.clone()) }
         let bare = sub(i.id, 7, i.id.len())
-        if i.id == name || (name.len() >= 12 && bare.starts_with(name)) { return .Some(i.clone()) }
+        if by_id.is_empty() && (i.id == name || (name.len() >= 12 && bare.starts_with(name))) { by_id.push(i.clone()) }
     }
-    .None
+    out.sort_by({ (a: Image, b: Image) -> Ordering => a.plat.cmp(b.plat) })
+    if out.is_empty() { by_id } else { out }
+}
+
+/// Finds an image for a platform. If nobody asked for one, any will do.
+pub fn image_for(name: str, plat: str) -> Option<Image> needs { C, std.sys.Fs } {
+    if plat.is_empty() { return load_image(name) }
+    let best: u64 = 0
+    let out: Option<Image> = .None
+    for i in images_for(name) { let n = fit(plat_of(i.plat), "", plat); if n > best { best = n; out = .Some(i.clone()) } }
+    out
 }
 
 pub fn all_images() -> Vec<Image> needs { C, std.sys.Fs } {
@@ -88,21 +157,60 @@ pub fn all_images() -> Vec<Image> needs { C, std.sys.Fs } {
     out
 }
 
-/// Every layer an image or a container still needs.
+/// Who deletes layers holds this alone (2), and who comes to rely on some that are there holds it with others (1). Closing the result
+/// gives it back.
+pub fn lock_layers(how: i32) -> i32 needs { C } fails { Fault } {
+    let lock = must(try C.open(z("${ROOT}/layers.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open the lock for layers")?
+    let _ = must(try C.flock(lock, how), "lock the layers")?
+    lock
+}
+
+fn hold_dir() -> str { "${ROOT}/holds" }
+
+/// Keeps layers from being deleted until this request is over, although no image or container names them yet. Whoever then finds one
+/// of them can rely on it.
+pub fn hold_layers(keys: Vec<str>) needs { C } fails { Fault } {
+    let lock = lock_layers(1)?
+    defer { let _ = C.close(lock) }
+    let fd = must(try C.open(z("${hold_dir()}/${C.getpid()}"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384), "hold layers")?
+    defer { let _ = C.close(fd) }
+    must(try write_all(fd, "${std.text.join(keys, "\n")}\n"), "hold layers")?
+}
+
+/// The end of a request.
+pub fn let_go() needs { C } { let _ = (try C.unlink(z("${hold_dir()}/${C.getpid()}"))).ok() }
+
+/// Holds the layers of an image, and says whether all of them are there.
+pub fn all_there(layers: Vec<str>) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    hold_layers(layers)?
+    for l in layers { if !exists("${ROOT}/layers/${l}") { return false } }
+    true
+}
+
+/// Every layer that an image, a container or a request still needs.
 pub fn used_layers() -> Vec<str> needs { C, std.sys.Fs } {
     let out: Vec<str> = ["empty"]
+    for e in (try std.sys.Fs.list(hold_dir())).ok() ?? [] {
+        // A process that was killed leaves its file behind.
+        if !exists("/proc/${e.name}") { let _ = (try C.unlink(z("${hold_dir()}/${e.name}"))).ok(); continue }
+        for l in (slurp("${hold_dir()}/${e.name}") ?? "").lines() { out.push(l.clone()) }
+    }
     for i in all_images() { for l in i.layers { out.push(l.clone()) } }
     for s in all_specs() { for l in s.layers { out.push(l.clone()) } }
     out
 }
 
-/// The overlayfs list of read-only layers, topmost first, relative to the layers folder.
+/// The overlayfs list of read-only layers, topmost first, relative to the layers folder. An image may have the same
+/// layer twice, which overlayfs refuses. The upper one already has all that the lower one would add.
 pub fn lower_of(layers: Vec<str>) -> str needs { C } {
     if layers.is_empty() { mkdirs("${ROOT}/layers/empty"); return "empty" }
     let out = ""
+    let seen: Vec<str> = []
     let i = layers.len()
     while i > 0 {
         i = i - 1
+        if seen.contains(layers[i]) { continue }
+        seen.push(layers[i].clone())
         if !out.is_empty() { out.push(":") }
         out.push(layers[i])
     }

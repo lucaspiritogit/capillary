@@ -15,17 +15,22 @@ pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } 
 }
 
 @derive(Copy) @repr(C) pub struct PollFd { fd: i32, events: i16, revents: i16 }
-@repr(C) pub struct PollSet { a: PollFd, b: PollFd, c: PollFd }
+@repr(C) pub struct PollSet { a: PollFd, b: PollFd, c: PollFd, d: PollFd = PollFd { fd: -1, events: 0, revents: 0 } }
 @repr(C) pub struct Pair { r: i32, w: i32 }
 @repr(C) pub struct Word { v: i32 }
+@repr(C) pub struct Rlimit { soft: u64, hard: u64 }
 @repr(C) pub struct Sigs { words: [u64; 16] }
 @repr(C) pub struct CapHead { version: u32, pid: i32 }
 @repr(C) pub struct CapData { eff0: u32, perm0: u32, inh0: u32, eff1: u32, perm1: u32, inh1: u32 }
-/// An IPv4 address and port, both most significant byte first.
-@repr(C) pub struct Addr { family: u16, port: [u8; 2], ip: [u8; 4], pad: u64 }
+@repr(C) pub struct UnixAddr { family: u16, path: [u8; 108] }
 @repr(C) pub struct WinSz { rows: u16, cols: u16, x: u16, y: u16 }
 
+/// Seconds and nanoseconds.
+@repr(C) pub struct Moment { s: i64, ns: i64 }
 @repr(C) pub struct Times { a_s: i64, a_ns: i64, m_s: i64, m_ns: i64 }
+@repr(C) pub struct Statx { mask: u32, block: u32, attrs: u64, links: u32, uid: u32, gid: u32, mode: u16, pad: u16, rest: [u64; 28] }
+/// What `mount_setattr` sets and clears.
+@repr(C) pub struct MountAttr { set: u64, clear: u64, propagation: u64 = 0, userns: u64 = 0 }
 @repr(C) pub struct IfFlags { name: [u8; 16], flags: i16, pad: [u8; 22] }
 
 pub const POLLIN: i16 = 1
@@ -52,11 +57,15 @@ pub shareable extern service C {
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn close(fd: i32) -> i32 = "close"
+    fn lseek(fd: i32, at: i64, from: i32) -> i64 = "lseek"
     fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
     fn pipe2(mut fds: Pair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
     fn poll(mut fds: PollSet, n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn poll_all(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn socketpair(domain: i32, kind: i32, proto: i32, mut fds: Pair) -> i32 fails { std.os.Errno } = "socketpair"
+    fn sendmsg(fd: i32, @ptr mut msg: [u64], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, @ptr mut msg: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
     fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
     fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
@@ -64,8 +73,10 @@ pub shareable extern service C {
     fn sigprocmask(how: i32, mask: Sigs, old: u64) -> i32 fails { std.os.Errno } = "sigprocmask"
     fn signal(sig: i32, handler: u64) -> u64 = "signal"
     fn prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn prctl_text(op: i32, ...@ptr text: [u8]) -> i32 fails { std.os.Errno } = "prctl"
     fn capset(head: CapHead, data: CapData) -> i32 fails { std.os.Errno } = "capset"
     fn winsize(fd: i32, op: u64, ...size: WinSz) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_word(fd: i32, op: u64, ...arg: Word) -> i32 fails { std.os.Errno } = "ioctl"
     fn ioctl(fd: i32, op: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl"
     fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
     fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns"
@@ -75,43 +86,80 @@ pub shareable extern service C {
     fn chroot(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chroot"
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
     fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
+    fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid"
+    fn setrlimit(what: i32, to: Rlimit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn getrlimit(what: i32, mut now: Rlimit) -> i32 fails { std.os.Errno } = "getrlimit"
     fn setsid() -> i32 fails { std.os.Errno } = "setsid"
     fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
+    fn setdomainname(name: [u8]) -> i32 fails { std.os.Errno } = "setdomainname"
     fn setuid(id: u32) -> i32 fails { std.os.Errno } = "setuid"
     fn setgid(id: u32) -> i32 fails { std.os.Errno } = "setgid"
-    fn setgroups(n: u64, list: u64) -> i32 fails { std.os.Errno } = "setgroups"
+    fn setgroups(n: u64, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups"
     fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
     fn mkfifo(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
     fn mknod(@ptr path: [u8], mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknod"
     fn lchown(@ptr path: [u8], uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown"
     fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn symlink(@ptr target: [u8], @ptr link: [u8]) -> i32 fails { std.os.Errno } = "symlink"
     fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link"
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
     fn setxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "setxattr"
+    fn lsetxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
+    fn lgetxattr(@ptr path: [u8], @ptr name: [u8], mut value: [u8]) -> i64 fails { std.os.Errno } = "lgetxattr"
+    fn llistxattr(@ptr path: [u8], mut names: [u8]) -> i64 fails { std.os.Errno } = "llistxattr"
+    fn personality(to: u64) -> i32 = "personality"
     fn umask(mode: u32) -> u32 = "umask"
     fn usleep(us: u32) -> i32 = "usleep"
     fn time(out: u64) -> i64 = "time"
+    fn clock(which: i32, mut out: Moment) -> i32 = "clock_gettime"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
     fn inotify_init(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
     fn inotify_add(fd: i32, @ptr path: [u8], mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
     fn openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt"
-    fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt"
     fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
-    fn ptsname(fd: i32, mut buf: [u8]) -> i32 = "ptsname_r"
     fn getpid() -> i32 = "getpid"
-    fn pidpath(pid: i32, mut buf: [u8]) -> i32 = "proc_pidpath"
+    fn getppid() -> i32 = "getppid"
     fn open_tree(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn move_mount(nr: i64, ...from: i64, @ptr from_path: [u8], to: i64, @ptr to_path: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn mount_setattr(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64, attr: MountAttr, size: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn execveat(nr: i64, ...dir: i64, @ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsopen(nr: i64, ...@ptr kind: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsconfig(nr: i64, ...fd: i64, what: i64, @ptr key: [u8], @ptr value: [u8], more: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsconfig_do(nr: i64, ...fd: i64, what: i64, key: i64, value: i64, more: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsmount(nr: i64, ...fd: i64, flags: i64, attrs: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn clone3(nr: i64, ...@ptr how: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn openat2(nr: i64, ...dir: i64, @ptr path: [u8], @ptr how: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn bpf(nr: i64, ...what: i64, @ptr attr: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn seccomp(nr: i64, ...op: i64, flags: i64, program: Program) -> i64 fails { std.os.Errno } = "syscall"
+    fn keyctl(nr: i64, ...op: i64, name: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn fstatfs(fd: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "fstatfs"
+    /// Copies nothing if `n` is 0, and returns where `at` is.
+    fn address(@ptr at: [u64], @ptr from: [u64], n: u64) -> u64 = "memmove"
     fn utimens(dir: i32, @ptr path: [u8], times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn statx(dir: i32, @ptr path: [u8], flags: i32, mask: u32, mut out: Statx) -> i32 fails { std.os.Errno } = "statx"
     fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
     fn fcntl(fd: i32, op: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn splice(from: i32, at: u64, to: i32, to_at: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice"
+    fn memfd(nr: i64, ...@ptr name: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn close_range(nr: i64, ...from: i64, to: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
     fn sockopt(fd: i32, level: i32, name: i32, v: Word, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
-    fn bind(fd: i32, at: Addr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn sockopt_time(fd: i32, level: i32, name: i32, v: Moment, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn bind(fd: i32, at: [u8]) -> i32 fails { std.os.Errno } = "bind"
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, @ptr mut from: [u8], mut len: Word) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn sendto(fd: i32, buf: [u8], flags: i32, to: [u8]) -> i64 fails { std.os.Errno } = "sendto"
+    fn alarm(seconds: u32) -> u32 = "alarm"
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
-    fn connect(fd: i32, to: Addr, len: u32) -> i32 fails { std.os.Errno } = "connect"
-    fn getsockname(fd: i32, mut at: Addr, mut len: Word) -> i32 fails { std.os.Errno } = "getsockname"
+    fn connect(fd: i32, to: [u8]) -> i32 fails { std.os.Errno } = "connect"
+    fn bind_unix(fd: i32, at: UnixAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn connect_unix(fd: i32, to: UnixAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn getsockname(fd: i32, @ptr mut at: [u8], mut len: Word) -> i32 fails { std.os.Errno } = "getsockname"
+    fn getpeername(fd: i32, @ptr mut at: [u8], mut len: Word) -> i32 fails { std.os.Errno } = "getpeername"
     fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     fn ifreq(fd: i32, op: u64, ...req: IfFlags) -> i32 fails { std.os.Errno } = "ioctl"
 }
@@ -141,12 +189,42 @@ pub fn slurp(path: str) -> Option<str> needs { C } {
 }
 
 /// Writes a file by renaming a finished copy into place, so readers never see half of it.
-pub fn spit(path: str, text: str) needs { C, std.sys.Fs } fails { Fault } {
+pub fn spit(path: str, text: str) needs { C, std.sys.Fs } fails { Fault } { put_file(path, text, false)? }
+
+/// The same for a file that must be there, and whole, after a crash of the computer. Waiting for the disk takes a moment.
+pub fn save(path: str, text: str) needs { C, std.sys.Fs } fails { Fault } { put_file(path, text, true)? }
+
+fn put_file(path: str, text: str, sync: bool) needs { C, std.sys.Fs } fails { Fault } {
     let tmp = "${path}.tmp${C.getpid()}"
     let fd = must(try C.open(z(tmp), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "create ${path}")?
     must(try write_all(fd, text), "write ${path}")?
-    let _ = C.close(fd)
+    // An older file must not go before the new contents are on the disk.
+    if sync && exists(path) { let _ = must(try C.fsync(fd), "sync ${path}")? }
     try { std.sys.Fs.rename(tmp, path)? } catch { std.sys.IoError { .. } => fail fault(500, "rename ${path}") }
+    // After the rename, because this also makes the new name last.
+    if sync { let _ = must(try C.fsync(fd), "sync ${path}")? }
+    let _ = C.close(fd)
+}
+
+/// Waits until everything written to the disk that holds `path` is really there.
+pub fn sync_disk(path: str) needs { C } fails { Fault } {
+    let fd = must(try C.open(z(path), O_RDONLY | O_CLOEXEC, 0), "open ${path}")?
+    let _ = must(try C.syncfs(fd), "sync the disk")?
+    let _ = C.close(fd)
+}
+
+/// Milliseconds on a clock that nobody can set.
+pub fn now_ms() -> i64 needs { C } {
+    let t = Moment { s: 0, ns: 0 }
+    let _ = C.clock(1, mut t)
+    t.s * 1000 + t.ns / 1000000
+}
+
+/// Nanoseconds since 1970.
+pub fn now_ns() -> i64 needs { C } {
+    let t = Moment { s: 0, ns: 0 }
+    let _ = C.clock(0, mut t)
+    t.s * 1000000000 + t.ns
 }
 
 pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
@@ -180,6 +258,26 @@ pub fn exec(path: str, argv: Vec<str>, env: Vec<str>) -> i32 needs { C } {
     }
 }
 
+/// The same for a program that is open already. The lists end with an empty text, as in /proc.
+pub fn exec_file(fd: i64, argv: Vec<str>, env: Vec<str>) needs { C } {
+    provide { std.mem.Arena } {
+        let a: Vec<u64> = []
+        for i in 0..argv.len() { if i + 1 < argv.len() { if (try std.ffi.CStr.from_str(argv[i])) is .Ok(c) { a.push(c.as_ptr()) } } }
+        a.push(0)
+        let e: Vec<u64> = []
+        for s in env { if !s.is_empty() { if (try std.ffi.CStr.from_str(s)) is .Ok(c) { e.push(c.as_ptr()) } } }
+        e.push(0)
+        let _ = (try C.execveat(if arch() == "arm64" { 281 } else { 322 }, fd, z(""), a, e, 0x1000)).ok()
+    }
+}
+
+/// The user and group that own a file, without following a link.
+pub fn owner_of(path: str) -> (u32, u32) needs { C } fails { Fault } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    let _ = must(try C.statx(-100, z(path), 256, 24, mut st), "read owner of ${path}")?
+    (st.uid, st.gid)
+}
+
 /// An owned copy of part of a text.
 pub fn sub(s: str, from: u64, to: u64) -> str {
     let part: str = s[from..to]
@@ -198,16 +296,46 @@ pub fn mkdirs(path: str) needs { C } {
 }
 
 /// Runs in a forked child: closes every descriptor above 2 except the ones named.
-pub fn close_rest(a: i32, b: i32, c: i32) needs { C } {
-    for fd in 3..256i32 {
-        if fd != a && fd != b && fd != c { let _ = C.close(fd) }
+pub fn close_rest(a: i32, b: i32, c: i32) needs { C } { close_but([a, b, c]) }
+
+pub fn close_but(keep: Vec<i32>) needs { C } {
+    let kept = [fd for fd in keep if fd > 2]
+    kept.sort()
+    let from: i32 = 3
+    for fd in kept {
+        if fd > from { close_span(from, fd - 1) }
+        from = std.num.max<i32>(from, fd + 1)
     }
+    close_span(from, 2147483647)
+}
+
+fn close_span(from: i32, to: i32) needs { C } {
+    if (try C.close_range(436, from.to_i64(), to.to_i64(), 0)).is_ok() { return }
+    // Linux before 5.9 cannot do this.
+    let most = Rlimit { soft: 1024, hard: 0 }
+    let _ = (try C.getrlimit(7, mut most)).ok()
+    for fd in from..std.num.min<i64>(to.to_i64(), std.num.min<u64>(most.soft, 65536).to_i64()).to_i32() + 1 { let _ = C.close(fd) }
+}
+
+/// True if an open file is on a file system of this kind, such as 0x9fa0 for /proc.
+pub fn is_on(fd: i32, kind: u64) -> bool needs { C } {
+    let out: [u64; 32] = [0; 32]
+    (try C.fstatfs(fd, mut out)).is_ok() && out[0] == kind
+}
+
+/// Runs in a child of the daemon: it ends together with it, so that nothing of an old engine changes the
+/// files behind the back of the next one. Processes that the child starts itself may finish.
+pub fn end_with(daemon: i32) needs { C } {
+    let _ = C.prctl(1, 9, 0, 0, 0) ?? 0
+    // It may have ended just before.
+    if C.getppid() != daemon { C.exit_now(1) }
 }
 
 /// Puts signals back to normal after a fork from the daemon.
 pub fn reset_signals() needs { C } {
     let _ = (try C.sigprocmask(2, Sigs { words: [0; 16] }, 0)).ok()
-    let _ = C.signal(13, 0)
+    // A shell that starts the engine with `&` has it ignore INT and QUIT, and `nohup` does so with HUP.
+    for sig in 1..65i32 { let _ = C.signal(sig, 0) }
 }
 
 pub fn read_fd(fd: i32) -> std.bytes.Bytes needs { C } {

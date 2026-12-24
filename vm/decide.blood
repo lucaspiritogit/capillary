@@ -1,0 +1,137 @@
+/// What the program decides, without doing it: its options, when the VM sleeps, and how much memory it has. Nothing here
+/// needs a Mac, so `blood test` checks it anywhere.
+namespace vm
+
+/// Memory and disk are in MB, `sleep` in seconds. A `disk` of 0 leaves it as it is, and a `sleep` of 0 never sleeps.
+pub struct Options { app: bool = false, dashboard: bool = true, insecure: Vec<str> = [], memory: u64 = 0, cpus: u64 = 0, disk: u64 = 0, sleep: u64 = 60 }
+
+pub struct Refused { why: str }
+
+const USAGE: str = "usage: capillary [--memory SIZE] [--cpus NUMBER] [--disk SIZE] [--sleep SECONDS|off] [--dashboard off] [--insecure-registry HOST[:PORT]]..."
+/// The size of a new disk. It takes up only what is written to it.
+pub const NEW_DISK: u64 = 65536
+
+/// Reads options for a Mac with so much memory, in MB, and so many processors. Later ones win.
+pub fn read_options(words: Vec<str>, memory: u64, cpus: u64) -> Options fails { Refused } {
+    let o = Options { memory: std.num.clamp<u64>(memory / 4, 2048, 8192), cpus: std.num.min<u64>(cpus, 8) }
+    let i: u64 = 0
+    while i < words.len() {
+        let name = words[i].clone()
+        if name == "--app" { o.app = true; i += 1; continue }
+        let v = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        i += 2
+        if name == "--insecure-registry" {
+            if !is_host(v) { fail Refused { why: "--insecure-registry needs the name of a registry, such as registry.lan:5000" } }
+            o.insecure.push(v)
+        } else if name == "--dashboard" && v == "off" { o.dashboard = false
+        } else if name == "--memory" {
+            let .Some(n) = megabytes(v) else { fail Refused { why: "--memory needs a size, such as 4g or 3000m" } }
+            if n < 1024 || n > memory { fail Refused { why: "--memory must be between 1g and ${memory / 1024}g, which is what this Mac has" } }
+            o.memory = n
+        } else if name == "--cpus" {
+            o.cpus = std.num.parse_u64(v) ?? 0
+            if o.cpus < 1 || o.cpus > cpus { fail Refused { why: "--cpus must be between 1 and $cpus, which is what this Mac has" } }
+        } else if name == "--disk" {
+            let .Some(n) = megabytes(v) else { fail Refused { why: "--disk needs a size, such as 128g" } }
+            if n < 8192 || n > 8388608 { fail Refused { why: "--disk must be between 8g and 8192g" } }
+            o.disk = n
+        } else if name == "--sleep" {
+            o.sleep = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
+            if v != "off" && (o.sleep < 5 || o.sleep > 86400) { fail Refused { why: "--sleep needs the seconds without work after which the engine sleeps, from 5 to 86400, or off" } }
+        } else { fail Refused { why: USAGE } }
+    }
+    o
+}
+
+/// The options in the file `options`, where a line that begins with # is a note.
+pub fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        if l.trim().starts_with("#") { continue }
+        for w in l.replace("\t", " ").split(" ") { if w.trim() != "" { out.push(w.trim()) } }
+    }
+    out
+}
+
+/// Reads `4g`, `4gb` or `4096m`.
+fn megabytes(s: str) -> Option<u64> {
+    let digits: u64 = 0
+    while digits < s.len() && std.text.is_ascii_digit(s.byte(digits)) { digits += 1 }
+    if digits == 0 || digits > 9 { return .None }
+    let n = std.num.parse_u64(s[0..digits]) ?? 0
+    let unit = s[digits..s.len()].clone()
+    if unit == "g" || unit == "G" || unit == "gb" || unit == "GB" { .Some(n * 1024) } else if unit == "m" || unit == "M" || unit == "mb" || unit == "MB" { .Some(n) } else { .None }
+}
+
+/// The guest's init script reads these names, so they hold nothing that a shell or the kernel's command line would split.
+fn is_host(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !((b >= 48 && b <= 58) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46) { return false } }
+    !s.is_empty() && !s.starts_with("-") && s.len() < 256
+}
+
+/// The size of a disk in MB, if one of `now` is there already, or 0. None if it would have to shrink.
+pub fn disk_size(now: u64, want: u64) -> Option<u64> {
+    if now == 0 { return .Some(if want == 0 { NEW_DISK } else { want }) }
+    if want == 0 { .Some(now) } else if want < now { .None } else { .Some(want) }
+}
+
+/// What the guest said in a record that begins with `now`: see `guest/memory.blood`. Memory is in MB.
+@derive(Copy) pub struct Report { running: u64, due: u64, changes: u64, back: u64, used: u64, stall: u64 }
+
+pub fn read_report(line: str) -> Option<Report> {
+    let n: Vec<u64> = []
+    let words = line.trim().split(" ")
+    if words.len() != 7 || words[0] != "now" { return .None }
+    for w in words.slice(1, 7) {
+        let v: Option<u64> = try std.num.parse_u64(w)
+        if v is .Some(x) { n.push(x) } else { return .None }
+    }
+    .Some(Report { running: n[0], due: n[1], changes: n[2], back: n[3], used: n[4], stall: n[5] })
+}
+
+/// How large the guest's memory should be, in MB, if it can do without `back`. Whatever it says, it keeps enough to run.
+pub fn target(size: u64, back: u64) -> u64 { std.num.max<u64>(if back < size { size - back } else { 0 }, std.num.min<u64>(size, 256)) }
+
+/// `Settling`: the guest gets ready for its pause. `Pausing` and `Waking` last until the system has done it.
+@derive(Copy, Eq) pub enum Mood { Awake, Settling, Pausing, Asleep, Waking }
+
+@derive(Copy) pub enum Event {
+    /// From time to time. `idle` if nothing has happened for long enough.
+    Tick { idle: bool }
+    /// Somebody wants to connect.
+    Client
+    /// The guest's answer: whether it may be paused.
+    Rested { yes: bool }
+    Paused { ok: bool }
+    Resumed
+    /// The guest's clock is right again, or it took too long to say so.
+    ClockSet
+    /// This program was asked to end.
+    Stop
+}
+
+/// What to do about an event: ask the guest to get `ready`, `pause` or `resume` the VM, tell the guest that it is awake
+/// (`greet`), or ask it to shut down (`off`).
+@derive(Copy) pub struct Step { mood: Mood, ready: bool = false, pause: bool = false, resume: bool = false, greet: bool = false, off: bool = false }
+
+pub fn step(mood: Mood, stopping: bool, event: Event) -> Step {
+    let same = Step { mood }
+    match event {
+        .Tick { idle } => if mood == .Awake && idle && !stopping { Step { mood: .Settling, ready: true } } else { same }
+        // While it only gets ready, whoever connects is passed on at once.
+        .Client => if mood == .Settling { Step { mood: .Awake, greet: true } } else if mood == .Asleep && !stopping { Step { mood: .Waking, resume: true } } else { same }
+        .Rested { yes } => if mood != .Settling { same } else if yes && !stopping { Step { mood: .Pausing, pause: true } } else { Step { mood: .Awake, greet: yes } }
+        .Paused { ok } => if mood != .Pausing { same } else if !ok { Step { mood: .Awake, greet: !stopping, off: stopping } } else if stopping { Step { mood: .Waking, resume: true } } else { Step { mood: .Asleep } }
+        .Resumed => if mood != .Waking { same } else if stopping { Step { mood: .Awake, off: true } } else { Step { mood, greet: true } }
+        .ClockSet => if mood == .Waking { Step { mood: .Awake, off: stopping } } else { same }
+        // A guest that is paused cannot shut down.
+        .Stop => if mood == .Asleep { Step { mood: .Waking, resume: true } } else if mood == .Awake || mood == .Settling { Step { mood, off: true } } else { same }
+    }
+}
+
+/// Which doors nobody watches in a mood: 1 for the engine's socket, 2 for published ports and 4 for the window's own socket.
+/// Clients then wait in the system's queue. The window only looks, so it wakes nobody.
+pub fn shut(mood: Mood) -> u64 { if mood == .Awake || mood == .Settling { 0 } else if mood == .Asleep { 4 } else { 7 } }
+
+/// Whether the VM may sleep, `quiet` seconds after something happened last.
+pub fn is_idle(limit: u64, quiet: u64, report: Report, connected: bool) -> bool { limit > 0 && quiet >= limit && !connected && report.running == 0 && report.due == 0 }

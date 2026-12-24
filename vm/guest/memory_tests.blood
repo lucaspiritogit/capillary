@@ -1,0 +1,114 @@
+namespace guest
+
+/// `blood test` runs these on any computer. The rest needs the guest itself: see `tests/guest.sh`.
+test "what is free goes back, except for a part" {
+    let p = next_plan(Plan {}, Memory { free: 1500, available: 1600 }, false, KEEP, 1000)
+    assert p.back == 1500 - KEEP
+    // On its way, it does not count as free any more, so nothing more is asked for.
+    for given in [0u64, 100, 700, 1244] { assert next_plan(p, Memory { free: 1500 - given, available: 1600 - given, given }, false, KEEP, 2000).back == p.back }
+    // A program ended. What it had goes too.
+    assert next_plan(p, Memory { free: 756, available: 856, given: 1244 }, false, KEEP, 3000).back == 1744
+}
+
+test "small changes change nothing" {
+    let p = Plan { back: 1000 }
+    for free in KEEP / 2..KEEP + STEP { assert next_plan(p, Memory { free, available: free, given: 1000 }, false, KEEP, 0).back == 1000 }
+}
+
+test "all of it comes back when memory gets short, and stays for a while" {
+    let p = next_plan(Plan { back: 1000 }, Memory { free: KEEP / 2 - 1, available: 900, given: 1000 }, false, KEEP, 5000)
+    assert p.back == 0 && p.hold == 5000 + HOLD
+    assert next_plan(p, Memory { free: 1100, available: 1900 }, false, KEEP, 5000 + HOLD - 1).back == 0
+    assert next_plan(p, Memory { free: 1100, available: 1900 }, false, KEEP, 5000 + HOLD).back == 1100 - KEEP
+    // A brake or a new container is enough, however much is free.
+    assert next_plan(Plan { back: 1000 }, Memory { free: 900, available: 900, given: 1000 }, true, KEEP, 0).back == 0
+    // While it comes back, little can be free. That starts nothing new.
+    assert next_plan(p, Memory { free: 20, available: 20, given: 900 }, false, KEEP, 6000).hold == p.hold
+}
+
+test "a guest that gets ready for its sleep keeps little" {
+    let p = next_plan(Plan { back: 1000 }, Memory { free: 300, available: 300, given: 1000 }, false, KEEP_ASLEEP, 0)
+    assert p.back == 1300 - KEEP_ASLEEP
+    assert next_plan(p, Memory { free: KEEP_ASLEEP, available: 70, given: p.back }, false, KEEP_ASLEEP, 0).back == p.back
+}
+
+test "both brakes together allow no more than there is" {
+    assert room(Memory { free: 1000, available: 1000 }, 0) is .None
+    for free in 0..2000u64 {
+        for back in [0u64, 100, 500, 1000] {
+            let m = Memory { free, available: free, given: 100 }
+            let .Some(r) = room(m, back) else { assert false; return }
+            assert r * 2 <= left(m, back).to_i64()
+            // Below the reserve, it is a real brake, and a harder one with less.
+            if left(m, back) < RESERVE { assert r < 0 && r <= (left(m, back).to_i64() - RESERVE.to_i64()) * 16 }
+        }
+    }
+    // Memory that is still on its way back is not there yet.
+    assert room(Memory { free: 200, available: 200, given: 1000 }, 0) == .Some(84)
+}
+
+test "what the Mac may still be taking counts as gone" {
+    // It was told to take 1244, has 300 of it, and does not know yet that a container has started.
+    let p = next_plan(Plan { back: 1244, asked: 1244, given: 200 }, Memory { free: 1200, available: 1200, given: 300 }, true, KEEP, 1000)
+    assert p.back == 0 && p.asked == 1244
+    p = next_plan(p, Memory { free: 1100, available: 1100, given: 400 }, false, KEEP, 1010)
+    assert p.asked == 1244 && room(Memory { free: 1100, available: 1100, given: 400 }, p.asked) == .Some(112)
+    // It turns around.
+    assert next_plan(p, Memory { free: 1150, available: 1150, given: 350 }, false, KEEP, 1020).asked == 0
+    // It heard both at once, and never took anything.
+    let q = Plan { back: 0, hold: 31000, asked: 1244, turned: 1000 }
+    assert next_plan(q, Memory { free: 1500, available: 1500 }, false, KEEP, 1000 + HEARD - 1).asked == 1244
+    assert next_plan(q, Memory { free: 1500, available: 1500 }, false, KEEP, 1000 + HEARD).asked == 0
+}
+
+/// Programs take whatever the brakes allow, as fast as they can, while the Mac hears late and goes on with what it heard last. The
+/// guest never runs out before all of the memory is back.
+test "memory never runs out while the Mac has some of it" {
+    let all: u64 = 2048
+    let seed: u64 = 7
+    let tight: u64 = 0
+    for run in 0..200u64 {
+        let (used, given, now): (u64, u64, i64) = (150, 0, 0)
+        let p = Plan {}
+        let short = false
+        let (heard, deaf): (u64, u64) = (0, 0)
+        for turn in 0..400u64 {
+            seed = (seed * 48271) % 2147483647
+            let m = Memory { free: all - used - given, available: all - used - given, given }
+            p = next_plan(p, m, short, KEEP, now)
+            let r = room(m, p.asked)
+            if seed % 30 == 0 { deaf = 60 }
+            if deaf > 0 { deaf -= 1 } else { heard = p.back }
+            // It takes as much as it was told to, by a random part at a time, whoever needs it.
+            let part = seed % 300
+            if given < heard { given += std.num.min<u64>(std.num.min<u64>(heard - given, part), all - used - given) } else { given -= std.num.min<u64>(given - heard, part) }
+            // The programs want a lot at some times, and end at others.
+            let want: u64 = if seed % 20 == 0 { 1500 } else { seed % 40 }
+            let may = if r is .Some(n) { std.num.min<u64>(std.num.max<i64>(n * 2, 0).to_u64(), want) } else { want }
+            short = may < want
+            if r.is_some() && may > 0 { assert used + may + given + RESERVE <= all; if short { tight += 1 } }
+            used = std.num.min<u64>(used + may, all - given)
+            if seed % 37 == 0 { used = 150 }
+            now += if short { 10 } else { 2000 }
+        }
+    }
+    // This only shows something if the brakes were needed.
+    assert tight > 1000
+}
+
+test "files leave memory in small parts, and only while nobody reads" {
+    let m = Memory { free: 300, available: 1100 }
+    assert sip(m, 0, false) == SIP
+    assert sip(Memory { free: 300, available: 380 }, 0, false) == 18
+    assert sip(Memory { free: 300, available: 340 }, 0, false) == 0
+    assert sip(m, 0, true) == 0 && sip(m, 6, false) == 0
+}
+
+test "the kernel's files" {
+    let mem = "MemTotal:        2014320 kB\nMemFree:         1500000 kB\nMemAvailable:    1600000 kB\n"
+    assert number_of(mem, "MemFree") == 1500000 && number_of(mem, "MemAvailable") == 1600000 && number_of(mem, "Mem") == 0
+    let vm = "pgpgin 4096\nballoon_inflate 512000\nballoon_deflate 256000\nballoon_migrate 9\nworkingset_refault_anon 5\nworkingset_refault_file 512\n"
+    assert given_in(vm) == 1000 && given_in("") == 0 && read_in(vm) == 6
+    assert stall_of("some avg10=12.34 avg60=1.00 avg300=0.00 total=5\nfull avg10=1.00") == 12 && stall_of("") == 0
+    assert used(2000, Memory { free: 100, available: 900, given: 1000 }) == 112 && used(2000, Memory { free: 0, available: 1500, given: 600 }) == 0
+}

@@ -1,0 +1,449 @@
+/// Talks to image registries: logins, who may be asked without encryption, and trying again.
+/// curl makes the connections. It gets everything through a pipe, because other users can read command lines.
+namespace capillary
+
+const HUB: str = "registry-1.docker.io"
+
+/// A login for one registry, as the Docker CLI sends it with a request. It is never written anywhere.
+pub struct Login { host: str, user: str = "", pass: str = "", refresh: str = "", bearer: str = "" }
+
+/// One repository of a registry. `auth` is the header that proves the login, once the registry has asked for one.
+pub struct Remote { base: str, repo: str, scope: str, login: Login, auth: str = "" }
+
+/// What to ask. `auth` goes only to the address in `url`, and curl drops it if that sends it on to another host.
+/// `file` is sent as the body, and `form` as the fields of a form.
+struct Ask { url: str, method: str = "GET", accept: str = "", auth: str = "", file: str = "", kind: str = "", form: str = "", from: u64 = 0 }
+
+pub struct Reply { status: u64, head: str, body: std.bytes.Bytes }
+
+/// How a request ended: curl's exit code, the last HTTP status, the bytes that arrived, and what went wrong.
+struct Outcome { code: i32, status: u64, got: u64, said: str }
+
+/// The options that name a registry: `--insecure-registry HOST[:PORT]`.
+pub fn insecure_registries() -> Vec<str> needs { C } {
+    let out: Vec<str> = []
+    let next = false
+    for a in (slurp("/proc/self/cmdline") ?? "").split("\0") {
+        if next { out.push(a.clone()) }
+        next = a == "--insecure-registry"
+    }
+    out
+}
+
+/// The host and port in a web address.
+fn host_of(url: str) -> str {
+    let from = (url.find("://") ?? 0) + (if url.contains("://") { 3 } else { 0 })
+    let rest = sub(url, from, url.len())
+    let host = sub(rest, 0, rest.find("/") ?? rest.len())
+    host = sub(host, 0, host.find("?") ?? host.len())
+    // Anything before an @ is a user name, which must not pass for the host.
+    if host.contains("@") { "" } else { host }
+}
+
+/// True for this computer itself, which needs no encryption.
+fn is_local(host: str) -> bool {
+    let name = sub(host, 0, host.find(":") ?? host.len())
+    if name == "localhost" { return true }
+    let parts = name.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for p in parts { if (std.num.parse_u64(p) ?? 256) > 255 { return false } }
+    true
+}
+
+/// True if plain http, or a certificate that nobody has signed, will do for this registry. As in Docker, that is
+/// only so for this computer and for the registries that the engine was started with.
+fn is_open(host: str) -> bool needs { C } { is_local(host) || insecure_registries().contains(host) }
+
+/// A value for curl's configuration.
+fn quote(name: str, value: str) -> str fails { Fault } {
+    for b in std.bytes.of_str(value) { if b < 32 || b == 127 { fail fault(502, "a value for the registry has a control character") } }
+    "${name} = \"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n"
+}
+
+/// Refuses an address from a distant registry that would lead without encryption to this computer or a named registry.
+fn stay_safe(r: Remote, url: str) needs { C } fails { Fault } {
+    if !url.starts_with("https://") && !is_open(host_of(r.base)) { fail fault(502, "the registry sent an address that is not https: ${url.split("?")[0]}") }
+}
+
+fn settings(a: Ask) -> str needs { C } fails { Fault } {
+    let host = host_of(a.url)
+    let open = is_open(host)
+    if host.is_empty() || !(a.url.starts_with("https://") || (open && a.url.starts_with("http://"))) {
+        fail fault(502, "the registry sent an address that is not https: ${a.url.split("?")[0]}. A registry without https has to be named with --insecure-registry")
+    }
+    let s = quote("url", a.url)?
+    s.push(if open { "proto = \"=http,https\"\ninsecure\n" } else { "proto = \"=https\"\n" })
+    if is_local(host) { s.push(quote("noproxy", sub(host, 0, host.find(":") ?? host.len()))?) }
+    if !a.auth.is_empty() { s.push(quote("header", "Authorization: ${a.auth}")?) }
+    if !a.accept.is_empty() { s.push(quote("header", "Accept: ${a.accept}")?) }
+    if !a.kind.is_empty() { s.push(quote("header", "Content-Type: ${a.kind}")?) }
+    if a.from > 0 { s.push("continue-at = \"${a.from}\"\n") }
+    if !a.form.is_empty() { s.push(quote("data", a.form)?) }
+    if !a.file.is_empty() {
+        // A registry may take minutes to store a large layer after the last byte, without saying anything.
+        s.push(quote("upload-file", a.file)?)
+        s.push("header = \"Expect:\"\nspeed-time = \"600\"\n")
+    } else { s.push("speed-time = \"30\"\n") }
+    if a.method == "HEAD" { s.push("head\n") }
+    if a.method == "GET" || a.method == "HEAD" { if a.form.is_empty() { s.push("location\n") } } else {
+        s.push(quote("request", a.method)?)
+        if a.file.is_empty() { s.push("header = \"Content-Length: 0\"\n") }
+    }
+    s
+}
+
+/// Starts curl with its output on `out`. Returns the process, and where it says how things went.
+fn start_curl(conf: str, out: i32) -> (i32, i32) needs { C } fails { Fault } {
+    let i = Pair { r: 0, w: 0 }
+    let e = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut i, O_CLOEXEC), "pipe")?
+    let _ = must(try C.pipe2(mut e, O_CLOEXEC), "pipe")?
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        reset_signals()
+        let _ = (try C.dup2(i.r, 0)).ok()
+        let _ = (try C.dup2(out, 1)).ok()
+        let _ = (try C.dup2(e.w, 2)).ok()
+        // A transfer that gets nothing for `speed-time` seconds has failed. It would otherwise wait forever.
+        let argv: Vec<str> = ["env", "curl", "-sS", "--globoff", "--suppress-connect-headers", "--connect-timeout", "20", "--speed-limit", "1", "--config", "-"]
+        C.exit_now(exec("/usr/bin/env", argv, own_env()))
+    }
+    let _ = C.close(i.r)
+    let _ = C.close(e.w)
+    let _ = (try write_all(i.w, "${conf}write-out = \"%{stderr}\\n%{http_code} %{size_download}\"\n")).ok()
+    let _ = C.close(i.w)
+    (pid, e.r)
+}
+
+fn end_curl(pid: i32, err: i32) -> Outcome needs { C } {
+    let lines = std.text.from_utf8_lossy(read_fd(err).view_of()).split("\n")
+    let _ = C.close(err)
+    let code = finish(pid)
+    let last = (lines.pop() ?? "").split(" ")
+    let said = ""
+    for l in lines { if l.starts_with("curl: ") { said = sub(l, (l.find(") ") ?? 4) + 2, l.len()) } }
+    if said.is_empty() { said = if code == 127 { "curl is not installed" } else { "curl exit ${code}" } }
+    Outcome { code, status: std.num.parse_u64(last[0]) ?? 0, got: if last.len() > 1 { std.num.parse_u64(last[1]) ?? 0 } else { 0 }, said }
+}
+
+/// Failures of the connection that can go away by themselves.
+fn passing(code: i32) -> bool { " 5 6 7 16 18 28 35 52 55 56 92 ".contains(" ${code} ") }
+
+/// Copies what is at an address that a user has named to `out`.
+pub fn fetch_url(url: str, out: i32) needs { C } fails { Fault } {
+    if !url.starts_with("https://") && !(url.starts_with("http://") && is_open(host_of(url))) { fail fault(400, "capillary only downloads from addresses with https, and not from ${url.split("?")[0]}") }
+    let (pid, err) = start_curl("${settings(Ask { url: url.clone() })?}fail\n", out)?
+    let end = end_curl(pid, err)
+    if end.code != 0 { fail fault(400, "could not download ${url.split("?")[0]}: ${if end.code == 22 { "the server answered ${end.status}" } else { end.said }}") }
+}
+
+/// Asks once, and reads an answer of up to 4 MiB, which is more than any manifest or token needs.
+fn once(a: Ask) -> (Outcome, Reply) needs { C } fails { Fault } {
+    let p = Pair { r: 0, w: 0 }
+    let conf = settings(a)?
+    if a.method != "HEAD" { conf.push("include\n") }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let (pid, err) = start_curl(conf, p.w)?
+    let _ = C.close(p.w)
+    let raw = std.bytes.Bytes.new()
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        let n = C.read(p.r, mut buf) ?? 0
+        if n <= 0 || raw.len() > 4194304 { break }
+        raw.push_bytes(buf[0..n.to_u64()])
+    }
+    let _ = C.close(p.r)
+    let end = end_curl(pid, err)
+    if raw.len() > 4194304 { fail fault(502, "the registry sent far more than it should") }
+    // Every redirect puts one more head in front.
+    let head = ""
+    let at: u64 = 0
+    let d = raw.view_of()
+    while at + 5 < d.len() && d[at..at + 5].eq(b"HTTP/") {
+        let cut = std.bytes.find(d, at, d.len(), "\r\n\r\n")
+        if cut == d.len() { break }
+        head = std.text.from_utf8_lossy(d[at..cut])
+        at = cut + 4
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(d[at..d.len()])
+    let status = end.status
+    (end, Reply { status, head, body })
+}
+
+/// Asks, logs in if the registry wants that, and tries again if the connection or the registry fails for a moment.
+fn ask(mut r: Remote, a: Ask) -> Reply needs { C } fails { Fault } {
+    let tries: u64 = 0
+    let asked = false
+    // A registry can name any address for the next step. The login is for its own only.
+    let mine = a.url.starts_with("${r.base}/")
+    loop {
+        let b = Ask { url: a.url.clone(), method: a.method.clone(), accept: a.accept.clone(), auth: if mine { r.auth.clone() } else { "" }, file: a.file.clone(), kind: a.kind.clone() }
+        let (end, reply) = once(b)?
+        let again = if end.code == 0 { reply.status == 408 || (reply.status >= 500 && reply.status != 501) } else { passing(end.code) && end.code != 6 && end.code != 7 }
+        if again && tries < 3 && a.method != "POST" { tries = tries + 1; let _ = C.usleep((500000 * tries).to_u32()); continue }
+        if end.code != 0 {
+            let hint = if end.code == 35 || end.code == 60 { ". For a registry without a valid certificate, start capillary with --insecure-registry ${host_of(a.url)}" } else { "" }
+            fail fault(502, "could not reach ${host_of(a.url)}: ${end.said}${hint}")
+        }
+        if reply.status == 401 && mine && !asked {
+            asked = true
+            if sign_in(mut r, reply.head)? { continue }
+        }
+        return reply
+    }
+}
+
+fn quoted(text: str, key: str) -> str {
+    let mark = "${key}=\""
+    let at = lower(text).find(mark) ?? text.len()
+    if at == text.len() { return "" }
+    let from = at + mark.len()
+    let end = text.find_from("\"", from) ?? text.len()
+    sub(text, from, end)
+}
+
+fn percent(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+/// Answers a registry that asks who this is. Returns false if there is nothing new to say.
+fn sign_in(mut r: Remote, head: str) -> bool needs { C } fails { Fault } {
+    let basic = if r.login.user.is_empty() { "" } else { "Basic ${std.enc.base64_str("${r.login.user}:${r.login.pass}", .Standard)}" }
+    let old = r.auth.clone()
+    let line = ""
+    for l in head.lines() {
+        if lower(l).starts_with("www-authenticate:") {
+            let v = sub(l, 17, l.len()).trim()
+            if lower(v).starts_with("bearer ") || line.is_empty() { line = v }
+        }
+    }
+    if !r.login.bearer.is_empty() { r.auth = "Bearer ${r.login.bearer}"; return r.auth != old }
+    if lower(line).starts_with("basic") { r.auth = basic.clone(); return !basic.is_empty() && basic != old }
+    if !lower(line).starts_with("bearer ") { fail fault(502, "the registry asks for a login of a kind that capillary does not know: ${line.split(" ")[0]}") }
+    let realm = quoted(line, "realm")
+    stay_safe(r, realm)?
+    let service = "service=${percent(quoted(line, "service"))}"
+    let a = Ask { url: realm.clone(), accept: "application/json" }
+    if !r.login.refresh.is_empty() {
+        // `az acr login` and others leave the Docker CLI with a token instead of a password.
+        a.form = "grant_type=refresh_token&client_id=capillary&${service}&scope=${percent(r.scope)}&refresh_token=${percent(r.login.refresh)}"
+    } else {
+        a.url.push("${if realm.contains("?") { "&" } else { "?" }}${service}")
+        for s in r.scope.split(" ") { if !s.is_empty() { a.url.push("&scope=${percent(s)}") } }
+        if !basic.is_empty() { a.url.push("&account=${percent(r.login.user)}"); a.auth = basic.clone() }
+    }
+    let tries: u64 = 0
+    loop {
+        let (end, reply) = once(Ask { url: a.url.clone(), accept: a.accept.clone(), auth: a.auth.clone(), form: a.form.clone() })?
+        if (if end.code == 0 { reply.status >= 500 } else { passing(end.code) }) && tries < 3 { tries = tries + 1; let _ = C.usleep((500000 * tries).to_u32()); continue }
+        if end.code != 0 { fail fault(502, "could not reach ${host_of(realm)} for the login: ${end.said}") }
+        if reply.status == 401 || reply.status == 403 { fail fault(401, if basic.is_empty() && r.login.refresh.is_empty() { "the registry wants a login${because(reply)}" } else { "unauthorized: incorrect username or password${because(reply)}" }) }
+        if reply.status != 200 { fail fault(502, "the login service ${host_of(realm)} answered ${reply.status}${because(reply)}") }
+        let token = try {
+            let c = std.json.Cursor.new(reply.body.view_of())
+            c.opt_str("token")? ?? (c.opt_str("access_token")? ?? "")
+        } catch { std.json.Bad { .. } => "" }
+        if token.is_empty() { fail fault(502, "the login service ${host_of(realm)} sent no token") }
+        r.auth = "Bearer ${token}"
+        return true
+    }
+}
+
+/// The registry's own words for why it refused, to put behind a message.
+fn because(r: Reply) -> str {
+    let said = try {
+        let list = std.json.Cursor.new(r.body.view_of()).opt_field("errors")?
+        if list is .Some(found) {
+            let all = found
+            if all.next_elem()? is .Some(e) { e.str_or("message", "")? } else { "" }
+        } else { std.json.Cursor.new(r.body.view_of()).str_or("details", "")? }
+    } catch { std.json.Bad { .. } => "" }
+    if said.is_empty() { "" } else { ": ${said}" }
+}
+
+/// Fails unless the registry agreed. `what` is what was asked for.
+fn agreed(r: Reply, what: str) fails { Fault } {
+    if r.status >= 200 && r.status < 300 { return }
+    if r.status == 401 || r.status == 403 { fail fault(404, "${what} not found, or it needs a login${because(r)}") }
+    if r.status == 404 { fail fault(404, "${what} not found${because(r)}") }
+    if r.status == 429 { fail fault(429, "${what}: the registry allows no more requests for now${because(r)}") }
+    fail fault(502, "${what}: the registry answered ${r.status}${because(r)}")
+}
+
+/// Prepares to talk about one repository. `may` is what for: `pull` or `pull,push`.
+pub fn remote(r: Ref, logins: Vec<Login>, may: str) -> Remote needs { C } fails { Fault } {
+    let login = Login { host: "" }
+    // A login without a host came with a request for one image, so it is meant for this one.
+    for l in logins { if l.host.is_empty() || l.host == r.host { login = Login { host: r.host.clone(), user: l.user.clone(), pass: l.pass.clone(), refresh: l.refresh.clone(), bearer: l.bearer.clone() } } }
+    Remote { base: base_of(r.host)?, repo: r.repo.clone(), scope: if r.repo.is_empty() { "" } else { "repository:${r.repo}:${may}" }, login }
+}
+
+/// The start of every address. A registry that may do without https is tried with it first, as in Docker.
+fn base_of(host: str) -> str needs { C } fails { Fault } {
+    if is_open(host) && (once(Ask { url: "https://${host}/v2/", method: "HEAD" })?).0.code != 0 { return "http://${host}" }
+    "https://${host}"
+}
+
+/// Reads a manifest, a tag or a small blob.
+pub fn read_from(mut r: Remote, path: str, accept: str) -> Reply needs { C } fails { Fault } {
+    ask(mut r, Ask { url: "${r.base}/v2/${r.repo}/${path}", accept: accept.clone() })?
+}
+
+/// Copies a blob of `size` bytes to `out`. If the connection breaks, it goes on where it stopped.
+/// Returns false if nobody reads `out` any more.
+pub fn fetch(mut r: Remote, digest: str, size: u64, out: i32) -> bool needs { C } fails { Fault } {
+    let url = "${r.base}/v2/${r.repo}/blobs/${digest}"
+    let got: u64 = 0
+    let tries: u64 = 0
+    let total: u64 = 0
+    let ranges = true
+    let renewed = false
+    loop {
+        let conf = settings(Ask { url: url.clone(), auth: r.auth.clone(), from: if ranges { got } else { 0 } })?
+        conf.push("fail\n")
+        let end = if ranges || got == 0 {
+            let (pid, err) = start_curl(conf, out)?
+            end_curl(pid, err)
+        } else { past(conf, got, out)? }
+        if end.code == 23 { return false }
+        if end.code != 22 && end.code != 33 { got = got + end.got; if end.got > 0 { tries = 0 } }
+        if end.code == 0 && got >= size { return true }
+        if end.code == 33 && ranges { ranges = false; continue }
+        if end.status == 401 && !renewed {
+            // The token for this download can run out before the last layer is there.
+            renewed = true
+            let _ = ask(mut r, Ask { url: url.clone(), method: "HEAD" })?
+            continue
+        }
+        let why = if end.code == 22 { "the registry answered ${end.status}" } else if end.code == 0 { "it ended after ${got} of ${size} bytes" } else { end.said.clone() }
+        let again = end.code == 0 || passing(end.code) || (end.code == 22 && (end.status == 408 || end.status == 429 || end.status >= 500))
+        tries = tries + 1
+        total = total + 1
+        if !again || tries > 4 || total > 20 { fail fault(502, "could not download ${sub(digest, 0, 19)}: ${why}${if again { ", also after trying again" } else { "" }}") }
+        let _ = C.usleep((500000 << tries).to_u32())
+    }
+}
+
+/// Downloads once more from the start, for a registry that cannot go on in the middle, and leaves out the first bytes.
+fn past(conf: str, skip: u64, out: i32) -> Outcome needs { C } fails { Fault } {
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let (pid, err) = start_curl(conf, p.w)?
+    let _ = C.close(p.w)
+    let buf: [u8; 65536] = [0; 65536]
+    let left = skip
+    let gone = false
+    loop {
+        let n = (C.read(p.r, mut buf) ?? 0).to_u64()
+        if n == 0 { break }
+        let cut = std.num.min<u64>(left, n)
+        left = left - cut
+        if (try write_all(out, buf[cut..n])) is .Err(_) { gone = true; break }
+    }
+    let _ = C.close(p.r)
+    let end = end_curl(pid, err)
+    end.got = end.got - std.num.min<u64>(end.got, skip)
+    if gone { end.code = 23 }
+    end
+}
+
+/// True if the repository already holds this blob.
+pub fn has_blob(mut r: Remote, digest: str) -> bool needs { C } fails { Fault } {
+    ask(mut r, Ask { url: "${r.base}/v2/${r.repo}/blobs/${digest}", method: "HEAD" })?.status == 200
+}
+
+/// Takes over a blob from another repository of the same registry, if it allows that.
+pub fn borrow_blob(mut r: Remote, digest: str, from: str) -> bool needs { C } fails { Fault } {
+    ask(mut r, Ask { url: "${r.base}/v2/${r.repo}/blobs/uploads/?mount=${digest}&from=${percent(from)}", method: "POST" })?.status == 201
+}
+
+/// Uploads a file as a blob.
+pub fn put_blob(mut r: Remote, digest: str, file: str) needs { C } fails { Fault } {
+    let tries: u64 = 0
+    loop {
+        let why = try {
+            let a = ask(mut r, Ask { url: "${r.base}/v2/${r.repo}/blobs/uploads/", method: "POST" })?
+            agreed_push(a, r.repo)?
+            let to = value_in(a.head, "location")
+            if to.starts_with("/") { to = "${r.base}${to}" }
+            if to.is_empty() { fail fault(502, "the registry does not say where to upload") }
+            stay_safe(r, to)?
+            let b = ask(mut r, Ask { url: "${to}${if to.contains("?") { "&" } else { "?" }}digest=${percent(digest)}", method: "PUT", file: file.clone(), kind: "application/octet-stream" })?
+            // An upload that broke off can leave its address unusable, so 404 gets another try as well.
+            if b.status == 404 { fail fault(502, "the registry has lost the upload") }
+            agreed_push(b, r.repo)?
+            return
+        } catch { Fault { status, msg } => { if status != 502 { fail fault(status, msg) }; msg } }
+        tries = tries + 1
+        if tries > 3 { fail fault(502, "could not upload ${sub(digest, 0, 19)}: ${why}") }
+        let _ = C.usleep((500000 << tries).to_u32())
+    }
+}
+
+/// Uploads a manifest under a tag.
+pub fn put_manifest(mut r: Remote, tag: str, file: str, kind: str) needs { C } fails { Fault } {
+    agreed_push(ask(mut r, Ask { url: "${r.base}/v2/${r.repo}/manifests/${tag}", method: "PUT", file: file.clone(), kind: kind.clone() })?, r.repo)?
+}
+
+fn agreed_push(r: Reply, repo: str) fails { Fault } {
+    if r.status == 401 || r.status == 403 { fail fault(403, "push access denied for ${repo}, it may need docker login${because(r)}") }
+    agreed(r, "push to ${repo}")?
+}
+
+/// Makes sure that the user may do what the remote is for, before any work is done.
+pub fn greet(mut r: Remote) -> Reply needs { C } fails { Fault } { ask(mut r, Ask { url: "${r.base}/v2/" })? }
+
+/// The logins of a request: `X-Registry-Auth` holds one, and `X-Registry-Config` those for all registries of a build.
+pub fn logins_in(r: Req) -> Vec<Login> fails { Fault } {
+    let out: Vec<Login> = []
+    try {
+        if unpacked(value_in(r.head, "x-registry-auth"))? is .Some(d) { out.push(login_in(std.json.Cursor.new(d.view_of()), "")?) }
+        if unpacked(value_in(r.head, "x-registry-config"))? is .Some(d) {
+            let all = std.json.Cursor.new(d.view_of())
+            loop {
+                let .Some(f) = all.next_field()? else { break }
+                // Next to the login for Docker Hub, the CLI can keep tokens for its own use below the same address.
+                let name = f.key_str()?
+                if !name.ends_with("-token") { out.push(login_in(f.value, registry_name(name))?) }
+            }
+        }
+    } catch { _ => fail fault(400, "could not read the login in the request") }
+    out
+}
+
+fn unpacked(v: str) -> Option<Vec<u8>> fails { std.Malformed } {
+    if v.is_empty() || v == "null" { return .None }
+    let d = std.enc.base64_decode_vec_with(v.replace("+", "-").replace("/", "_"), .Url, .Lenient)?
+    if d.is_empty() || d.view_of().eq(b"null") { return .None }
+    .Some(d)
+}
+
+fn login_in(c: std.json.Cursor, host: str) -> Login fails { std.json.Bad } {
+    let l = Login { host: host.clone(), user: c.str_or("username", "")?, pass: c.str_or("password", "")?, refresh: c.str_or("identitytoken", "")?, bearer: c.str_or("registrytoken", "")? }
+    let both = c.str_or("auth", "")?
+    if l.user.is_empty() && !both.is_empty() {
+        let text = (try std.enc.base64_decode_vec_with(both, .Standard, .Lenient)).ok() ?? []
+        let pair = text.to_str() ?? ""
+        if (try pair.find(":")) is .Ok(at) { l.user = sub(pair, 0, at); l.pass = sub(pair, at + 1, pair.len()) }
+    }
+    l
+}
+
+/// The registry that a login is for. Clients name Docker Hub in several ways.
+fn registry_name(address: str) -> str {
+    let host = host_of(address)
+    if host.is_empty() || host == "docker.io" || host == "index.docker.io" { HUB } else { host }
+}
+
+/// `docker login`: finds out if the registry takes this name and password.
+pub fn check_login(body: [u8]) needs { C } fails { Fault, std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let host = registry_name(c.str_or("serveraddress", "")?)
+    let r = remote(Ref { host: host.clone(), repo: "", tag: "" }, [login_in(c, host)?], "")?
+    let reply = greet(mut r)?
+    if reply.status == 401 || reply.status == 403 { fail fault(401, "login to ${host} failed: unauthorized: incorrect username or password${because(reply)}") }
+    if reply.status != 200 { fail fault(502, "login to ${host} failed: it does not answer like a registry (${reply.status})") }
+}

@@ -4,24 +4,36 @@ namespace capillary
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { C, std.os.Libc, std.sys.SystemFs } {
-        try { if std.os.target() is .MacOs { mac_daemon()? } else { daemon()? }; 0 } catch {
+        try { daemon()?; 0 } catch {
             Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
         }
     }
 }
 
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
+    protect_self()
+    let port = start_options()?
+    // This process holds the output of every container, but the containers get the usual limit.
+    let files = Rlimit { soft: 1024, hard: 1024 }
+    let _ = (try C.getrlimit(7, mut files)).ok()
+    let _ = (try C.setrlimit(7, Rlimit { soft: files.hard, hard: files.hard })).ok()
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
-    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes"] { mkdirs("${ROOT}/${d}") }
+    for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info", "due", "networks", "recipes", "configs", "caches", "holds"] { mkdirs("${ROOT}/${d}") }
     let _ = must(try C.chmod(z(ROOT), 448), "protect ${ROOT}")?
-    if (try std.os.unix_connect(SOCK)) is .Ok(fd) {
+    // One that is stopping gets the time to do so.
+    let tries: u32 = 0
+    while (try std.os.unix_connect(SOCK)) is .Ok(fd) {
         std.os.close_quiet(move fd)
-        fail fault(500, "already running on ${SOCK}")
+        tries = tries + 1
+        if !exists(STOPPING) || tries > 300 { fail fault(500, "already running on ${SOCK}") }
+        let _ = C.usleep(50000)
     }
     let _ = (try C.unlink(z(SOCK))).ok()
+    make_nest()
     recover()
-    let _ = (try C.unlink(z(NET_READY))).ok()
+    let desk = open_desk()?
     let old = C.umask(127)
     let listener = try { std.os.unix_listen(SOCK, 128)? } catch { std.os.Errno { code } => fail fault(500, "cannot listen on ${SOCK}, errno ${code} (run as root)") }
     let _ = C.umask(old)
@@ -30,72 +42,201 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
 
     let _ = C.signal(13, 1)
     let mask = Sigs { words: [0; 16] }
-    mask.words[0] = 65536
-    let _ = must(try C.sigprocmask(0, mask, 0), "block SIGCHLD")?
+    // CHLD, and those that ask the engine to stop: HUP, INT and TERM.
+    mask.words[0] = 65536 | 1 | 2 | 16384
+    let _ = must(try C.sigprocmask(0, mask, 0), "block signals")?
     let bell = must(try C.signalfd(-1, mask, O_CLOEXEC), "signalfd")?
     // Containers become children of this process once the request that started them ends.
     let _ = must(try C.prctl(36, 1, 0, 0, 0), "become subreaper")?
+    // In a process of its own, which takes the memory for it along when it ends.
+    let maker = must(try C.fork(), "fork")?
+    if maker == 0 { let _ = (try prepare_filter()).ok(); C.exit_now(0) }
+    let _ = finish(maker)
+    let why = load_profile()
+    if !why.is_empty() { std.sys.Stdio.eprintln("capillary: ${why}") }
     std.sys.Stdio.eprintln("capillary is listening on ${SOCK}")
 
-    let secret = token()?
-    let port = dashboard_port()?
     let page = if port == 0 { -1 } else { try { std.os.into_raw(std.os.tcp_listen(2130706433, port, 64)?) } catch { std.os.Errno { .. } => -1 } }
     if page >= 0 {
         let _ = (try C.fcntl(page, 2, 1)).ok()
-        std.sys.Stdio.eprintln("Dashboard: http://127.0.0.1:${port}/#token=${secret}")
+        // By a process of its own, because every container starts as a copy of this one, which must not know the token.
+        let kid = must(try C.fork(), "fork")?
+        if kid == 0 {
+            let link = try { "Dashboard: http://127.0.0.1:${port}/#token=${token()?}" } catch { Fault { msg, .. } => "The dashboard does not work: ${msg}" }
+            std.sys.Stdio.eprintln(link)
+            C.exit_now(0)
+        }
+        let _ = finish(kid)
     } else if port != 0 {
         std.sys.Stdio.eprintln("The dashboard is off because port ${port} is taken. Pick another with --dashboard PORT.")
     }
 
-    let buf: [u8; 128] = [0; 128]
+    // Restarts and health checks are files that say when. A new one wakes this process too.
+    let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
+    let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
+    let next = run_due(files)
+
+    let me = C.getpid()
+    let later: i64 = -1
+    let buf: [u8; 4096] = [0; 4096]
+    // The processes that talk to the dashboard. Every local user can reach its port, so there is a limit to them.
+    let guests: Vec<i32> = []
+    // Once it stops: until when containers may take their time.
+    let leave: i64 = -1
     while true {
-        let set = PollSet { a: pollfd(door), b: pollfd(bell), c: pollfd(page) }
-        let _ = (try C.poll(mut set, 3, -1)).ok()
-        if set.b.revents != 0 {
-            let _ = (try C.read(bell, mut buf)).ok()
-            reap()
+        if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door)]
+        let fixed = set.len()
+        watch_doors(desk, mut set)
+        let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
+        if later >= 0 && (nap < 0 || later < nap) { nap = later }
+        let _ = (try C.poll_all(mut set, nap.to_i32())).ok()
+        // Before the end of a container is noticed, because it announced its output before it began.
+        hear(mut desk)
+        if set[3].revents != 0 { let _ = (try C.read(plans, mut buf)).ok() }
+        if set[3].revents != 0 || (next >= 0 && now_ms() >= next) { next = run_due(files) }
+        if set[1].revents != 0 {
+            let n = C.read(bell, mut buf) ?? 0
+            // Each signal is 128 bytes and begins with its number. A second one means at once.
+            for i in 0..n.to_u64() / 128 { if buf[i * 128] != 17 { leave = if leave < 0 { say_stop(); now_ms() + 10000 } else { now_ms() } } }
+            reap(mut desk, me)
         }
-        if set.a.revents != 0 || set.c.revents != 0 {
-            let local = set.a.revents != 0
+        answer_doors(mut desk, set, fixed, me)
+        later = pass_on(mut desk)
+        let rest = door_rest(desk)
+        if rest >= 0 && (later < 0 || rest < later) { later = rest }
+        if leave >= 0 {
+            let up = running()
+            if up.is_empty() && (desk.held.is_empty() || now_ms() > leave) && desk.doors.is_empty() { break }
+            if now_ms() > leave + 5000 { break }
+            if now_ms() > leave { for id in up { let _ = (try C.kill(pid_of(id), 9)).ok() } }
+            later = 100
+            continue
+        }
+        if set[0].revents != 0 || set[2].revents != 0 {
+            let local = set[0].revents != 0
             let conn = C.accept4(if local { door } else { page }, 0, 0, O_CLOEXEC) ?? -1
             if conn < 0 { continue }
             let kid = C.fork() ?? -1
             if kid == 0 {
-                let _ = C.close(door)
-                let _ = C.close(bell)
-                if page >= 0 { let _ = C.close(page) }
+                end_with(me)
+                close_but([conn])
+                let _ = (try C.setrlimit(7, files)).ok()
                 let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
-                serve(conn, if local { .None } else { .Some(secret.clone()) })
+                serve(conn, if local { .None } else { .Some(token() ?? "") })
                 C.exit_now(0)
             }
+            if !local && kid > 0 { guests.push(kid) }
             let _ = C.close(conn)
         }
     }
+    drop_nets()
+    let _ = (try C.unlink(z(SOCK))).ok()
 }
 
-/// `--dashboard PORT` picks the port and `--dashboard off` turns it off. 0 means off.
-fn dashboard_port() -> u16 needs { C } fails { Fault } {
-    let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
-    if args.len() < 3 { return 7117 }
-    if args[1] != "--dashboard" { fail fault(400, "usage: capillary [--dashboard PORT|off]") }
-    if args[2] == "off" { return 0 }
-    let n = std.num.parse_u64(args[2]) ?? 0
-    if n == 0 || n > 65535 { fail fault(400, "--dashboard needs a port number or off") }
-    n.to_u16()
+/// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.
+fn say_stop() needs { C, std.sys.Fs } {
+    let _ = (try spit(STOPPING, "1")).ok()
+    for id in running() {
+        let .Some(s) = load_spec(id) else { continue }
+        let sig = (try signal_number(if s.stop_signal.is_empty() { "TERM" } else { s.stop_signal })).ok() ?? 15
+        let _ = (try C.kill(pid_of(id), sig)).ok()
+        thaw(id)
+    }
 }
 
-/// After a crash or reboot, marks containers that are no longer running as stopped.
-fn recover() needs { C, std.sys.Fs } {
-    for s in all_specs() {
-        let pid = pid_of(s.id)
-        if pid > 0 {
-            // Only stop it if it is really ours: the number may belong to something else by now.
-            if slurp("${cdir(s.id)}/ident") is .Some(was) { if was == identity(pid) { let _ = (try C.kill(pid, 9)).ok() } }
-            for f in ["pid", "ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(s.id)}/${f}"))).ok() }
-            let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
-            let _ = (try spit(exit_path(s.id), "137")).ok()
+/// Starts the program once more from a read-only view of its own file. A container's first process runs this program with
+/// `--init`, so somebody in there could otherwise get to change the file through /proc/1/exe, and with it the engine.
+fn protect_self() needs { C } {
+    let me = C.open(z("/proc/self/exe"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    let now: [u64; 32] = [0; 32]
+    let read_only = (try C.fstatfs(me, mut now)).is_ok() && now[10] & 1 == 1
+    let _ = C.close(me)
+    if !read_only {
+        // Linux before 5.12 cannot do this. The file is then only protected by being closed to others.
+        if (try C.open_tree(SYS_OPEN_TREE, -100, z("/proc/self/exe"), 524289)) is .Ok(tree) {
+            if (try C.mount_setattr(SYS_MOUNT_SETATTR, tree, z(""), 0x1000, MountAttr { set: 1, clear: 0 }, 32)).is_ok() {
+                exec_file(tree, (slurp("/proc/self/cmdline") ?? "").split("\0"), own_env())
+            }
+            let _ = C.close(tree.to_i32())
         }
     }
-    let _ = (try std.sys.Fs.remove_tree("${ROOT}/tmp")).ok()
-    mkdirs("${ROOT}/tmp")
+    // The name got lost on the way.
+    let name = z("capillary")
+    let _ = (try C.prctl_text(15, name)).ok()
+}
+
+/// Checks the options, and returns the port of the dashboard. `--dashboard PORT` picks it and `--dashboard off` turns
+/// it off, which is 0. `insecure_registries` reads the other option again when somebody needs it.
+fn start_options() -> u16 needs { C } fails { Fault } {
+    let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
+    let port: u64 = 7117
+    let i: u64 = 1
+    while i < args.len() && !args[i].is_empty() {
+        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if args[i] == "--dashboard" {
+            port = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
+            if (port == 0 && v != "off") || port > 65535 { fail fault(400, "--dashboard needs a port number or off") }
+        } else if args[i] == "--insecure-registry" {
+            if v.is_empty() || v.starts_with("-") || v.contains("/") || v.contains("@") { fail fault(400, "--insecure-registry needs the name of a registry, such as registry.lan:5000, and not ${if v.is_empty() { "nothing" } else { v }}") }
+        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--insecure-registry HOST[:PORT]]...") }
+        i = i + 2
+    }
+    port.to_u16()
+}
+
+/// After a crash or reboot, marks containers that are no longer running as stopped, and starts those
+/// whose restart policy asks for it.
+fn recover() needs { C, std.sys.Fs } {
+    for d in ["tmp", "due", "pids", "execs", "holds"] {
+        let _ = (try std.sys.Fs.remove_tree("${ROOT}/${d}")).ok()
+        mkdirs("${ROOT}/${d}")
+    }
+    let _ = (try C.unlink(z(STOPPING))).ok()
+    for e in (try std.sys.Fs.list("${ROOT}/containers")).ok() ?? [] {
+        // A new `--rm` container is not on disk at once, so nothing but its folder may be left of it.
+        if (slurp("${cdir(e.name)}/spec.json") ?? "").is_empty() { let _ = (try std.sys.Fs.remove_tree(cdir(e.name))).ok() }
+    }
+    for e in (try std.sys.Fs.list("${ROOT}/exits")).ok() ?? [] { if !exists(cdir(e.name)) { let _ = (try C.unlink(z(exit_path(e.name)))).ok() } }
+    let all = all_specs()
+    let was = [pid_of(s.id) for s in all]
+    for i in 0..all.len() { if was[i] > 0 && ours(all[i].id, was[i]) { let _ = (try C.kill(was[i], 9)).ok() } }
+    for i in 0..all.len() {
+        let s = all[i].clone()
+        if was[i] > 0 {
+            // Its files are free for the next start once it is really gone.
+            for _ in 0..2500u32 { if !ours(s.id, was[i]) { break }; let _ = C.usleep(2000) }
+            for f in ["pid", "ready", "ip"] { let _ = (try C.unlink(z("${cdir(s.id)}/${f}"))).ok() }
+        }
+        drop_groups(s.id)
+        // Where older engines had it.
+        let _ = (try C.rmdir(z("/sys/fs/cgroup/capillary-${s.id}"))).ok()
+    }
+    wait_collector()
+    let _ = (try std.sys.Fs.remove_tree(UNKEPT)).ok()
+    drop_nets()
+    for s in all {
+        let dir = cdir(s.id)
+        let _ = (try C.unlink(z("${dir}/ports.json"))).ok()
+        renew_log(s)
+        // After a crash of the computer, a file that was just written can be there and empty.
+        let run = slurp("${dir}/ident") ?? ""
+        if run.is_empty() { run = "lost" }
+        let end = slurp(exit_path(s.id)) ?? ""
+        if exists("${dir}/ident") && !end.ends_with(" ${run}") {
+            // Older engines wrote down only the exit code. Any other end is that of an earlier run.
+            let old = !end.is_empty() && !end.contains(" ")
+            if !old || count_in("${dir}/finished") == 0 { let _ = (try spit("${dir}/finished", "${now_ns()}")).ok() }
+            let _ = (try spit("${dir}/ident", run)).ok()
+            let _ = (try spit(exit_path(s.id), "${if old { end } else { "137" }} ${run}")).ok()
+        }
+        // The containers of a build belong to no image, and their build is over.
+        if s.image_id.is_empty() || (s.auto_remove && exists("${dir}/started")) { discard(s, true) } else { resume(s) }
+    }
+}
+
+/// True if this process is still the container's: the number may belong to something else by now.
+fn ours(id: str, pid: i32) -> bool needs { C } {
+    let known = slurp("${cdir(id)}/ident") ?? ""
+    !known.is_empty() && "${identity(pid)} ".starts_with("${known} ")
 }

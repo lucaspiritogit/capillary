@@ -1,0 +1,111 @@
+/// `docker cp`: reads and writes a container's files as a tar archive.
+namespace capillary
+
+/// Answers one archive request in a process of its own, locked inside the container's files.
+/// Returns true if the connection can no longer be used.
+pub fn archive(conn: i32, r: Req, s: Spec, mut carry: std.bytes.Bytes) -> bool needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let path = param(r, "path")
+    if path.is_empty() { fail fault(400, "the path is missing") }
+    // Starting and removing wait for this lock, so a stopped container stays as it is while its files are in use.
+    let lock = lock_container(s)?
+    defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
+    if r.method != "PUT" {
+        let pid = fork_for_files()?
+        if pid == 0 {
+            let code = try { enter(s)?; send_files(conn, path, r.method == "HEAD")?; 0 } catch {
+                Fault { status, msg } => if status == 0 { 1 } else if (try send_fault(conn, r, status, msg)).is_ok() { 0 } else { 1 },
+            }
+            C.exit_now(code)
+        }
+        return finish(pid) != 0
+    }
+    if flag(r, "copyUIDGID") && !s.user.is_empty() { fail fault(501, "capillary does not support docker cp -a for a container with its own user yet") }
+    let body = Pair { r: 0, w: 0 }
+    let bad = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut body, O_CLOEXEC), "pipe")?
+    let _ = must(try C.pipe2(mut bad, O_CLOEXEC), "pipe")?
+    let pid = fork_for_files()?
+    if pid == 0 {
+        let _ = C.close(body.w)
+        let _ = C.close(bad.r)
+        let why = try { enter(s)?; take_files(body.r, path, flag(r, "noOverwriteDirNonDir"))?; "" } catch { Fault { msg, .. } => msg }
+        // Take the rest too, so the client gets to read the answer.
+        let buf: [u8; 65536] = [0; 65536]
+        while (C.read(body.r, mut buf) ?? 0) > 0 {}
+        let _ = (try write_all(bad.w, why)).ok()
+        C.exit_now(if why.is_empty() { 0 } else { 1 })
+    }
+    let _ = C.close(body.r)
+    let _ = C.close(bad.w)
+    let whole = stream_body(conn, r, mut carry, body.w)
+    let _ = C.close(body.w)
+    let why = read_fd(bad.r).to_str() ?? ""
+    let _ = C.close(bad.r)
+    if finish(pid) != 0 { fail fault(400, if why.is_empty() { "copying failed" } else { why }) }
+    if !whole { return true }
+    send(conn, 200, "application/json", "")?
+    false
+}
+
+/// Moves this process into the container's files, with no more rights than the container's own root.
+/// Links are then followed inside the container, whatever they point at.
+fn enter(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let _ = C.umask(0)
+    let pid = pid_of(s.id)
+    if pid > 0 {
+        // Before it is ready, its file system may still be the host's.
+        if !exists("${cdir(s.id)}/ready") { fail fault(409, "container ${s.name} is starting or stopping: try again") }
+        let ns = must(try C.open(z("/proc/${pid}/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?
+        let _ = must(try C.setns(ns, 0x00020000), "enter container")?
+    } else {
+        for d in ["upper", "work", "merged"] { mkdirs("${cdir(s.id)}/${d}") }
+        let _ = must(try C.unshare(0x00020000), "unshare")?
+        mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
+        let held = hold(s.binds)?
+        enter_root(s, false, true)?
+        for n in 0..s.binds.len() { place(held[n], s.binds[n], false)? }
+        if s.readonly { mnt("", "/", "", 4133, "")? }
+    }
+    let _ = must(try C.chdir(z("/")), "chdir /")?
+    drop_rights(CAPS)?
+}
+
+/// An absolute path without `..`. A final `/` or `/.` stays, because it means the folder itself.
+fn tidy(path: str) -> str {
+    let p = std.path.normalize("/${path}")
+    if p != "/" && (path.ends_with("/") || path.ends_with("/.")) { "${p}/." } else { p }
+}
+
+fn last_name(path: str) -> str { sub(path, match last_slash(path) { .Some(i) => i + 1, .None => 0 }, path.len()) }
+
+/// Sends the file or folder at `path`, or with `only_head` just what it is.
+/// A fault with status 0 means the answer had already begun.
+fn send_files(conn: i32, path: str, only_head: bool) needs { C, std.sys.Fs } fails { Fault } {
+    let at = tidy(path)
+    let .Ok(st) = (try std.sys.Fs.lstat(at)) else { fail fault(404, "Could not find the file ${path} in the container") }
+    let target = if st.kind is .Symlink { std.sys.Fs.resolve(at) ?? (std.sys.Fs.read_link(at) ?? "") } else { "" }
+    // Go's own numbering of file types, which the Docker CLI expects.
+    let kind: u64 = match st.kind { .Dir => 2147483648, .Symlink => 134217728, .File => 0, .Other => 67108864 }
+    // As in Docker, `/etc` and `/etc/` are called `etc`, and `/etc/.` is called `.`.
+    let name = if at == "/" { "/" } else if path.ends_with("/") { last_name(sub(at, 0, at.len() - 2)) } else { last_name(at) }
+    let stat = "{\"name\":${q(name)},\"size\":${st.len},\"mode\":${kind + (st.mode.to_u64() & 511)},\"mtime\":${q(rfc3339(st.modified.ns / 1000000000))},\"linkTarget\":${q(target)}}"
+    let head = "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nX-Docker-Container-Path-Stat: ${std.enc.base64_str(stat, .Standard)}\r\nContent-Type: application/x-tar\r\n"
+    try {
+        if only_head { write_all(conn, "${head}Content-Length: 0\r\n\r\n")?; return }
+        write_all(conn, "${head}Transfer-Encoding: chunked\r\n\r\n")?
+        let o = out_to(conn, -1)
+        let twins = Map.new<u64, str>()
+        pack(mut o, at, if name == "/" { "" } else { name }, false, mut twins)?
+        last_blocks(mut o)?
+        let _ = o.end()?
+        end_chunks(conn)?
+    } catch { _ => fail fault(0, "") }
+}
+
+/// Unpacks an archive into the folder at `path`.
+fn take_files(fd: i32, path: str, keep_kind: bool) needs { C, std.sys.Fs } fails { Fault } {
+    let into = tidy(path)
+    let .Some(k) = kind_of(into, true) else { fail fault(404, "Could not find the file ${path} in the container") }
+    if !(k is .Dir) { fail fault(400, "${path} is not a folder") }
+    let _ = unpack_from(fd, Layer { mediaType: "", digest: "", size: 0 }, into, keep_kind, -1)?
+}

@@ -11,6 +11,8 @@ const HINTS: [str; 5] = ["Image, such as nginx:alpine", "Name (optional)", "Comm
 /// The columns of the tables. Those that fill share the width that is left. The last one has the buttons.
 const CONTAINER_COLS: [ui.Sizing; 7] = [.Fill, .Fill, .Fixed(155.0), .Fixed(110.0), .Fixed(50.0), .Fixed(60.0), .Fixed(180.0)]
 const IMAGE_COLS: [ui.Sizing; 5] = [.Fill, .Fixed(120.0), .Fixed(100.0), .Fixed(80.0), .Fixed(180.0)]
+const VOLUME_COLS: [ui.Sizing; 4] = [.Fill, .Fill, .Fixed(100.0), .Fixed(180.0)]
+const NETWORK_COLS: [ui.Sizing; 5] = [.Fill, .Fill, .Fixed(100.0), .Fixed(160.0), .Fixed(180.0)]
 
 fn theme(s: App) -> ui.tokens.Theme { if s.dark { .Dark } else { .Light } }
 
@@ -20,12 +22,14 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 20.0, top: 44.0, right: 20.0, bottom: 20.0 } })
     v.stack("window", ui.Box.fill()) { mut v =>
         v.col("all", ui.Box { h: .Fill, gap: 18.0, style: back }) { mut v =>
-            v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text("title", "Capillary", ink(mut v, t.text, 20.0, ui.FACE_SEMIBOLD))
+                if s.asleep && s.trouble == "" { v.text("asleep", "Asleep to save memory. It wakes up when you use it.", ink(mut v, t.muted, 13.0, ui.FACE_REGULAR)) }
                 v.space()
                 button(mut v, s, "new", "Run a container", .Primary, false, .OpenForm { image: "" })
             }
             if s.trouble != "" { ui.kit.callout(mut v, "trouble", .Danger, "", s.trouble, theme(s)) }
+            if s.problems != "" { ui.kit.callout(mut v, "problems", .Danger, "", s.problems.trim(), theme(s)) }
             if s.note != "" {
                 v.row("note", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.col("text", ui.Box {}) { mut v => ui.kit.callout(mut v, "callout", .Info, "", s.note, theme(s)) }
@@ -37,11 +41,22 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                     facts(s, t, mut v)
                     containers(s, t, mut v)
                     images(s, t, mut v)
-                }
+                    volumes(s, t, mut v)
+                    networks(s, t, mut v)
+                } else if s.trouble == "" { v.text("starting", "Starting…", ink(mut v, t.muted, 13.0, ui.FACE_REGULAR)) }
             }
             if s.logs_of != "" { logs(s, t, mut v) }
         }
         form(s, t, mut v)
+        ui.kit.dialog(mut v, "leaving", s.leaving, "Quit Capillary?", theme(s), Msg.KeepOpen) { mut v => leaving(s, t, mut v) }
+    }
+}
+
+fn leaving(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    v.text("text", "This stops the running containers (${s.live()}). You can start them again next time.", ink(mut v, t.text, 13.0, ui.FACE_REGULAR))
+    v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+        button(mut v, s, "stay", "Cancel", .Secondary, false, .KeepOpen)
+        button(mut v, s, "quit", "Quit", .Primary, false, .Quit)
     }
 }
 
@@ -117,43 +132,101 @@ fn containers(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
     section(mut v, t, "containers", "Containers", { mut _v => {} }) { mut v =>
         if s.containers.is_empty() { empty(mut v, t, "No containers yet. Run one to see it here."); return }
         titles(mut v, t, ["Name", "Image", "Status", "Ports", "CPU", "Memory"], CONTAINER_COLS)
-        for c in s.containers {
-            let on = c.state == "running"
-            let busy = s.busy(c.id)
-            let name = if c.names.is_empty() { "" } else { c.names[0].replace("/", "") }
-            let (cpu, mem) = ("–", "–")
-            if on && c.usage is .Some(u) {
-                mem = size(u.mem)
-                if u.tenths is .Some(n) { cpu = "${n / 10}.${n % 10}%" }
+        for g in groups(s.containers) {
+            if g.name != "" { compose(s, t, mut v, g) }
+            for i in g.all { container(s, t, mut v, s.containers[i]) }
+        }
+    }
+}
+
+/// The line above the containers of a Compose project.
+fn compose(s: App, t: ui.Theme, mut v: ui.View<Msg>, g: Group) {
+    let on: u64 = 0
+    let busy = false
+    for i in g.all {
+        if s.containers[i].state == "running" { on += 1 }
+        if s.busy(s.containers[i].id) { busy = true }
+    }
+    line(mut v, t, "project-${g.name}", 40.0) { mut v =>
+        v.text("name", g.name, ink(mut v, t.text, 13.0, ui.FACE_SEMIBOLD))
+        v.text("count", "Compose project, $on of ${g.all.len()} running", ink(mut v, t.muted, 13.0, ui.FACE_REGULAR))
+        v.space()
+        if on < g.all.len() { act(mut v, s, "Start all", .Secondary, busy, .Project { name: g.name.clone(), start: true }) }
+        if on > 0 { act(mut v, s, "Stop all", .Secondary, busy, .Project { name: g.name.clone(), start: false }) }
+    }
+}
+
+fn container(s: App, t: ui.Theme, mut v: ui.View<Msg>, c: Container) {
+    let on = c.state == "running"
+    let busy = s.busy(c.id)
+    let name = name_of(c)
+    let (cpu, mem) = ("–", "–")
+    if on && c.usage is .Some(u) {
+        mem = size(u.mem)
+        if u.tenths is .Some(n) { cpu = "${n / 10}.${n % 10}%" }
+    }
+    let good = ui.Color.from_rgb(if s.dark { 0x6fcf92 } else { 0x18713b }, 1.0)
+    line(mut v, t, c.id, 44.0) { mut v =>
+        cell(mut v, "name", name, CONTAINER_COLS[0], t.text, ui.FACE_SEMIBOLD)
+        cell(mut v, "image", c.image, CONTAINER_COLS[1], t.text, ui.FACE_REGULAR)
+        cell(mut v, "status", if busy { "Working…" } else { c.status }, CONTAINER_COLS[2], if on { good } else { t.muted }, ui.FACE_REGULAR)
+        cell(mut v, "ports", ports(c), CONTAINER_COLS[3], t.text, ui.FACE_REGULAR)
+        cell(mut v, "cpu", cpu, CONTAINER_COLS[4], t.text, ui.FACE_REGULAR)
+        cell(mut v, "mem", mem, CONTAINER_COLS[5], t.text, ui.FACE_REGULAR)
+        v.row("actions", ui.Box { w: CONTAINER_COLS[6], gap: 6.0, justify: .End }) { mut v =>
+            act(mut v, s, "Logs", .Secondary, false, .ShowLogs { id: c.id.clone(), name: name.clone() })
+            if c.state != "exited" && c.state != "created" {
+                act(mut v, s, "Restart", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/restart?t=5", on: c.id.clone() })
+                act(mut v, s, "Stop", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/stop?t=5", on: c.id.clone() })
+            } else {
+                act(mut v, s, "Start", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/start", on: c.id.clone() })
+                remove(mut v, s, c.id, "/containers/${c.id}")
             }
-            let good = ui.Color.from_rgb(if s.dark { 0x6fcf92 } else { 0x18713b }, 1.0)
-            line(mut v, t, c.id, 44.0) { mut v =>
-                cell(mut v, "name", name, CONTAINER_COLS[0], t.text, ui.FACE_SEMIBOLD)
-                cell(mut v, "image", c.image, CONTAINER_COLS[1], t.text, ui.FACE_REGULAR)
-                cell(mut v, "status", if busy { "Working…" } else { c.status }, CONTAINER_COLS[2], if on { good } else { t.muted }, ui.FACE_REGULAR)
-                cell(mut v, "ports", ports(c), CONTAINER_COLS[3], t.text, ui.FACE_REGULAR)
-                cell(mut v, "cpu", cpu, CONTAINER_COLS[4], t.text, ui.FACE_REGULAR)
-                cell(mut v, "mem", mem, CONTAINER_COLS[5], t.text, ui.FACE_REGULAR)
-                v.row("actions", ui.Box { w: CONTAINER_COLS[6], gap: 6.0, justify: .End }) { mut v =>
-                    act(mut v, s, "Logs", .Secondary, false, .ShowLogs { id: c.id.clone(), name: name.clone() })
-                    if on {
-                        act(mut v, s, "Restart", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/restart?t=5", on: c.id.clone() })
-                        act(mut v, s, "Stop", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/stop?t=5", on: c.id.clone() })
-                    } else {
-                        act(mut v, s, "Start", .Secondary, busy, .Act { method: "POST", path: "/containers/${c.id}/start", on: c.id.clone() })
-                        remove(mut v, s, c.id, "/containers/${c.id}")
-                    }
+        }
+    }
+}
+
+fn volumes(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    section(mut v, t, "volumes", "Volumes", { mut _v => {} }) { mut v =>
+        if s.volumes.is_empty() { empty(mut v, t, "No volumes yet. A container that keeps files in one creates it."); return }
+        titles(mut v, t, ["Volume", "Used by", "Created"], VOLUME_COLS)
+        for one in s.volumes {
+            let by = users(s.containers, { c => keeps(c, one.name) })
+            line(mut v, t, one.name, 44.0) { mut v =>
+                cell(mut v, "name", one.name, VOLUME_COLS[0], t.text, ui.FACE_SEMIBOLD)
+                cell(mut v, "by", by, VOLUME_COLS[1], t.text, ui.FACE_REGULAR)
+                cell(mut v, "created", if one.created_at.len() < 10 { "–" } else { one.created_at[0..10] }, VOLUME_COLS[2], t.text, ui.FACE_REGULAR)
+                v.row("actions", ui.Box { w: VOLUME_COLS[3], justify: .End }) { mut v => remove(mut v, s, "/volumes/${one.name}", "/volumes/${one.name}") }
+            }
+        }
+    }
+}
+
+fn networks(s: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    section(mut v, t, "networks", "Networks", { mut _v => {} }) { mut v =>
+        titles(mut v, t, ["Network", "Used by", "Driver", "Addresses"], NETWORK_COLS)
+        for one in s.networks {
+            let by = users(s.containers, { c => c.network_settings.networks.contains(one.name) })
+            let ranges = one.ranges.config.clone() ?? []
+            line(mut v, t, one.id, 44.0) { mut v =>
+                cell(mut v, "name", one.name, NETWORK_COLS[0], t.text, ui.FACE_SEMIBOLD)
+                cell(mut v, "by", by, NETWORK_COLS[1], t.text, ui.FACE_REGULAR)
+                cell(mut v, "driver", one.driver, NETWORK_COLS[2], t.text, ui.FACE_REGULAR)
+                cell(mut v, "addresses", if ranges.is_empty() { "–" } else { ranges[0].subnet }, NETWORK_COLS[3], t.text, ui.FACE_REGULAR)
+                v.row("actions", ui.Box { w: NETWORK_COLS[4], justify: .End }) { mut v =>
+                    // The engine itself needs these.
+                    if one.name != "bridge" && one.name != "host" && one.name != "none" { remove(mut v, s, "/networks/${one.id}", "/networks/${one.id}") }
                 }
             }
         }
     }
 }
 
-/// Published ports. Docker lists a port once for IPv4 and once for IPv6.
+/// Published ports. An engine may list a port once for IPv4 and once for IPv6.
 fn ports(c: Container) -> str {
     let out: Vec<str> = []
     for p in c.ports {
-        let text = "${p.public_port} → ${p.private_port}"
+        let text = "${p.public_port} → ${p.private_port}${if p.kind == "udp" { "/udp" } else { "" }}"
         if p.public_port != 0 && !out.contains(text) { out.push(text) }
     }
     if out.is_empty() { "–" } else { std.text.join(out, ", ") }

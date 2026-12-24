@@ -1,7 +1,7 @@
 .blood/
 /capillary
 /capillary-dashboard
-/capillary-vm
+/vm/out/
 /vm/guest/out/
 /capillary-arm64
 /macos/guest/cache/

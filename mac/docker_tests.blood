@@ -13,11 +13,18 @@ test "an answer is used only as far as it has arrived" {
     wire.push_str("\r\n5\r\nhello\r\nB\r\n, wor")
     let .Some(head) = take_head(mut wire) else { assert false; return }
     assert status_of(head) == 200
-    unchunk(mut wire, mut body)
+    assert length_of(head) is .None
+    assert !unchunk(mut wire, mut body)
     assert body.to_str()? == "hello"
     wire.push_str("ld 123\r\n0\r\n\r\n")
-    unchunk(mut wire, mut body)
+    assert unchunk(mut wire, mut body)
     assert body.to_str()? == "hello, world 123"
+}
+
+test "an answer says how long it is" {
+    assert length_of("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12") == .Some(12)
+    assert length_of("HTTP/1.1 204 OK\r\nApi-Version: 1.44") == .Some(0)
+    assert length_of("HTTP/1.1 200 OK\r\nContent-Type: text/plain") is .None
 }
 
 test "log frames split anywhere give the same text" {
@@ -50,18 +57,38 @@ test "CPU use is the share of all processors, times their number" {
     assert first.mem == 4000 && first.tenths is .None
     let again = "{\"memory_stats\":{\"usage\":5000,\"stats\":{}},\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":150},\"system_cpu_usage\":2000,\"online_cpus\":4}}"
     assert usage(std.bytes.of_str(again), .Some(first))?.tenths == .Some(200)
+    assert usage(std.bytes.of_str("{\"memory_stats\":{\"usage\":7},\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":1},\"system_cpu_usage\":1}}"), .None)?.mem == 7
     assert (try usage(std.bytes.of_str("{\"memory_stats\":{},\"cpu_stats\":{}}"), .None)) is .Err(_)
 }
 
 test "lists from Docker" {
-    let all = std.json.decode<Vec<Container>>("[{\"Id\":\"a\",\"Names\":[\"/web\"],\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up\",\"Created\":1,\"Labels\":{},\"Ports\":[{\"IP\":\"0.0.0.0\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"IP\":\"::\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"PrivatePort\":443,\"Type\":\"tcp\"}]}]")?
-    assert ports(all[0]) == "8080 → 80"
+    let all = std.json.decode<Vec<Container>>("[{\"Id\":\"a\",\"Names\":[\"/web\"],\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up\",\"Created\":1,\"Labels\":{},\"Ports\":[{\"IP\":\"0.0.0.0\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"IP\":\"::\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"IP\":\"0.0.0.0\",\"PrivatePort\":53,\"PublicPort\":5353,\"Type\":\"udp\"},{\"PrivatePort\":443,\"Type\":\"tcp\"}]}]")?
+    assert ports(all[0]) == "8080 → 80, 5353 → 53/udp"
     let images = std.json.decode<Vec<Image>>("[{\"Id\":\"sha256:b\",\"RepoTags\":null,\"Created\":1,\"Size\":2}]")?
     assert images[0].repo_tags is .None
+    assert std.json.decode<Volumes>("{\"Volumes\":null,\"Warnings\":[]}")?.volumes is .None
+    let nets = std.json.decode<Vec<Network>>("[{\"Name\":\"host\",\"Id\":\"h\",\"Driver\":\"host\",\"IPAM\":{\"Driver\":\"default\",\"Options\":null,\"Config\":null}},{\"Name\":\"n\",\"Id\":\"i\",\"IPAM\":{\"Config\":[{\"Subnet\":\"172.18.0.0/16\",\"Gateway\":\"172.18.0.1\"}]}}]")?
+    assert nets[0].ranges.config is .None && (nets[1].ranges.config.clone() ?? [])[0].subnet == "172.18.0.0/16"
+}
+
+fn one(name: str, labels: str) -> str {
+    "{\"Id\":\"$name\",\"Names\":[\"/$name\"],\"Image\":\"i\",\"State\":\"running\",\"Status\":\"Up\",\"Created\":1,\"Labels\":$labels,\"Ports\":[],\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"$name-data\",\"RW\":true}],\"NetworkSettings\":{\"Networks\":{\"$name-net\":{\"IPAddress\":\"1.2.3.4\"}}}}"
+}
+
+test "containers by their Compose project, and what they use" {
+    let shop = "{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"x\"}"
+    let all = std.json.decode<Vec<Container>>("[${one("web", shop)},${one("alone", "{}")},${one("blog", "{\"com.docker.compose.project\":\"blog\"}")},${one("db", shop)},${one("old", "null")}]")?
+    let g = groups(all)
+    assert g.len() == 3 && g[0].name == "" && g[1].name == "blog" && g[2].name == "shop"
+    assert g[0].all == [1, 4] && g[1].all == [2] && g[2].all == [0, 3]
+    assert users(all, { c => keeps(c, "db-data") }) == "db"
+    assert users(all, { c => c.network_settings.networks.contains("nothing") }) == "–"
+    assert groups([]).is_empty()
 }
 
 test "the form becomes a request" {
     assert new_container("nginx", "sh -c 'echo \"a b\"'", "8080:80, 8443:443", "A=\"x y\" B=")? == "{\"Image\":\"nginx\",\"Env\":[\"A=x y\",\"B=\"],\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}],\"443/tcp\":[{\"HostPort\":\"8443\"}]}},\"Cmd\":[\"sh\",\"-c\",\"echo \\\"a b\\\"\"]}"
+    assert new_container("dns", "", "5353:53/udp", "")?.contains("\"53/udp\":[{\"HostPort\":\"5353\"}]")
     assert !new_container("nginx", "", "", "")?.contains("Cmd")
     for bad in ["80", "a:80", "1:2:3", "99999:80"] {
         let r: Option<str> = try new_container("nginx", "", bad, "")

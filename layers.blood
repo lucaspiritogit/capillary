@@ -1,0 +1,461 @@
+/// Layers as archives: extended attributes, writing tar files, and making the archive of a layer once more.
+///
+/// The engine keeps a layer unpacked, and not a second time as it came. For `push` it writes the same archive again:
+/// next to each downloaded layer is a recipe, with everything of the archive except for the contents of its files.
+namespace capillary
+
+/// A blob that holds a layer: its type, digest and size, and the digest of the archive inside it.
+@derive(std.Json) pub struct Form { kind: str, digest: str, size: u64, diff: str }
+
+/// What is known about a layer: the registry and repository it came from, and the blobs that hold it. The
+/// first one is the original. It is `sure` if this engine has itself seen the archive that `diff` stands for.
+@derive(std.Json) pub struct Kept { from: str = "", forms: Vec<Form> = [], sure: bool = false }
+
+const PLAIN: str = "application/vnd.oci.image.layer.v1.tar"
+const GZIP: str = "application/vnd.oci.image.layer.v1.tar+gzip"
+const ZSTD: str = "application/vnd.oci.image.layer.v1.tar+zstd"
+/// No layer may be larger than this when it is unpacked.
+const LARGEST: u64 = 68719476736
+
+fn recipe_path(key: str) -> str { "${ROOT}/recipes/${key}.zst" }
+fn kept_path(key: str) -> str { "${ROOT}/recipes/${key}.json" }
+
+pub fn kept(key: str) -> Kept needs { C } {
+    (try std.json.decode<Kept>(slurp(kept_path(key)) ?? "")).ok() ?? Kept {}
+}
+
+pub fn keep_forms(key: str, k: Kept) needs { C, std.sys.Fs } fails { Fault } { spit(kept_path(key), std.json.encode<Kept>(k))? }
+
+/// Takes a layer away, with all that is known about it. That happens at once, so that no half of one can stay behind under its name.
+/// `sweep` then deletes the files, for which nobody has to wait.
+pub fn drop_layer(key: str) needs { C, std.sys.Fs } {
+    let _ = (try std.sys.Fs.rename("${ROOT}/layers/${key}", "${ROOT}/tmp/gone-${key}")).ok()
+    for f in ["${ROOT}/layers/${key}.built", recipe_path(key), kept_path(key)] { let _ = (try C.unlink(z(f))).ok() }
+}
+
+pub fn sweep(keys: Vec<str>) needs { std.sys.Fs } { for k in keys { let _ = (try std.sys.Fs.remove_tree("${ROOT}/tmp/gone-${k}")).ok() } }
+
+/// The names in a folder, sorted. A name that is not UTF-8 is an error, because such a file would be left out silently.
+pub fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let all = try { std.sys.Fs.list_lossless(dir)? } catch { std.sys.IoError { .. } => fail fault(400, "cannot read ${dir}") }
+    if !all.invalid.is_empty() { fail fault(501, "capillary only supports file names in UTF-8, and ${dir} has one that is not") }
+    let out: Vec<str> = []
+    for e in all.entries { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// The extended attributes that move with a file: the user's own, file capabilities and access lists. The others
+/// are labels of this computer, or marks with which an image could change how its layers lie over each other.
+pub fn travels(name: str) -> bool { name.starts_with("user.") || name == "security.capability" || name.starts_with("system.posix_acl_") }
+
+fn attr_names(path: str) -> Vec<str> needs { C } fails { Fault } {
+    let small: [u8; 512] = [0; 512]
+    let text = match (try C.llistxattr(z(path), mut small)) {
+        .Ok(n) => std.text.from_utf8_lossy(small[0..n.to_u64()]),
+        .Err(e) => {
+            // Not every file system has attributes, and a file may be gone by now.
+            if e.code != 34 { return [] }
+            let large: [u8; 65536] = [0; 65536]
+            let n = must(try C.llistxattr(z(path), mut large), "read the attributes of ${path}")?
+            std.text.from_utf8_lossy(large[0..n.to_u64()])
+        },
+    }
+    let out: Vec<str> = []
+    for n in text.split("\0") { if !n.is_empty() { out.push(n.clone()) } }
+    out.sort()
+    out
+}
+
+fn attr(path: str, name: str) -> Vec<u8> needs { C } fails { Fault } {
+    let buf: [u8; 65536] = [0; 65536]
+    let n = must(try C.lgetxattr(z(path), z(name), mut buf), "read ${name} of ${path}")?
+    buf[0..n.to_u64()].to_vec()
+}
+
+pub fn attrs_of(path: str) -> Vec<(str, Vec<u8>)> needs { C } fails { Fault } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for n in attr_names(path)? { if travels(n) { out.push((n.clone(), attr(path, n)?)) } }
+    out
+}
+
+/// Must come after the contents and the owner, because changing those takes away the capabilities of a file.
+pub fn set_attrs(path: str, attrs: Vec<(str, Vec<u8>)>) needs { C } fails { Fault } {
+    for a in attrs { let _ = must(try C.lsetxattr(z(path), z(a.0), a.1, 0), "set ${a.0} of ${path}")? }
+}
+
+/// One file in an archive. `kind` is the letter that tar has for it. `tar.Writer` knows neither attributes nor devices.
+struct Entry { path: str, kind: u8, mode: u32, uid: u64, gid: u64, mtime: i64, size: u64 = 0, link: str = "", major: u64 = 0, minor: u64 = 0, attrs: Vec<(str, Vec<u8>)> = [] }
+
+fn octal(mut b: Vec<u8>, at: u64, digits: u64, v: u64) {
+    let left = v
+    let i = digits
+    while i > 0 {
+        i = i - 1
+        b[at + i] = 48 + (left & 7).to_u8()
+        left = left >> 3
+    }
+}
+
+fn put_text(mut b: Vec<u8>, at: u64, room: u64, s: str) { for i in 0..std.num.min<u64>(room, s.len()) { b[at + i] = s.byte(i) } }
+
+/// The 512 bytes in front of a file. What does not fit is cut, and `head` says it in front of them.
+fn plain_head(e: Entry) -> Vec<u8> {
+    let b = Vec.zeroed_u8(512)
+    put_text(mut b, 0, 100, e.path)
+    octal(mut b, 100, 7, e.mode.to_u64())
+    octal(mut b, 108, 7, e.uid)
+    octal(mut b, 116, 7, e.gid)
+    octal(mut b, 124, 11, e.size)
+    octal(mut b, 136, 11, if e.mtime < 0 { 0 } else { e.mtime.to_u64() })
+    b[156] = e.kind
+    put_text(mut b, 157, 100, e.link)
+    put_text(mut b, 257, 5, "ustar")
+    put_text(mut b, 263, 2, "00")
+    octal(mut b, 329, 7, e.major)
+    octal(mut b, 337, 7, e.minor)
+    // The sum counts its own place as spaces.
+    let sum: u64 = 256
+    for x in b { sum = sum + x.to_u64() }
+    octal(mut b, 148, 6, sum)
+    b[155] = 32
+    b
+}
+
+/// A line of the form `LENGTH KEY=VALUE`, where the length counts itself.
+fn pax_line(mut out: Vec<u8>, key: str, v: [u8]) {
+    let rest = key.len() + v.len() + 3
+    let n = rest
+    while n != rest + "${n}".len() { n = rest + "${n}".len() }
+    out.push_str("${n} ${key}=")
+    out.push_bytes(v)
+    out.push_byte(10)
+}
+
+fn head(e: Entry) -> Vec<u8> {
+    let more: Vec<u8> = []
+    if e.path.len() > 100 || !std.bytes.is_ascii(e.path) { pax_line(mut more, "path", e.path) }
+    if e.link.len() > 100 || !std.bytes.is_ascii(e.link) { pax_line(mut more, "linkpath", e.link) }
+    if e.size > tar.MAX_OCTAL_SIZE { pax_line(mut more, "size", "${e.size}") }
+    if e.mtime < 0 || e.mtime > tar.MAX_OCTAL_SIZE.to_i64() { pax_line(mut more, "mtime", "${e.mtime}") }
+    if e.uid > tar.MAX_OCTAL_UID { pax_line(mut more, "uid", "${e.uid}") }
+    if e.gid > tar.MAX_OCTAL_UID { pax_line(mut more, "gid", "${e.gid}") }
+    for a in e.attrs { pax_line(mut more, "SCHILY.xattr.${a.0}", a.1) }
+    let out: Vec<u8> = []
+    if !more.is_empty() {
+        out = plain_head(Entry { path: "PaxHeaders.0/entry", kind: 120, mode: 420, uid: 0, gid: 0, mtime: 0, size: more.len() })
+        out.push_bytes(more)
+        out.resize_u8((out.len() + 511) / 512 * 512, 0)
+    }
+    out.push_bytes(plain_head(e))
+    out
+}
+
+/// The attributes in what stands before a file: the blocks of its archive since the end of the file before.
+/// `tar.Reader` has checked them, but it drops these.
+pub fn attrs_in(before: [u8]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at: u64 = 0
+    while at + 1024 <= before.len() {
+        let size: u64 = 0
+        for b in before[at + 124..at + 136] { if b >= 48 && b < 56 { size = size * 8 + (b - 48).to_u64() } }
+        let from = at + 512
+        if size > before.len() - from { break }
+        if before[at + 156] == 120 {
+            let i = from
+            while i < from + size {
+                let gap = std.bytes.find_byte(before, i, from + size, 32)
+                let n = std.num.parse_u64(std.text.from_utf8_lossy(before[i..gap])) ?? 0
+                if n <= gap - i || n > from + size - i { break }
+                let eq = std.bytes.find_byte(before, gap, i + n, 61)
+                let key = std.text.from_utf8_lossy(before[gap..eq]).trim()
+                if key.starts_with("SCHILY.xattr.") && eq + 1 < i + n { out.push((sub(key, 13, key.len()), before[eq + 1..i + n - 1].to_vec())) }
+                i = i + n
+            }
+        }
+        at = from + (size + 511) / 512 * 512
+    }
+    out
+}
+
+/// Where an archive goes: to a client as it is, or compressed into a file, with the digests that a registry wants.
+/// The same archive always gives the same file: every MiB is compressed for itself. With a `pipe`, it goes there as it is.
+/// `loose` is for files that can change while they are read, and `skip` has paths in a layer that stay out. If it is `raw`, it goes to
+/// the client uncompressed, or nowhere without one, and its digest and size are taken all the same.
+pub struct Out { conn: i32, file: i32, have: Vec<u8>, inside: std.crypto.Sha256, outside: std.crypto.Sha256, size: u64, work: std.compress.deflate.CompressScratch, pipe: i32 = -1, loose: bool = false, skip: Vec<str> = [], raw: bool = false }
+
+pub fn out_to(conn: i32, file: i32) -> Out {
+    Out { conn, file, have: [], inside: std.crypto.Sha256.new(), outside: std.crypto.Sha256.new(), size: 0, work: std.compress.deflate.CompressScratch.new() }
+}
+
+fn Out.put(mut o: Out, data: [u8]) needs { C } fails { std.os.Errno } {
+    if o.raw { o.inside.update(data); o.size = o.size + data.len(); if o.conn < 0 { return } }
+    o.have.push_bytes(data)
+    if o.conn >= 0 { if o.have.len() > 262144 { chunk(o.conn, o.have)?; o.have.clear() }; return }
+    if o.pipe >= 0 { if o.have.len() > 262144 { write_all(o.pipe, o.have)?; o.have.clear() }; return }
+    let at: u64 = 0
+    while o.have.len() - at >= 1048576 { squeeze(mut o, at, at + 1048576)?; at = at + 1048576 }
+    if at > 0 { o.have.consume(at) }
+}
+
+fn squeeze(mut o: Out, from: u64, to: u64) needs { C } fails { std.os.Errno } {
+    let small: Vec<u8> = []
+    o.inside.update(o.have[from..to])
+    let _ = std.compress.gzip.compress_level_with_scratch_into(o.have[from..to], 6, mut o.work, mut small)
+    o.outside.update(small)
+    o.size = o.size + small.len()
+    write_all(o.file, small)?
+}
+
+/// Sends what is left, and returns the digest of the archive and that of the file.
+pub fn Out.end(mut o: Out) -> (str, str) needs { C } fails { std.os.Errno } {
+    if o.raw { chunk(o.conn, o.have)?; let d = digest_of(mut o.inside); return (d.clone(), d) }
+    if o.conn >= 0 { chunk(o.conn, o.have)?; return ("", "") }
+    if o.pipe >= 0 { write_all(o.pipe, o.have)?; return ("", "") }
+    if !o.have.is_empty() || o.size == 0 { squeeze(mut o, 0, o.have.len())? }
+    (digest_of(mut o.inside), digest_of(mut o.outside))
+}
+
+/// Adds one file, or a folder and all it holds. Sockets are left out, as in Docker, and so are pipes and devices if
+/// this is not a layer. In a layer, the marks of overlayfs for deleted files become those of an image, and `twins`
+/// holds the first name of each file that has several.
+pub fn pack(mut o: Out, from: str, name: str, layer: bool, mut twins: Map<u64, str>) needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    // A file may disappear while a running container is being read.
+    if (try C.statx(-100, z(from), 256, 2047, mut st)) is .Err(e) { if layer && !o.loose { fail fault(500, "read ${from}: errno ${e.code}") }; return }
+    if o.skip.contains("/${name}") { return }
+    let kind = st.mode >> 12
+    if kind == 12 || (!layer && kind != 4 && kind != 8 && kind != 10) { return }
+    let e = Entry { path: name.clone(), kind: 48, mode: st.mode.to_u32() & 4095, uid: st.uid.to_u64(), gid: st.gid.to_u64(), mtime: st.rest[10].to_i64() }
+    if kind == 2 && st.rest[12] == 0 {
+        let at = match last_slash(name) { .Some(i) => i + 1, .None => 0 }
+        e.path = "${sub(name, 0, at)}.wh.${sub(name, at, name.len())}"
+        o.put(head(e))?
+        return
+    }
+    let opaque = false
+    for a in attr_names(from)? {
+        if travels(a) { e.attrs.push((a.clone(), attr(from, a)?)) }
+        if a == "trusted.overlay.opaque" { opaque = attr(from, a)?.view_of().eq(b"y") }
+        if layer && (a == "trusted.overlay.redirect" || a == "trusted.overlay.metacopy") { fail fault(500, "${name} was moved in a way that an image cannot hold") }
+    }
+    if kind == 4 {
+        e.kind = 53
+        e.path = "${name}/"
+        if !(layer && name.is_empty()) { o.put(head(e))? }
+        if layer && opaque { o.put(head(Entry { path: "${if name.is_empty() { "" } else { e.path.clone() }}.wh..wh..opq", kind: 48, mode: 0, uid: 0, gid: 0, mtime: e.mtime }))? }
+        // These belong to the kernel, not to the container's files.
+        if !layer && " /proc /sys /dev ".contains(" ${std.path.normalize(from)} ") { return }
+        for n in names_in(from)? { pack(mut o, std.path.join(from, n), if layer && name.is_empty() { n.clone() } else { "${name}/${n}" }, layer, mut twins)? }
+    } else if kind == 10 {
+        e.kind = 50
+        e.link = std.sys.Fs.read_link(from) ?? ""
+        o.put(head(e))?
+    } else if kind == 8 {
+        if layer && st.links > 1 {
+            if twins.get_cloned(st.rest[0]) is .Some(first) { e.kind = 49; e.link = first.clone(); e.attrs = []; o.put(head(e))?; return }
+            twins.insert(st.rest[0], name.clone())
+        }
+        e.size = st.rest[1]
+        o.put(head(e))?
+        if !contents(mut o, from, e.size)? && layer && !o.loose { fail fault(500, "${name} changed while it was read") }
+        pad(mut o, e.size)?
+    } else {
+        // 3 is a character device, 4 a block device and 6 a pipe.
+        e.kind = if kind == 2 { 51 } else if kind == 6 { 52 } else { 54 }
+        e.major = st.rest[12] & 0xffffffff
+        e.minor = st.rest[12] >> 32
+        o.put(head(e))?
+    }
+}
+
+fn pad(mut o: Out, size: u64) needs { C } fails { std.os.Errno } {
+    let zeros: [u8; 512] = [0; 512]
+    if size % 512 > 0 { o.put(zeros[0..512 - size % 512])? }
+}
+
+/// Ends an archive.
+pub fn last_blocks(mut o: Out) needs { C } fails { std.os.Errno } {
+    let zeros: [u8; 1024] = [0; 1024]
+    o.put(zeros)?
+}
+
+/// Adds exactly `size` bytes of a file. Returns false if it has less, and zeros had to stand in for the rest.
+fn contents(mut o: Out, path: str, size: u64) -> bool needs { C } fails { Fault, std.os.Errno } {
+    // Without waiting (2048) and without following a link (O_NOFOLLOW) that took the file's place.
+    let nofollow: i32 = if arch() == "arm64" { 32768 } else { 131072 }
+    let fd = must(try C.open(z(path), O_RDONLY | O_CLOEXEC | 2048 | nofollow, 0), "read ${path}")?
+    defer { let _ = C.close(fd) }
+    let whole = true
+    let left = size
+    let buf: [u8; 65536] = [0; 65536]
+    while left > 0 {
+        let n = C.read(fd, mut buf)?.to_u64()
+        if n == 0 { buf = [0; 65536]; n = 65536; whole = false }
+        n = std.num.min<u64>(n, left)
+        o.put(buf[0..n])?
+        left = left - n
+    }
+    whole
+}
+
+/// Writes the recipe of an archive while that is unpacked. It is a list of these: a length and that many bytes of the
+/// archive, then a length and the path of the file whose contents come next, and their size. The path can be empty.
+pub struct Recipe { fd: i32, raw: Vec<u8>, enc: std.compress.zstd.Encoder }
+
+pub fn recipe_to(fd: i32) -> Recipe { Recipe { fd, raw: [], enc: std.compress.zstd.Encoder.new() } }
+
+pub fn Recipe.bytes(mut r: Recipe, data: [u8]) needs { C } fails { Fault } {
+    if r.fd < 0 { return }
+    r.raw.push_bytes(data)
+    if r.raw.len() > 65536 { r.file("", 0)? }
+}
+
+pub fn Recipe.file(mut r: Recipe, path: str, size: u64) needs { C } fails { Fault } {
+    if r.fd < 0 { return }
+    let one: Vec<u8> = []
+    one.push_u32_le(r.raw.len().to_u32())
+    one.push_bytes(r.raw)
+    one.push_u32_le(path.len().to_u32())
+    one.push_str(path)
+    one.push_u64_le(size)
+    r.raw.clear()
+    let small: Vec<u8> = []
+    r.enc.push(one, mut small)
+    must(try write_all(r.fd, small), "write a recipe")?
+}
+
+pub fn Recipe.end(mut r: Recipe) needs { C } fails { Fault } {
+    if r.fd < 0 { return }
+    r.file("", 0)?
+    let small: Vec<u8> = []
+    if (try r.enc.finish_reuse(mut small)) is .Err(_) { fail fault(500, "could not finish a recipe") }
+    must(try write_all(r.fd, small), "write a recipe")?
+}
+
+/// Reads a recipe again.
+struct Steps { fd: i32, dec: std.compress.zstd.Decoder, have: std.bytes.Bytes }
+
+/// The next `n` bytes, or `None` at the end.
+fn Steps.take(mut s: Steps, n: u64) -> Option<Vec<u8>> needs { C } fails { Fault } {
+    let buf: [u8; 65536] = [0; 65536]
+    while s.have.len() < n {
+        let got = must(try C.read(s.fd, mut buf), "read a recipe")?
+        if got <= 0 { return .None }
+        let plain: Vec<u8> = []
+        if (try s.dec.push(buf[0..got.to_u64()], mut plain)) is .Err(_) { fail fault(500, "a recipe is damaged") }
+        s.have.push_bytes(plain)
+    }
+    let out = s.have.view_range(0, n).to_vec()
+    s.have.consume(n)
+    .Some(out)
+}
+
+fn steps(fd: i32) -> Steps { Steps { fd, dec: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: LARGEST }), have: std.bytes.Bytes.new() } }
+
+/// Some bytes of an archive, and the file whose contents follow them. Without a `path`, none do.
+struct Stride { raw: Vec<u8>, path: str, size: u64 }
+
+fn Steps.next(mut s: Steps) -> Option<Stride> needs { C } fails { Fault } {
+    let .Some(a) = s.take(4)? else { return .None }
+    let .Some(raw) = s.take(std.bytes.load_u32_le(a, 0).to_u64())? else { fail fault(500, "a recipe is cut off") }
+    let .Some(b) = s.take(4)? else { fail fault(500, "a recipe is cut off") }
+    let .Some(path) = s.take(std.bytes.load_u32_le(b, 0).to_u64())? else { fail fault(500, "a recipe is cut off") }
+    let .Some(size) = s.take(8)? else { fail fault(500, "a recipe is cut off") }
+    .Some(Stride { raw, path: path.to_str() ?? "", size: if path.is_empty() { 0 } else { std.bytes.load_u64_le(size, 0) } })
+}
+
+/// Follows a recipe, with the files of the layer at `/`.
+fn replay(fd: i32, mut o: Out) needs { C } fails { Fault, std.os.Errno } {
+    let s = steps(fd)
+    while s.next()? is .Some(one) {
+        o.put(one.raw)?
+        if !one.path.is_empty() { let _ = contents(mut o, one.path, one.size)? }
+    }
+}
+
+/// Writes the archive of a layer to `file`, compressed: the original one if there is a recipe and its files are still
+/// what they were, or else a new one of the layer's folder.
+pub fn make_blob(key: str, file: str) -> Form needs { C, std.sys.Fs } fails { Fault } {
+    let k = kept(key)
+    if exists(recipe_path(key)) && !k.forms.is_empty() {
+        let f = write_blob(key, file, -1, true)?
+        if f.diff == k.forms[0].diff { return f }
+    }
+    write_blob(key, file, -1, false)?
+}
+
+/// The digest and size of a layer's archive as `send_plain` writes it. For most layers they are in the notes and the recipe. The others
+/// are read once, and get a note.
+pub fn plain_form(key: str) -> Form needs { C, std.sys.Fs } fails { Fault } {
+    let k = kept(key)
+    if exists(recipe_path(key)) && !k.forms.is_empty() {
+        let want = k.forms[0].diff.clone()
+        if k.sure { return Form { kind: PLAIN, digest: want.clone(), size: recipe_size(key)?, diff: want } }
+        // Notes from an older engine only say what the image claimed.
+        let f = write_blob(key, "", -1, true)?
+        if f.diff == want { k.sure = true; keep_forms(key, k)?; return f }
+        fail fault(500, "layer ${sub(key, 0, 12)} is not what it was. Remove the image and pull it again")
+    }
+    for f in k.forms { if f.kind == PLAIN { return f.clone() } }
+    if !exists("${ROOT}/layers/${key}.built") { fail fault(409, OLD_LAYER) }
+    let f = write_blob(key, "", -1, false)?
+    k.forms.push(f.clone())
+    keep_forms(key, k)?
+    f
+}
+
+pub const OLD_LAYER: str = "this image is from an older version of capillary, which did not keep all that this needs. Remove it, pull or build it again, and then try once more"
+
+/// Sends a layer's archive to a client, and fails if it is not what `plain_form` has said.
+pub fn send_plain(key: str, want: Form, conn: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let f = write_blob(key, "", conn, exists(recipe_path(key)))?
+    if f.digest != want.digest || f.size != want.size { fail fault(500, "layer ${sub(key, 0, 12)} is not what it was") }
+}
+
+/// How large the archive of a recipe is.
+fn recipe_size(key: str) -> u64 needs { C } fails { Fault } {
+    let fd = must(try C.open(z(recipe_path(key)), O_RDONLY | O_CLOEXEC, 0), "open a recipe")?
+    defer { let _ = C.close(fd) }
+    let s = steps(fd)
+    let sum: u64 = 0
+    while s.next()? is .Some(one) { sum = sum + one.raw.len() + one.size }
+    sum
+}
+
+/// Does the work in a process that is locked inside the layer, whose links could otherwise lead to this computer's files. Without a
+/// `file`, the archive goes uncompressed to `conn`, or nowhere if that is -1.
+fn write_blob(key: str, file: str, conn: i32, again: bool) -> Form needs { C, std.sys.Fs } fails { Fault } {
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        let _ = C.close(p.r)
+        let text = try {
+            let to = if file.is_empty() { -1 } else { must(try C.open(z(file), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "create ${file}")? }
+            let from = if again { must(try C.open(z(recipe_path(key)), O_RDONLY | O_CLOEXEC, 0), "open a recipe")? } else { -1 }
+            let _ = must(try C.chroot(z("${ROOT}/layers/${key}")), "open layer ${key}")?
+            let _ = must(try C.chdir(z("/")), "chdir")?
+            let o = out_to(conn, to)
+            o.raw = file.is_empty()
+            if again { replay(from, mut o)? } else {
+                let twins = Map.new<u64, str>()
+                pack(mut o, "/", "", true, mut twins)?
+                last_blocks(mut o)?
+            }
+            let (diff, digest) = o.end()?
+            "+${std.json.encode<Form>(Form { kind: if o.raw { PLAIN } else { GZIP }, digest, size: o.size, diff })}"
+        } catch {
+            Fault { msg, .. } => "-${msg}",
+            std.os.Errno { code } => "-write ${if file.is_empty() { "the archive" } else { file }}: errno ${code}",
+        }
+        let _ = (try write_all(p.w, text)).ok()
+        C.exit_now(0)
+    }
+    let _ = C.close(p.w)
+    let text = read_fd(p.r).to_str() ?? ""
+    let _ = C.close(p.r)
+    let code = finish(pid)
+    if text.starts_with("+") { if (try std.json.decode<Form>(sub(text, 1, text.len()))) is .Ok(f) { return f.clone() } }
+    fail fault(500, "could not pack layer ${sub(key, 0, 12)}: ${if text.len() > 1 { sub(text, 1, text.len()) } else { "exit ${code}" }}")
+}

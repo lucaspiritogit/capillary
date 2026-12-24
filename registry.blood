@@ -1,5 +1,4 @@
-/// Downloads images over the OCI registry protocol. curl does the HTTPS; Blood checks every
-/// digest and unpacks the layers as they arrive.
+/// Downloads images over the OCI registry protocol. Checks every digest and unpacks the layers as they arrive.
 namespace capillary
 
 pub struct Ref { host: str, repo: str, tag: str }
@@ -11,14 +10,14 @@ pub fn parse_ref(name: str) -> Ref fails { Fault } {
         if !ok { fail fault(400, "invalid image name") }
     }
     if name.is_empty() || name.contains("..") || name.contains("//") { fail fault(400, "invalid image name") }
-    let host = "registry-1.docker.io"
+    let host = HUB
     let rest = name.clone()
     let hub = true
     if (try name.find("/")) is .Ok(cut) {
         let first = sub(name, 0, cut)
         if first.contains(".") || first.contains(":") || first == "localhost" {
             rest = sub(name, cut + 1, name.len())
-            if first != "docker.io" { host = first.clone(); hub = false }
+            if first != "docker.io" && first != "index.docker.io" { host = first.clone(); hub = false }
         }
     }
     let tag = "latest"
@@ -38,7 +37,7 @@ pub fn parse_ref(name: str) -> Ref fails { Fault } {
 pub fn canonical(name: str) -> str {
     let r = try { parse_ref(name)? } catch { Fault { .. } => return "invalid" }
     let sep = if r.tag.contains(":") { "@" } else { ":" }
-    if r.host == "registry-1.docker.io" {
+    if r.host == HUB {
         let short = if r.repo.starts_with("library/") { sub(r.repo, 8, r.repo.len()) } else { r.repo.clone() }
         "${short}${sep}${r.tag}"
     } else { "${r.host}/${r.repo}${sep}${r.tag}" }
@@ -52,71 +51,11 @@ pub fn own_env() -> Vec<str> needs { C } {
     raw.split("\0")
 }
 
-/// Starts curl with its output on a pipe. Returns the process and the end to read.
-fn curl(args: Vec<str>) -> (i32, i32) needs { C } fails { Fault } {
-    let p = Pair { r: 0, w: 0 }
-    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
-    let pid = must(try C.fork(), "fork")?
-    if pid == 0 {
-        reset_signals()
-        let _ = (try C.dup2(p.w, 1)).ok()
-        let argv: Vec<str> = ["env", "curl", "-sS", "--proto", "=https", "--suppress-connect-headers", "--connect-timeout", "20"]
-        for a in args { argv.push(a.clone()) }
-        let e = exec("/usr/bin/env", argv, own_env())
-        C.exit_now(e)
-    }
-    let _ = C.close(p.w)
-    (pid, p.r)
-}
-
 pub fn finish(pid: i32) -> i32 needs { C } {
     let st = Word { v: 0 }
     let _ = (try C.waitpid(pid, mut st, 0)).ok()
-    st.v >> 8
-}
-
-struct Reply { status: u64, head: str, body: std.bytes.Bytes }
-
-pub fn http_get(url: str, token: str, accept: str) -> Reply needs { C } fails { Fault } {
-    let args: Vec<str> = ["-i", "-H", "Accept: ${accept}"]
-    if !token.is_empty() { args.push("-H"); args.push("Authorization: Bearer ${token}") }
-    args.push(url.clone())
-    let (pid, fd) = curl(args)?
-    let raw = read_fd(fd)
-    let _ = C.close(fd)
-    let code = finish(pid)
-    if code != 0 { fail fault(502, "could not reach ${url} (curl exit ${code})") }
-    let data = raw.view_of()
-    let cut = std.bytes.find(data, 0, data.len(), "\r\n\r\n")
-    if cut == data.len() { fail fault(502, "bad reply from ${url}") }
-    let head = std.text.from_utf8_lossy(data[0..cut])
-    let words = head.split(" ")
-    let status = if words.len() > 1 { std.num.parse_u64(words[1][0..3]) ?? 0 } else { 0 }
-    let body = std.bytes.Bytes.new()
-    body.push_bytes(data[cut + 4..data.len()])
-    Reply { status, head, body }
-}
-
-pub fn quoted(text: str, key: str) -> str {
-    let mark = "${key}=\""
-    let at = text.find(mark) ?? text.len()
-    if at == text.len() { return "" }
-    let from = at + mark.len()
-    let end = text.find_from("\"", from) ?? text.len()
-    sub(text, from, end)
-}
-
-/// Asks the registry's own login service for an anonymous pull token.
-fn login(head: str, repo: str) -> str needs { C } fails { Fault } {
-    let line = ""
-    for l in head.lines() { if lower(l).starts_with("www-authenticate:") { line = l.clone() } }
-    let realm = quoted(line, "realm")
-    if !realm.starts_with("https://") { fail fault(502, "registry needs a login this engine does not support") }
-    let r = http_get("${realm}?service=${quoted(line, "service").replace(" ", "%20")}&scope=repository:${repo}:pull", "", "application/json")?
-    try {
-        let c = std.json.Cursor.new(r.body.view_of())
-        c.opt_str("token")? ?? (c.opt_str("access_token")? ?? "")
-    } catch { std.json.Bad { .. } => fail fault(502, "bad token reply") }
+    // A process that a signal has ended did not finish its work. It counts as in a shell.
+    if st.v & 127 != 0 { 128 + (st.v & 127) } else { st.v >> 8 }
 }
 
 pub fn sha(data: [u8]) -> str {
@@ -127,9 +66,9 @@ pub fn sha(data: [u8]) -> str {
     "sha256:${hex(out)}"
 }
 
+/// The body of an answer, if it is what the digest says. A tag has no digest to check.
 fn checked(r: Reply, digest: str, what: str) fails { Fault } {
-    if r.status == 404 || r.status == 401 || r.status == 403 { fail fault(404, "${what} not found, or it needs a login") }
-    if r.status != 200 { fail fault(502, "${what}: registry answered ${r.status}") }
+    agreed(r, what)?
     if digest.contains(":") && sha(r.body.view_of()) != digest { fail fault(502, "${what}: digest does not match") }
 }
 
@@ -142,201 +81,502 @@ pub fn strs(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
     match c.opt_field(key)? { .Some(v) => v.decode<Vec<str>>()?, .None => [] }
 }
 
-/// Picks this machine's image out of a multi-platform index.
-fn pick(body: [u8]) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+/// One image of several that an index names: its manifest, its platform, and what it says about the variant of that.
+struct Choice { digest: str, plat: str, variant: str }
+
+/// The Linux images in an index. `others` gets the platforms of those for other systems.
+fn choices(body: [u8], mut others: Vec<str>) -> Vec<Choice> fails { std.json.Bad } {
     let list = std.json.Cursor.new(body).field("manifests")?
+    let out: Vec<Choice> = []
     loop {
-        let .Some(m) = list.next_elem()? else { return .None }
+        let .Some(m) = list.next_elem()? else { break }
         let .Some(p) = m.opt_field("platform")? else { continue }
-        if p.str_or("os", "")? == "linux" && p.str_or("architecture", "")? == arch() { return m.opt_str("digest")? }
+        let os = p.str_or("os", "")?
+        let variant = p.str_or("variant", "")?
+        if os == "linux" {
+            if (try platform_of(p.str_or("architecture", "")?, variant)) is .Ok(plat) { out.push(Choice { digest: m.field("digest")?.as_str()?, plat, variant }) }
+        } else if os != "unknown" { others.push("${os}/${p.str_or("architecture", "")?}") }
     }
+    out
 }
 
-@derive(std.Json) struct Layer { mediaType: str, digest: str, size: u64 }
-
-/// Downloads an image. `say` receives progress as Docker's JSON lines.
-pub fn pull(name: str, conn: i32) -> Image needs { C, std.sys.Fs } fails { Fault } {
-    let r = parse_ref(name)?
-    let base = "https://${r.host}/v2/${r.repo}"
-    let token = ""
-    let m = http_get("${base}/manifests/${r.tag}", token, MANIFESTS)?
-    if m.status == 401 {
-        token = login(m.head, r.repo)?
-        m = http_get("${base}/manifests/${r.tag}", token, MANIFESTS)?
+/// Picks the image for one platform out of an index.
+fn pick(body: [u8], name: str, asked: str) -> Choice fails { std.json.Bad, Fault } {
+    let others: Vec<str> = []
+    let best: u64 = 0
+    let out = Choice { digest: "", plat: "", variant: "" }
+    let all = choices(body, mut others)?
+    for c in all {
+        let n = fit(c.plat, c.variant, plat_of(asked))
+        if n > best { best = n; out = Choice { digest: c.digest.clone(), plat: c.plat.clone(), variant: c.variant.clone() } }
     }
-    checked(m, r.tag, "image ${name}")?
+    if best > 0 { return out }
+    let named: Vec<str> = []
+    for c in all { if !named.contains("linux/${c.plat}") { named.push("linux/${c.plat}") } }
+    let hint = if !asked.is_empty() || named.is_empty() { "" } else { ". To use one of them, add --platform ${named[0]}" }
+    named.append_cloned(others)
+    fail fault(404, "${name} has no image for linux/${plat_of(asked)}${if named.is_empty() { "" } else { ", only for ${std.text.join(named, ", ")}" }}${hint}")
+}
+
+/// A layer as a manifest names it. `diff` is the digest that its archive must have once it is unpacked, if that is known.
+@derive(std.Json) struct Layer { mediaType: str, digest: str, size: u64, diff: str = "" }
+
+pub fn config_path(id: str) -> str { "${ROOT}/configs/${sub(id, 7, id.len())}" }
+
+fn is_digest(d: str) -> bool { d.starts_with("sha256:") && d.len() == 71 && nameless(sub(d, 7, 71)) }
+
+/// Reads the config of an image, and returns the image, still without layers, and the digests that its layers must have. `said` is
+/// the platform that an index gives for it.
+fn read_config(text: str, name: str, cid: str, said: str) -> (Image, Vec<str>) fails { std.json.Bad, Fault } {
+    let root = std.json.Cursor.new(text)
+    let cpu = root.str_or("architecture", "")?
+    let os = root.str_or("os", "linux")?
+    if os != "linux" { fail fault(404, "${name} is for ${os}, and capillary only runs Linux images") }
+    let variant = root.str_or("variant", "")?
+    // An image can leave out its kind of 32-bit Arm, which its index knows.
+    let plat = if cpu.is_empty() || (cpu == "arm" && variant.is_empty() && said.starts_with("arm/")) { plat_of(said) } else { platform_of(cpu, variant)? }
+    let c = match root.opt_field("config")? { .Some(v) => v, .None => std.json.Cursor.new("{}") }
+    if c.kind()? is .Null { c = std.json.Cursor.new("{}") }
+    let inside = match root.opt_field("rootfs")? { .Some(v) => strs(v, "diff_ids")?, .None => [] }
+    let labels = match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }
+    let img = Image {
+        name: "", id: cid.clone(), digest: "", layers: [], size: 0, created: root.str_or("created", "1970-01-01T00:00:00Z")?,
+        env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
+        cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?, labels, ports: keys(c, "ExposedPorts")?, volumes: keys(c, "Volumes")?,
+        health: health_in(c, strs(c, "Shell")?)?, stop_signal: c.str_or("StopSignal", "")?, plat: noted(plat),
+    }
+    (img, inside)
+}
+
+/// Downloads an image, for a platform if one is given. Progress goes to `conn` as Docker's JSON lines.
+pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs { C, std.sys.Fs } fails { Fault } {
+    let ref = parse_ref(name)?
+    let r = remote(ref, logins, "pull")?
+    let m = read_from(mut r, "manifests/${ref.tag}", MANIFESTS)?
+    checked(m, ref.tag, "image ${name}")?
     let digest = sha(m.body.view_of())
+    let text = ""
     let img = try {
+        let said = ""
         if std.json.Cursor.new(m.body.view_of()).opt_field("manifests")?.is_some() {
-            let .Some(d) = pick(m.body.view_of())? else { fail fault(404, "${name} has no linux/${arch()} image") }
-            m = http_get("${base}/manifests/${d}", token, MANIFESTS)?
+            let one = pick(m.body.view_of(), name, asked)?
+            let d = one.digest.clone()
+            said = one.plat.clone()
+            if !is_digest(d) { fail fault(502, "bad manifest digest") }
+            m = read_from(mut r, "manifests/${d}", MANIFESTS)?
             checked(m, d, "manifest")?
         }
         let man = std.json.Cursor.new(m.body.view_of())
         let cid = man.field("config")?.field("digest")?.as_str()?
+        if !is_digest(cid) { fail fault(502, "bad image config digest") }
         let layers = man.field("layers")?.decode<Vec<Layer>>()?
-        let conf = http_get_blob("${base}/blobs/${cid}", token)?
-        if sha(conf.view_of()) != cid { fail fault(502, "image config: digest does not match") }
-        let root = std.json.Cursor.new(conf.view_of())
-        let c = root.field("config")?
-        let size: u64 = 0
-        let names: Vec<str> = []
+        let conf = read_from(mut r, "blobs/${cid}", "")?
+        checked(conf, cid, "image config")?
+        text = conf.body.to_str() ?? ""
+        let (img, inside) = read_config(text, name, cid, said)?
+        // Without a wish, an image for one other platform is taken as it is. Running it can need an emulator.
+        if !asked.is_empty() && fit(plat_of(img.plat), "", asked) == 0 { fail fault(404, "${name} is only for linux/${plat_of(img.plat)}, and not for linux/${asked}") }
+        if inside.len() != layers.len() { fail fault(502, "the image config and the manifest name different layers") }
         for l in layers {
-            size = size + l.size
-            if !l.digest.starts_with("sha256:") || l.digest.len() != 71 || l.digest.contains("/") { fail fault(502, "bad layer digest") }
-            names.push(sub(l.digest, 7, 39))
+            img.size = img.size + l.size
+            if !is_digest(l.digest) { fail fault(502, "bad layer digest") }
+            if !l.mediaType.contains(".tar") || l.mediaType.contains("encrypted") { fail fault(501, "capillary does not support layers of the type ${l.mediaType}") }
         }
-        let img = Image {
-            name: canonical(name), id: cid, digest, layers: names, size, created: root.str_or("created", "1970-01-01T00:00:00Z")?,
-            env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
-            cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?,
-            labels: match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }, ports: exposed(c)?,
-        }
-        fetch_layers(layers, base, token, conn)?
+        img.name = canonical(name)
+        img.digest = digest
+        img.layers = fetch_layers(layers, inside, r, "${ref.host}/${ref.repo}", conn)?
         img
     } catch {
         std.json.Bad { .. } => fail fault(502, "the registry sent a manifest this engine cannot read"),
         _ => ?,
     }
-    spit(image_path(img.name), std.json.encode<Image>(img))?
+    let lock = lock_layers(1)?
+    defer { let _ = C.close(lock) }
+    // Pushing the image needs it as it came.
+    save(config_path(img.id), text)?
+    keep_image(img)?
+    emit_image("pull", img.name, img.name)
     img
-}
-
-fn http_get_blob(url: str, token: str) -> std.bytes.Bytes needs { C } fails { Fault } {
-    let (pid, fd) = curl(blob_args(url, token))?
-    let raw = read_fd(fd)
-    let _ = C.close(fd)
-    let code = finish(pid)
-    if code != 0 { fail fault(502, "download failed (curl exit ${code})") }
-    raw
-}
-
-/// curl drops the Authorization header when a registry redirects to another host.
-fn blob_args(url: str, token: str) -> Vec<str> {
-    let args: Vec<str> = ["-fL", "--retry", "2"]
-    if !token.is_empty() { args.push("-H"); args.push("Authorization: Bearer ${token}") }
-    args.push(url.clone())
-    args
 }
 
 pub fn progress(conn: i32, status: str, id: str) needs { C } {
     let _ = (try chunk(conn, "{\"status\":${q(status)},\"id\":${q(id)}}\r\n")).ok()
 }
 
-/// Fetches the missing layers side by side, one process each.
-fn fetch_layers(layers: Vec<Layer>, base: str, token: str, conn: i32) needs { C, std.sys.Fs } fails { Fault } {
-    let jobs: Vec<(i32, str, str)> = []
+/// A layer that is on its way: its process, name and folder.
+struct Job { pid: i32, key: str, tmp: str, kept: Kept }
+
+/// Layers by the digest of their archive, as far as this engine has checked that itself. The same archive can have come compressed in
+/// another way before, or from a file. A digest that only an image claims must not lead here: it could pass off its files as another's.
+pub fn known_layers() -> std.Map<str, str> needs { C, std.sys.Fs } {
+    let out = Map.new<str, str>()
+    for e in (try std.sys.Fs.list("${ROOT}/recipes")).ok() ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let key = sub(e.name, 0, e.name.len() - 5)
+        let k = kept(key)
+        if k.sure && !k.forms.is_empty() && exists("${ROOT}/layers/${key}") { out.insert(k.forms[0].diff.clone(), key) }
+    }
+    out
+}
+
+/// The layers that containers run on.
+pub fn busy_layers() -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in all_specs() { for l in s.layers { out.push(l.clone()) } }
+    out
+}
+
+/// Fetches the missing layers side by side, one process each. Returns the names of all.
+fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, r: Remote, from: str, conn: i32) -> Vec<str> needs { C, std.sys.Fs } fails { Fault } {
+    let jobs: Vec<Job> = []
     let bad = ""
-    for l in layers {
+    let next: u64 = 0
+    let seen: Vec<str> = []
+    let busy = busy_layers()
+    let known = known_layers()
+    let names: Vec<str> = []
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        l.diff = inside[i].clone()
         let key = sub(l.digest, 7, 39)
+        if !all_there([key.clone()])? { if known.get_cloned(l.diff) is .Some(same) { if all_there([same.clone()])? { key = same.clone() } } }
+        names.push(key.clone())
         let short = sub(l.digest, 7, 19)
-        if exists("${ROOT}/layers/${key}") { progress(conn, "Already exists", short); continue }
+        // An image can have the same layer more than once.
+        if seen.contains(key) { continue }
+        seen.push(key.clone())
+        // Older engines left out what now is in the notes and the recipe. Their layers are replaced, if nothing runs on them.
+        let old = exists("${ROOT}/layers/${key}")
+        if old && (!kept(key).forms.is_empty() || busy.contains(key)) { progress(conn, "Already exists", short); continue }
         progress(conn, "Pulling fs layer", short)
+        // Each one can need memory, so a hostile image must not start hundreds.
+        if jobs.len() - next >= 8 { land(jobs[next], conn, mut bad); next = next + 1 }
         let tmp = "${ROOT}/tmp/${key}.${C.getpid()}"
         mkdirs(tmp)
         let pid = must(try C.fork(), "fork")?
-        if pid == 0 {
-            let code = try { unpack("${base}/blobs/${l.digest}", token, l, tmp)?; 0 } catch {
-                Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); 1 },
-            }
-            C.exit_now(code)
-        }
-        jobs.push((pid, key, tmp))
+        if pid == 0 { C.exit_now(try { unpack(r, l, tmp)?; 0 } catch { Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); 1 } }) }
+        jobs.push(Job { pid, key, tmp, kept: Kept { from: from.clone(), sure: true, forms: [Form { kind: l.mediaType.clone(), digest: l.digest.clone(), size: l.size, diff: inside[i].clone() }] } })
     }
-    for j in jobs {
-        if finish(j.0) == 0 {
-            let _ = (try std.sys.Fs.rename(j.2, "${ROOT}/layers/${j.1}")).ok()
-            if !exists("${ROOT}/layers/${j.1}") { bad = "could not store a layer" }
-            progress(conn, "Pull complete", sub(j.1, 0, 12))
-        } else {
-            bad = slurp("${j.2}.err") ?? "unpacking a layer failed"
-        }
-        let _ = (try C.unlink(z("${j.2}.err"))).ok()
-        let _ = (try std.sys.Fs.remove_tree(j.2)).ok()
-    }
+    while next < jobs.len() { land(jobs[next], conn, mut bad); next = next + 1 }
     if !bad.is_empty() { fail fault(500, bad) }
+    names
+}
+
+/// Gives an unpacked layer its final place, and its recipe and notes. One that is there stays, unless an older engine made it.
+pub fn put_layer(tmp: str, key: str, k: Kept) -> bool needs { C, std.sys.Fs } {
+    let to = "${ROOT}/layers/${key}"
+    let old = exists(to)
+    if old && !kept(key).forms.is_empty() { return true }
+    let _ = (try std.sys.Fs.rename("${tmp}.zst", recipe_path(key))).ok()
+    let _ = (try keep_forms(key, k)).ok()
+    if old { let _ = (try std.sys.Fs.rename(to, "${tmp}.old")).ok() }
+    let _ = (try std.sys.Fs.rename(tmp, to)).ok()
+    exists(to)
+}
+
+/// Waits for a layer and gives it its final place.
+fn land(j: Job, conn: i32, mut bad: str) needs { C, std.sys.Fs } {
+    let note = "${j.tmp}.err"
+    if finish(j.pid) == 0 {
+        if !put_layer(j.tmp, j.key, j.kept) { bad = "could not store a layer" }
+        for l in (slurp(note) ?? "").lines() { let _ = (try chunk(conn, "{\"status\":${q("${sub(j.key, 0, 12)}: ${l}")}}\r\n")).ok() }
+        progress(conn, "Pull complete", sub(j.key, 0, 12))
+    } else {
+        let why = slurp(note) ?? ""
+        bad = if why.is_empty() { "unpacking a layer failed" } else { why }
+    }
+    for f in [note, "${j.tmp}.zst"] { let _ = (try C.unlink(z(f))).ok() }
+    for d in [j.tmp.clone(), "${j.tmp}.old"] { let _ = (try std.sys.Fs.remove_tree(d)).ok() }
 }
 
 /// Streams one layer: download, check, decompress and write, without holding it in memory.
 /// Runs in its own process and locks itself inside `dir` first, so no path can escape it.
-fn unpack(url: str, token: str, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault } {
-    let (pid, fd) = curl(blob_args(url, token))?
-    let errfd = must(try C.open(z("${dir}.err"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
-    let r = try unpack_in(fd, l, dir)
-    if r is .Err(e) { let _ = (try write_all(errfd, e.msg)).ok(); C.exit_now(1) }
-    if finish(pid) != 0 { let _ = (try write_all(errfd, "layer download failed")).ok(); C.exit_now(1) }
-    C.exit_now(0)
+fn unpack(r: Remote, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault } {
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let note = must(try C.open(z("${dir}.err"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
+    let recipe = must(try C.open(z("${dir}.zst"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
+    // Another process looks after the download, because this one can start no programs once it is locked in.
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        let _ = C.close(p.r)
+        let my = Remote { base: r.base.clone(), repo: r.repo.clone(), scope: r.scope.clone(), login: r.login.clone(), auth: r.auth.clone() }
+        let code = try { if fetch(mut my, l.digest, l.size, p.w)? { 0 } else { 2 } } catch { Fault { msg, .. } => { let _ = (try write_all(note, msg)).ok(); 1 } }
+        C.exit_now(code)
+    }
+    let _ = C.close(p.w)
+    limit_memory()?
+    // On disk before it gets its final name, so a layer that is there is whole, also after a crash.
+    let end = try { let said = unpack_in(p.r, l, dir, recipe)?.said; sync_disk("/")?; said }
+    let _ = C.close(p.r)
+    // If the download failed, its reason is the better one.
+    if finish(pid) == 1 { C.exit_now(1) }
+    match end {
+        .Ok(said) => { let _ = (try write_all(note, said)).ok(); C.exit_now(0) },
+        .Err(e) => { let _ = (try write_all(note, e.msg)).ok(); C.exit_now(1) },
+    }
 }
 
-fn unpack_in(fd: i32, l: Layer, dir: str) needs { C } fails { Fault } {
+/// No honest layer needs this much memory to unpack.
+fn limit_memory() needs { C } fails { Fault } { let _ = must(try C.setrlimit(9, Rlimit { soft: 1073741824, hard: 1073741824 }), "limit the memory")? }
+
+/// What an archive was: a line about what was left out of a layer, if anything, its digest and size as it came, that of the archive
+/// inside of it, and how that was packed. The digests are only there for a layer.
+@derive(std.Json) pub struct Got { said: str = "", digest: str = "", size: u64 = 0, diff: str = "", kind: str = "" }
+
+fn unpack_in(fd: i32, l: Layer, dir: str, recipe: i32) -> Got needs { C } fails { Fault } {
     let _ = must(try C.chroot(z(dir)), "chroot")?
     let _ = must(try C.chdir(z("/")), "chdir")?
     let _ = C.umask(0)
-    if l.mediaType.ends_with("zstd") { fail fault(500, "zstd layers are not supported yet") }
-    let gz = l.mediaType.ends_with("gzip")
-    let first = l.digest.is_empty()
-    let h = std.crypto.Sha256.new()
-    // The library stops at a small default size. 64 GiB fits real layers and still bounds a hostile one.
-    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 68719476736 })
-    let w = Untar { tar: tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false }), out: -1, cur: tar.Header.file("", 0), layer: !l.digest.is_empty() }
-    let buf: [u8; 65536] = [0; 65536]
-    let plain: Vec<u8> = []
-    loop {
-        let n = must(try C.read(fd, mut buf), "read layer")?
-        if n == 0 { break }
-        let part = buf[0..n.to_u64()]
-        // A build context has no media type, so its first bytes decide.
-        if first { gz = part.len() > 1 && part[0] == 31 && part[1] == 139; first = false }
-        h.update(part)
-        if gz {
-            let feed = part
-            loop {
-                plain.clear()
-                let (used, made) = try { dec.push_bounded(feed, 262144, mut plain)? } catch { _ => fail fault(502, "corrupt gzip layer") }
-                w.push(plain)?
-                feed = feed[used..feed.len()]
-                if made == 0 && feed.len() == 0 { break }
-            }
-        } else { w.push(part)? }
-    }
-    if gz {
-        plain.clear()
-        let _ = try { dec.finish(mut plain)? } catch { _ => fail fault(502, "truncated gzip layer") }
-        w.push(plain)?
-    }
-    let out: [u8; 32] = [0; 32]
-    h.finish_into_wipe(mut out)
-    if !l.digest.is_empty() && "sha256:${hex(out)}" != l.digest { fail fault(502, "layer digest does not match") }
+    unpack_from(fd, l, "/", false, recipe)?
 }
 
-struct Untar { tar: tar.Reader, out: i32, cur: tar.Header, layer: bool }
+/// How an archive is compressed, by its first bytes. What a registry or a client says about that can be wrong.
+enum Packing { Plain, Gzip, Zstd }
+
+fn packing(d: [u8]) -> Packing fails { Fault } {
+    if d.starts_with(b"\x1f\x8b") { return .Gzip }
+    if d.starts_with(b"\x28\xb5\x2f\xfd") || (d.len() > 3 && d[0] & 240 == 80 && d[1..4].eq(b"\x2a\x4d\x18")) { return .Zstd }
+    if d.starts_with(b"\xfd7zXZ") { fail fault(501, "capillary does not support archives in xz format, only gzip and zstd") }
+    if d.starts_with(b"BZh") && d.len() > 9 && d[4..10].eq(b"\x31\x41\x59\x26\x53\x59") { fail fault(501, "capillary does not support archives in bzip2 format, only gzip and zstd") }
+    .Plain
+}
+
+/// Takes an archive that arrives in pieces out of its gzip or zstd packing, if it has one.
+struct Opener { kind: Packing, known: bool, first: Vec<u8>, gz: std.compress.gzip.Decoder, zs: std.compress.zstd.Decoder }
+
+fn opener() -> Opener {
+    // The library stops at a small default size, and at 8 MiB for the window of zstd, which `zstd --ultra` exceeds.
+    Opener {
+        kind: Packing.Plain, known: false, first: [], gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: LARGEST }),
+        zs: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: LARGEST, max_window: 134217728, reject_large_window: true }),
+    }
+}
+
+/// Opens some of `left`, and puts at most 256 KiB or so into `plain`. Returns how much of `left` that took, and false once nothing more
+/// comes out of what there was.
+fn Opener.step(mut o: Opener, left: [u8], mut plain: Vec<u8>) -> (u64, bool) fails { Fault } {
+    plain.clear()
+    let (used, made) = match o.kind {
+        .Plain => { plain.push_bytes(left); return (left.len(), false) },
+        .Gzip => try { o.gz.push_bounded(left, 262144, mut plain)? } catch { _ => fail fault(502, "corrupt gzip layer") },
+        .Zstd => try { o.zs.push_bounded(left, 262144, mut plain)? } catch { std.compress.zstd.Error.WindowTooLarge => fail fault(502, "this zstd layer needs more than 128 MiB of memory to unpack"), _ => fail fault(502, "corrupt zstd layer") },
+    }
+    (used, made > 0 || used < left.len())
+}
+
+/// Takes the next piece as it came, and returns what to give to `step`, which is nothing until the packing is known. An empty piece is
+/// the end.
+fn Opener.take(mut o: Opener, piece: [u8]) -> Vec<u8> fails { Fault } {
+    if o.known { return piece.to_vec() }
+    o.first.push_bytes(piece)
+    if piece.len() > 0 && o.first.len() < 10 { return [] }
+    o.kind = packing(o.first)?
+    o.known = true
+    std.mem.take(mut o.first)
+}
+
+/// Gets the rest at the end, and fails if there should be more.
+fn Opener.end(mut o: Opener, mut plain: Vec<u8>) fails { Fault } {
+    plain.clear()
+    match o.kind {
+        .Gzip => { let _ = try { o.gz.finish(mut plain)? } catch { _ => fail fault(502, "truncated gzip layer") } },
+        .Zstd => { let _ = try { o.zs.finish_reuse(mut plain)? } catch { _ => fail fault(502, "truncated zstd layer") } },
+        .Plain => {},
+    }
+}
+
+/// The digest that belongs to a finished sum.
+pub fn digest_of(mut h: std.crypto.Sha256) -> str {
+    let out: [u8; 32] = [0; 32]
+    h.finish_into_wipe(mut out)
+    "sha256:${hex(out)}"
+}
+
+/// Stands for the digest of a layer that this engine makes at this moment, so that there is nothing to compare it with.
+pub const MADE_HERE: str = "made here"
+
+/// Unpacks an archive below `into`. With `keep_kind`, a folder and a file never replace each other. `recipe` is where
+/// to write how to make a layer's archive again, or -1.
+pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32) -> Got needs { C } fails { Fault } {
+    let h = std.crypto.Sha256.new()
+    let inner = std.crypto.Sha256.new()
+    let o = opener()
+    let layer = !l.digest.is_empty()
+    let checked = layer && l.digest != MADE_HERE
+    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer, into: into.clone(), keep_kind, recipe: recipe_to(recipe) }
+    let buf: [u8; 65536] = [0; 65536]
+    let total: u64 = 0
+    let plain: Vec<u8> = []
+    // An archive that is not packed has the same digest inside and outside.
+    let twice = false
+    loop {
+        let n = must(try C.read(fd, mut buf), "read layer")?.to_u64()
+        total = total + n
+        if checked && total > l.size { fail fault(502, "a layer is larger than its manifest says") }
+        if layer { h.update(buf[0..n]) }
+        let piece = o.take(buf[0..n])?
+        twice = layer && o.known && !(o.kind is .Plain)
+        let at: u64 = 0
+        loop {
+            let (used, more) = o.step(piece[at..piece.len()], mut plain)?
+            if twice { inner.update(plain) }
+            w.push(plain)?
+            at = at + used
+            if !more { break }
+        }
+        if n == 0 { break }
+    }
+    o.end(mut plain)?
+    if twice { inner.update(plain) }
+    w.push(plain)?
+    let got = Got { size: total, kind: match o.kind { .Gzip => GZIP, .Zstd => ZSTD, .Plain => PLAIN } }
+    if layer {
+        got.digest = digest_of(mut h)
+        got.diff = if twice { digest_of(mut inner) } else { got.digest.clone() }
+        if checked && got.digest != l.digest { fail fault(502, "layer digest does not match") }
+        if !l.diff.is_empty() && got.diff != l.diff { fail fault(502, "a layer does not have the contents that the image config names") }
+    }
+    got.said = w.end()?
+    got
+}
+
+/// `fed` counts the bytes given to the current reader, and `told` those of them that the recipe has. `before` is what
+/// stands in the archive in front of the current file, and `folders` get their dates at the end, because each file in
+/// one changes it. `devices` and `labels` count what was left out, and `held` the
+/// bytes of the current file that came.
+struct Untar {
+    tar: tar.Reader, fed: u64, out: i32, cur: tar.Header, layer: bool, into: str, keep_kind: bool, recipe: Recipe, told: u64 = 0,
+    before: Vec<u8> = [], attrs: Vec<(str, Vec<u8>)> = [], open: bool = false, folders: Vec<(str, i64)> = [], devices: u64 = 0, labels: Vec<str> = [], held: u64 = 0,
+}
+
+fn reader() -> tar.Reader { tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false, max_pax_bytes: 1048576, max_metadata_bytes: 1048576 }) }
+
+/// Hands on the bytes of the archive before `to` that are not the contents of a file.
+fn Untar.tell(mut w: Untar, to: u64) needs { C } fails { Fault } {
+    if to <= w.told { return }
+    let start = w.fed - w.tar.buffer().len()
+    let part = w.tar.buffer()[w.told - start..to - start]
+    w.recipe.bytes(part)?
+    // More than all headers of one file is only the padding at the end.
+    if !w.open && w.before.len() < 4194304 { w.before.push_bytes(part) }
+    w.told = to
+}
 
 fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
     w.tar.push(data)
+    w.fed = w.fed + data.len()
     loop {
-        let step = try { w.tar.next()? } catch { e => fail fault(502, "bad layer archive: ${e}") }
-        match move step {
-            .Entry { header } => { w.out = entry(header, w.layer)?; w.cur = move header },
-            .Data { at, len } => {
-                if w.out >= 0 { must(try write_all(w.out, w.tar.buffer()[at..at + len]), "write ${w.cur.path}")? }
-            },
-            .EntryEnd => {
-                if w.out >= 0 {
+        let step = try { w.tar.next()? } catch {
+            // Device files (types 3 and 4) in an image are left out, so no container can use them. The library
+            // stops at one, and at a named pipe (6). It is a single block, so a new reader goes on behind it.
+            tar.Error.UnsupportedType { at, flag } if w.layer && (flag == 51 || flag == 52 || flag == 54) => {
+                w.tell(at + tar.BLOCK_SIZE)?
+                let rest = w.tar.buffer()[w.tar.buffer().len() - (w.fed - at - tar.BLOCK_SIZE)..w.tar.buffer().len()].to_vec()
+                w.tar = reader()
+                w.tar.push(rest)
+                w.fed = rest.len()
+                w.told = 0
+                if flag == 54 {
+                    w.attrs = attrs_in(w.before)
+                    w.cur = pipe_head(w.before)?
+                    w.cur.path = std.path.normalize("${w.into}/${std.path.normalize("/${w.cur.path}")}")
+                    w.out = entry(w.cur, true, w.into, w.keep_kind)?
                     let _ = C.close(w.out)
                     w.out = -1
-                    let t = Times { a_s: w.cur.mtime, a_ns: 0, m_s: w.cur.mtime, m_ns: 0 }
-                    let _ = (try C.utimens(-100, z("/${w.cur.path}"), t, 256)).ok()
+                    let _ = must(try C.unlink(z(w.cur.path)), "replace ${w.cur.path}")?
+                    let _ = must(try C.mkfifo(z(w.cur.path), 384), "pipe ${w.cur.path}")?
+                    let _ = must(try C.lchown(z(w.cur.path), w.cur.uid.to_u32(), w.cur.gid.to_u32()), "chown ${w.cur.path}")?
+                    let _ = must(try C.chmod(z(w.cur.path), w.cur.mode & 4095), "chmod ${w.cur.path}")?
+                    dated(w.cur.path, w.cur.mtime)
+                    w.done()?
+                } else { w.devices = w.devices + 1 }
+                w.before.clear()
+                continue
+            },
+            tar.Error.UnsupportedType { flag, .. } => fail fault(501, "capillary does not support files of type ${flag} in an archive"),
+            e => fail fault(502, "bad archive: ${e}"),
+        }
+        match move step {
+            .Entry { header } => {
+                w.tell(w.tar.offset())?
+                w.attrs = attrs_in(w.before)
+                w.before.clear()
+                w.open = true
+                w.held = 0
+                header.path = std.path.normalize("${w.into}/${std.path.normalize("/${header.path}")}")
+                w.out = entry(header, w.layer, w.into, w.keep_kind)?
+                w.cur = move header
+                if w.out >= 0 && w.cur.size > 0 { w.recipe.file(w.cur.path, w.cur.size)? }
+            },
+            .Data { at, len } => {
+                w.held = w.held + len
+                if w.out >= 0 {
+                    must(try write_all(w.out, w.tar.buffer()[at..at + len]), "write ${w.cur.path}")?
+                    w.told = w.told + len
                 }
             },
-            .NeedMore | .End => break,
+            .EntryEnd => { w.tell(w.tar.offset())?; w.open = false; w.done()? },
+            .NeedMore | .End => { w.tell(w.fed)?; break },
         }
     }
 }
 
+/// The header of a named pipe, which the library does not read: `raw` holds it, and it is read as one of an empty file.
+fn pipe_head(raw: Vec<u8>) -> tar.Header fails { Fault } {
+    let b = raw.clone()
+    let at = b.len() - tar.BLOCK_SIZE
+    b[at + 156] = 48
+    let sum: u64 = 0
+    for i in 0..tar.BLOCK_SIZE { sum = sum + if i >= 148 && i < 156 { 32 } else { b[at + i].to_u64() } }
+    octal(mut b, at + 148, 6, sum)
+    b[at + 154] = 0
+    let r = reader()
+    r.push(b)
+    loop {
+        match try { r.next()? } catch { e => fail fault(502, "bad archive: ${e}") } {
+            .Entry { header } => return header,
+            .NeedMore | .End => fail fault(502, "bad archive: a named pipe without a name"),
+            _ => {},
+        }
+    }
+}
+
+/// Finishes the current file. Its attributes come last, because writing takes away the capabilities of a file.
+fn Untar.done(mut w: Untar) needs { C } fails { Fault } {
+    let path = w.cur.path.clone()
+    if w.out >= 0 { let _ = C.close(w.out) }
+    if w.cur.kind is .Hardlink { w.out = -1; return }
+    let mine: Vec<(str, Vec<u8>)> = []
+    for a in w.attrs { if travels(a.0) { mine.push((a.0.clone(), a.1.clone())) } else if !w.labels.contains(a.0) { w.labels.push(a.0.clone()) } }
+    if !mine.is_empty() && !(w.layer && w.out < 0 && w.cur.kind is .Regular) { set_attrs(path, mine)? }
+    if w.out >= 0 { dated(path, w.cur.mtime) } else if w.cur.kind is .Directory { w.folders.push((path, w.cur.mtime)) }
+    w.out = -1
+}
+
+fn dated(path: str, at: i64) needs { C } { let _ = (try C.utimens(-100, z(path), Times { a_s: at, a_ns: 0, m_s: at, m_ns: 0 }, 256)).ok() }
+
+fn Untar.end(mut w: Untar) -> str needs { C } fails { Fault } {
+    // With `docker build -f` and a Dockerfile outside of the context, Docker's client stops right behind the bytes of the last file.
+    if w.open && !w.layer && w.held > 0 && w.held == w.cur.size && w.fed % tar.BLOCK_SIZE != 0 {
+        let rest: Vec<u8> = []
+        for _ in 0..tar.BLOCK_SIZE - w.fed % tar.BLOCK_SIZE { rest.push(0) }
+        w.push(rest)?
+    }
+    // A whole archive ends between two files. Some end without the empty blocks that mark it.
+    if w.open || (w.fed % tar.BLOCK_SIZE != 0 && w.tar.offset() < w.fed) || (!w.before.is_empty() && w.before[0] != 0) { fail fault(502, "the archive is cut off") }
+    for i in 0..w.folders.len() { let f = w.folders[w.folders.len() - 1 - i].clone(); dated(f.0, f.1) }
+    w.recipe.end()?
+    let out: Vec<str> = []
+    if w.devices > 0 { out.push("${w.devices} device file${if w.devices == 1 { "" } else { "s" }}") }
+    for l in w.labels { out.push("the attribute ${l}") }
+    if out.is_empty() { "" } else { "Left out ${std.text.join(out, ", ")}" }
+}
+
 /// Creates one archive entry. Docker's "deleted file" markers become overlayfs ones.
-fn entry(h: tar.Header, layer: bool) -> i32 needs { C } fails { Fault } {
-    let path = std.path.normalize("/${h.path}")
-    if path == "/" { return -1 }
+fn entry(h: tar.Header, layer: bool, into: str, keep_kind: bool) -> i32 needs { C } fails { Fault } {
+    let path = h.path.clone()
+    if path == std.path.normalize(into) { return -1 }
     let dir = std.path.parent(path) ?? "/"
     let base = sub(path, if dir == "/" { 1 } else { dir.len() + 1 }, path.len())
     mkdirs(dir)
@@ -351,18 +591,26 @@ fn entry(h: tar.Header, layer: bool) -> i32 needs { C } fails { Fault } {
     }
     let fd: i32 = -1
     if h.kind is .Directory {
-        let _ = (try C.mkdir(z(path), 493)).ok()
+        if (try C.mkdir(z(path), 493)) is .Err(e) { if keep_kind && !is_folder(path) { fail fault(400, "cannot replace ${path} with a folder: errno ${e.code}") } }
     } else {
+        if keep_kind && is_folder(path) { fail fault(400, "cannot replace the folder ${path} with a file") }
         let _ = (try C.unlink(z(path))).ok()
         match h.kind {
             .Symlink => { let _ = must(try C.symlink(z(h.link), z(path)), "symlink ${path}")? },
-            .Hardlink => { let _ = must(try C.link(z(std.path.normalize("/${h.link}")), z(path)), "link ${path}")?; return -1 },
+            .Hardlink => { let _ = must(try C.link(z(std.path.normalize("${into}/${std.path.normalize("/${h.link}")}")), z(path)), "link ${path}")?; return -1 },
             _ => { fd = must(try C.open(z(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "create ${path}")? },
         }
     }
     let _ = must(try C.lchown(z(path), h.uid.to_u32(), h.gid.to_u32()), "chown ${path}")?
     if !(h.kind is .Symlink) { let _ = must(try C.chmod(z(path), h.mode & 4095), "chmod ${path}")? }
     fd
+}
+
+/// True for a folder, or a link to one.
+fn is_folder(path: str) -> bool needs { C } {
+    let fd = C.open(z("${path}/."), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    if fd >= 0 { let _ = C.close(fd) }
+    fd >= 0
 }
 
 pub fn lower(s: str) -> str {
@@ -373,13 +621,14 @@ pub fn lower(s: str) -> str {
 
 /// Unpacks a build context from `fd` into `dir`, locked inside it.
 pub fn unpack_context(fd: i32, dir: str) needs { C } fails { Fault } {
-    unpack_in(fd, Layer { mediaType: "", digest: "", size: 0 }, dir)?
+    let _ = unpack_in(fd, Layer { mediaType: "", digest: "", size: 0 }, dir, -1)?
 }
 
-/// The ports an image says it listens on.
-fn exposed(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+/// Ports and volumes come as an object whose keys are the values.
+pub fn keys(c: std.json.Cursor, field: str) -> Vec<str> fails { std.json.Bad } {
     let out: Vec<str> = []
-    if c.opt_field("ExposedPorts")? is .Some(m) {
+    if c.opt_field(field)? is .Some(found) {
+        let m = found
         if m.kind()? is .Null { return out }
         loop {
             let .Some(f) = m.next_field()? else { break }

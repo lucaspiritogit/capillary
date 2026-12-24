@@ -3,8 +3,9 @@ namespace capillary
 
 pub struct Req { method: str, path: str, query: str, head: str, body: std.bytes.Bytes, extra: std.bytes.Bytes }
 
-/// Reads one request. `carry` keeps bytes that arrived early for the next one.
-pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C } {
+/// Reads one request. `carry` keeps bytes that arrived early for the next one. The body of one without the right `token` is left out,
+/// because nobody may fill the memory of this computer that way. `admit` then refuses it.
+pub fn read_req(conn: i32, token: Option<str>, mut carry: std.bytes.Bytes) -> Option<Req> needs { C } {
     let buf: [u8; 16384] = [0; 16384]
     let cut: u64 = 0
     loop {
@@ -24,8 +25,9 @@ pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C 
     let mark = target.find("?") ?? target.len()
     let query = if mark < target.len() { sub(target, mark + 1, target.len()) } else { "" }
     let body = std.bytes.Bytes.new()
-    if target.contains("/build") && words[0] == "POST" {
-        // A build context can be large, so the build reads it as it arrives.
+    let known = if token is .Some(t) { knows(head, t) } else { true }
+    if !known || is_upload(words[0], target) {
+        // Uploads can be large, so they are read as they arrive.
     } else if header(head, "transfer-encoding") == "chunked" {
         loop {
             let end: u64 = 0
@@ -41,6 +43,7 @@ pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C 
                 if size > 16777216 { return .None }
                 size = size * 16 + v.to_u64()
             }
+            if body.len() + size > 16777216 { return .None }
             while carry.len() < end + 4 + size { if !more(conn, mut carry) { return .None } }
             body.push_bytes(carry.view_of()[end + 2..end + 2 + size])
             carry.consume(end + 4 + size)
@@ -56,6 +59,13 @@ pub fn read_req(conn: i32, mut carry: std.bytes.Bytes) -> Option<Req> needs { C 
     .Some(Req { method: words[0].clone(), path: sub(target, 0, mark), query, head, body, extra: std.bytes.Bytes.new() })
 }
 
+/// True for requests that bring an archive: for a build, `docker cp`, `load` or `import`.
+pub fn is_upload(method: str, target: str) -> bool {
+    // Not anywhere in the address, because a container can be called `buildx_buildkit_default`.
+    let path = sub(target, 0, target.find("?") ?? target.len())
+    method == "PUT" || (method == "POST" && (path == "/build" || (path.starts_with("/v1.") && path.split("/").len() == 3 && path.ends_with("/build")) || target.contains("/images/load") || (target.contains("/images/create?") && target.contains("fromSrc=") && !target.contains("fromSrc=&") && !target.ends_with("fromSrc="))))
+}
+
 fn more(conn: i32, mut carry: std.bytes.Bytes) -> bool needs { C } {
     let buf: [u8; 16384] = [0; 16384]
     let n = C.read(conn, mut buf) ?? 0
@@ -64,10 +74,13 @@ fn more(conn: i32, mut carry: std.bytes.Bytes) -> bool needs { C } {
     true
 }
 
-pub fn header(head: str, name: str) -> str {
+pub fn header(head: str, name: str) -> str { lower(value_in(head, name)) }
+
+/// The same with its capital letters.
+pub fn value_in(head: str, name: str) -> str {
     for l in head.lines() {
         let at = l.find(":") ?? 0
-        if at > 0 && lower(l[0..at]) == name { return lower(l[at + 1..l.len()].trim()) }
+        if at > 0 && lower(l[0..at]) == name { return l[at + 1..l.len()].trim() }
     }
     ""
 }
@@ -92,7 +105,15 @@ pub fn stream_body(conn: i32, r: Req, mut carry: std.bytes.Bytes, out: i32) -> b
                 left = left * 16 + v.to_u64()
             }
             carry.consume(end + 2)
-            if left == 0 { return true }
+            if left == 0 {
+                // An empty line ends the body. In front of an empty line, a client can add more fields.
+                loop {
+                    let d = carry.view_of()
+                    let stop = std.bytes.find(d, 0, d.len(), "\r\n")
+                    if stop < d.len() { carry.consume(stop + 2); if stop == 0 { return true }; continue }
+                    if d.len() > 65536 || !more(conn, mut carry) { return false }
+                }
+            }
         }
         while left > 0 {
             if carry.len() == 0 && !more(conn, mut carry) { return false }
@@ -140,17 +161,47 @@ pub fn decode(s: str) -> str {
     out.to_str() ?? ""
 }
 
-pub fn send(conn: i32, status: u16, kind: str, body: str) needs { C } fails { std.os.Errno } {
+pub fn send(conn: i32, status: u16, kind: str, body: str) needs { C } fails { std.os.Errno } { send_with(conn, status, kind, body, "")? }
+
+/// The same if the engine closes the connection after this. Clients that keep connections would otherwise use it once more.
+pub fn send_last(conn: i32, status: u16, kind: str, body: str) needs { C } fails { std.os.Errno } { send_with(conn, status, kind, body, LAST)? }
+
+const LAST: str = "Connection: close\r\n"
+
+fn send_with(conn: i32, status: u16, kind: str, body: str, more: str) needs { C } fails { std.os.Errno } {
     let word = if status < 300 { "OK" } else { "Error" }
     if status == 204 || status == 304 {
-        write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\n\r\n")?
+        write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\n${more}\r\n")?
     } else {
-        write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\nOstype: linux\r\nServer: capillary/0.0.1 (linux)\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+        write_all(conn, "HTTP/1.1 ${status} ${word}\r\nApi-Version: 1.44\r\nOstype: linux\r\nServer: capillary/0.0.1 (linux)\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len()}\r\n${more}\r\n${body}")?
     }
 }
 
-pub fn begin_chunks(conn: i32, kind: str) needs { C } fails { std.os.Errno } {
-    write_all(conn, "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nContent-Type: ${kind}\r\nTransfer-Encoding: chunked\r\n\r\n")?
+/// An error as the Docker CLI expects it. The answer to a HEAD request has no body.
+pub fn send_fault(conn: i32, r: Req, status: u16, msg: str) needs { C } fails { std.os.Errno } {
+    send_with(conn, status, "application/json", if r.method == "HEAD" { "" } else { "{\"message\":${q(msg)}}" }, if uploads(r) { LAST } else { "" })?
+}
+
+/// Reads what is left of an upload that was answered before its end, until the client has seen the answer and closes. If the engine
+/// closed first, the client could get an error for what it still sends, instead of the answer.
+pub fn drain(conn: i32) needs { C } {
+    let _ = C.shutdown(conn, 1)
+    let _ = (try C.sockopt_time(conn, 1, 20, Moment { s: 2, ns: 0 }, 16)).ok()
+    let buf: [u8; 65536] = [0; 65536]
+    let end = now_ms() + 10000
+    while now_ms() < end && (C.read(conn, mut buf) ?? 0) > 0 {}
+}
+
+/// True if the body of a request is not read before it is answered. After an error, the rest of it may still be on its way.
+pub fn uploads(r: Req) -> bool { is_upload(r.method, "${r.path}?${r.query}") }
+
+pub fn begin_chunks(conn: i32, kind: str) needs { C } fails { std.os.Errno } { open_chunks(conn, kind, "")? }
+
+/// The same if the engine closes the connection after them.
+pub fn begin_last_chunks(conn: i32, kind: str) needs { C } fails { std.os.Errno } { open_chunks(conn, kind, LAST)? }
+
+fn open_chunks(conn: i32, kind: str, more: str) needs { C } fails { std.os.Errno } {
+    write_all(conn, "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\n${more}Content-Type: ${kind}\r\nTransfer-Encoding: chunked\r\n\r\n")?
 }
 
 pub fn chunk(conn: i32, data: [u8]) needs { C } fails { std.os.Errno } {

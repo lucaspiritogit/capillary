@@ -39,19 +39,29 @@ cp ./*.blood out/src/guest
 (cd out/src/engine && blood pkg fetch && blood build capillary.main --target aarch64-unknown-linux-musl -o "$bin/capillary")
 (cd out/src/guest && blood build guest.main --target aarch64-unknown-linux-musl -o "$bin/guest")
 
+# What is inside, for the app.
+for f in $(sed "s|.* \(.*\)|out/apk/\1.apk|" packages.txt); do
+    tar -xOf "$f" .PKGINFO | awk -F' = ' '{ v[$1] = $2 } END { print v["pkgname"], v["pkgver"] ": " v["license"] ", " v["url"] }'
+done >out/packages
+
 # Only the files the guest needs.
 (cd out/alpine && tar -cf - bin/busybox lib/ld-musl-* sbin/ip sbin/mke2fs etc/mke2fs.conf etc/ssl \
-    usr/share/udhcpc usr/bin/curl usr/sbin/iptables usr/sbin/xtables-nft-multi \
-    usr/lib/xtables/libxt_standard.so usr/lib/xtables/libxt_conntrack.so usr/lib/xtables/libxt_{MASQUERADE,NAT}.so \
+    usr/share/udhcpc usr/bin/curl usr/sbin/{iptables,ip6tables}{,-restore} usr/sbin/xtables-nft-multi \
+    usr/lib/xtables/libxt_{standard,conntrack,addrtype,tcp,udp,MASQUERADE,NAT,DNAT}.so \
     usr/lib/lib{curl,brotlicommon,brotlidec,cares,crypto,idn2,unistring,nghttp2,psl,ssl,z,zstd}.so.* \
     usr/lib/lib{mnl,nftnl,xtables,cap,elf,blkid,econf,com_err,e2p,ext2fs,uuid}*.so*) | tar -xf - -C out/root
 ln -s busybox out/root/bin/sh
+# The root folder is read-only once the guest runs, and DHCP can bring new name servers at any time.
+ln -s /run/resolv.conf out/root/etc/resolv.conf
+mkdir out/root/etc/udhcpc
+echo RESOLV_CONF=/run/resolv.conf >out/root/etc/udhcpc/udhcpc.conf
 install -m 755 init out/root/init
 
 # Kernel modules, each after the ones it depends on.
 mods=$(echo out/alpine/lib/modules/*)
-for m in virtio_blk ext4 overlay virtio_net af_packet virtiofs vmw_vsock_virtio_transport virtio-rng gpio-pl061 \
-    bridge veth nft_compat nft_chain_nat xt_conntrack xt_MASQUERADE; do
+for m in virtio_blk ext4 overlay binfmt_misc virtio_net af_packet virtiofs vmw_vsock_virtio_transport virtio_balloon virtio-rng gpio-pl061 \
+    bridge veth nft_compat nft_chain_nat xt_conntrack xt_MASQUERADE \
+    xt_nat xt_tcpudp xt_addrtype nf_conntrack_netlink; do
     awk -v m="/$m.ko.gz:" 'index($1, m) { for (i = NF; i > 1; i--) print $i; sub(":", "", $1); print $1; ok = 1 } END { exit !ok }' \
         "$mods/modules.dep" || { echo "no module $m" >&2; exit 1; }
 done | awk '!seen[$0]++' | while read -r f; do

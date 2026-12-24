@@ -1,0 +1,161 @@
+/// What `docker inspect`, `info` and `top` tell.
+namespace capillary
+
+/// A container in full. With `size`, also how much it has written, for which all of its files are looked at.
+pub fn describe_container(s: Spec, size: bool) -> str needs { C, std.sys.Fs } {
+    let (state, _) = state_of(s)
+    let up = pid_of(s.id) > 0
+    // As in Docker, a container that waits for its restart counts as running.
+    let run = up || state == "restarting"
+    let ip = address_on(s.id, builtin("bridge").id).0
+    let path = if s.argv.is_empty() { "" } else { s.argv[0].clone() }
+    let from = std.num.min<u64>(s.entry, s.argv.len())
+    let stop = if s.stop_timeout is .Some(n) { ",\"StopTimeout\":${n}" } else { "" }
+    let sizes = if size { let (own, all) = sizes_of(s); ",\"SizeRw\":${own},\"SizeRootFs\":${all}" } else { "" }
+    let status = "\"State\":{\"Status\":${q(state)},\"Running\":${run},\"Paused\":${state == "paused"},\"Restarting\":${state == "restarting"},\"OOMKilled\":false,\"Dead\":false,\"Pid\":${pid_of(s.id)},\"ExitCode\":${if up { 0 } else { exit_of(s.id) ?? 0 }},\"Error\":\"\",\"StartedAt\":${q(stamp("${cdir(s.id)}/started"))},\"FinishedAt\":${q(stamp("${cdir(s.id)}/finished"))}${health_json(s)}}"
+    let config = "\"Config\":{\"Hostname\":${q(s.hostname)},\"Domainname\":${q(s.domainname)},\"User\":${q(s.user)},\"Tty\":${s.tty},\"OpenStdin\":${s.open_stdin},\"AttachStdin\":${s.attach_stdin},\"Env\":${list(s.env)},\"Cmd\":${list_or_null(s.argv.slice(from, s.argv.len()))},\"Entrypoint\":${list_or_null(s.argv.slice(0, from))},\"Image\":${q(s.image)},\"ExposedPorts\":${paths(s.expose)},\"WorkingDir\":${q(s.cwd)},\"Labels\":${s.labels}${health_config(s.health, s.stop_signal)}${stop}}"
+    let net = "\"NetworkSettings\":{\"IPAddress\":${q(ip)},\"Ports\":${if up { port_map(ports_of(s.id), s.expose) } else { "{}" }},\"Networks\":${network_rows(s)}}"
+    "{\"Id\":${q(s.id)},\"Name\":${q("/${s.name}")},\"Created\":${q(rfc3339(s.created))},\"Path\":${q(path)},\"Args\":${list(if s.argv.is_empty() { [] } else { s.argv.slice(1, s.argv.len()) })},\"Image\":${q(s.image_id)},${status},\"RestartCount\":${count_in("${cdir(s.id)}/restarts")},\"Driver\":\"overlayfs\",\"Platform\":\"linux\"${sizes},\"HostConfig\":${host_config(s)},\"Mounts\":${mounts(s)},${config},${net}}"
+}
+
+fn list_or_null(v: Vec<str>) -> str { if v.is_empty() { "null" } else { list(v) } }
+
+/// What a container wrote, and that together with its image.
+pub fn sizes_of(s: Spec) -> (u64, u64) needs { std.sys.Fs } {
+    let own = tree_size("${cdir(s.id)}/upper")
+    let all = own
+    for l in s.layers { all = all + tree_size("${ROOT}/layers/${l}") }
+    (own, all)
+}
+
+/// The settings that a container was made with. Compose and other tools compare them with what they want.
+fn host_config(s: Spec) -> str needs { C } {
+    let r = s.res
+    let binds: Vec<str> = []
+    let memory: Vec<str> = []
+    for b in s.binds {
+        if b.src == "tmpfs" { memory.push("${q(b.dst)}:${q(b.opts)}"); continue }
+        if b.anon { continue }
+        let from = if volume_of(b).is_empty() { b.src.clone() } else { volume_of(b) }
+        binds.push("${from}:${b.dst}${if b.ro { ":ro" } else { "" }}")
+    }
+    let devices = ["{\"PathOnHost\":${q(d.host)},\"PathInContainer\":${q(d.at)},\"CgroupPermissions\":${q(d.may)}}" for d in s.devices]
+    let limits = ["{\"Name\":${q(LIMITS[l.what.to_u64()])},\"Hard\":${l.hard},\"Soft\":${l.soft}}" for l in s.limits]
+    let sysctls = [{ let cut = v.find("=") ?? v.len(); "${q(sub(v, 0, cut))}:${q(sub(v, cut + 1, v.len()))}" } for v in s.sysctls]
+    let add: Vec<str> = []
+    let drop: Vec<str> = []
+    for i in 0..CAP_NAMES.len() {
+        let bit = 1u64 << i
+        if s.caps & bit != 0 && CAPS & bit == 0 { add.push("CAP_${CAP_NAMES[i]}") }
+        if s.caps & bit == 0 && CAPS & bit != 0 { drop.push("CAP_${CAP_NAMES[i]}") }
+    }
+    let limited = "\"Memory\":${s.memory},\"MemorySwap\":${if r.swap != 0 { r.swap } else { s.memory.to_i64() * 2 }},\"MemoryReservation\":${r.kept},\"MemorySwappiness\":${if r.swappiness < 0 { "null" } else { "${r.swappiness}" }},\"NanoCpus\":${r.nano},\"CpuQuota\":${r.quota},\"CpuPeriod\":${r.period},\"CpuShares\":${r.shares},\"CpusetCpus\":${q(r.cpus)},\"CpusetMems\":${q(r.mems)},\"BlkioWeight\":${r.weight},\"PidsLimit\":${if s.pids == 0 { "null" } else { "${s.pids}" }},\"OomScoreAdj\":${s.oom},\"OomKillDisable\":false,\"Ulimits\":[${std.text.join(limits, ",")}]"
+    let shared = "\"PidMode\":${q(s.pid)},\"IpcMode\":${q(if s.ipc.is_empty() { "private" } else { s.ipc.clone() })},\"UTSMode\":${q(s.uts)},\"CgroupnsMode\":${q(if s.cgroupns.is_empty() { "private" } else { s.cgroupns.clone() })},\"UsernsMode\":\"\",\"Cgroup\":\"\",\"CgroupParent\":\"\",\"Isolation\":\"\",\"Runtime\":\"runc\""
+    let rights = "\"CapAdd\":${list_or_null(add)},\"CapDrop\":${list_or_null(drop)},\"Privileged\":${s.privileged},\"ReadonlyRootfs\":${s.readonly},\"SecurityOpt\":${list_or_null(security(s))},\"GroupAdd\":${list_or_null(s.group_add)},\"Devices\":[${std.text.join(devices, ",")}],\"DeviceCgroupRules\":${list_or_null(s.rules)}"
+    "{\"Binds\":${list_or_null(binds)},\"Tmpfs\":{${std.text.join(memory, ",")}},\"VolumesFrom\":${list_or_null(s.from)},\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish, [])},\"PublishAllPorts\":false,\"AutoRemove\":${s.auto_remove},\"Init\":${s.init},\"ShmSize\":${if s.shm > 0 { s.shm } else { 67108864 }},\"Sysctls\":{${std.text.join(sysctls, ",")}},\"Annotations\":${s.notes},${rights},${limited},${shared},\"RestartPolicy\":{\"Name\":${q(s.restart)},\"MaximumRetryCount\":${s.tries}},\"Dns\":${list(s.dns)},\"DnsSearch\":${list(s.dns_search)},\"DnsOptions\":${list(s.dns_options)},\"ExtraHosts\":${list(s.hosts)},\"LogConfig\":${log_config(s)}}"
+}
+
+pub fn describe_image(i: Image) -> str needs { C } {
+    let layers: Vec<str> = []
+    // Those that were built here have no digest until they are pushed.
+    let comment = said_of(i.id, "comment")
+    if comment.is_empty() { let past = past_of(i.id, i.created, i.layers.len()); if !past.is_empty() { comment = past[past.len() - 1].comment.clone() } }
+    for l in i.layers { let k = kept(l); layers.push(if k.forms.is_empty() { "sha256:${sha(l).split(":")[1]}" } else { k.forms[0].diff.clone() }) }
+    "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":${digests(i)},\"Parent\":\"\",\"Comment\":${q(comment)},\"Author\":${q(said_of(i.id, "author"))},\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(plat_of(i.plat).split("/")[0])}${if i.plat.contains("/") { ",\"Variant\":${q(i.plat.split("/")[1])}" } else { "" }},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${list(layers)}}}"
+}
+
+pub fn describe_engine() -> str needs { C, std.sys.Fs } {
+    let all = all_specs()
+    let run: u64 = 0
+    let still: u64 = 0
+    for s in all { if pid_of(s.id) > 0 { if paused(s.id) { still = still + 1 } else { run = run + 1 } } }
+    let v2 = unified()
+    let (_, cpus) = host_cpu()
+    let name = "Linux"
+    for l in (slurp("/etc/os-release") ?? "").lines() { if l.starts_with("PRETTY_NAME=") { name = sub(l, 12, l.len()).replace("\"", "") } }
+    let able = "\"MemoryLimit\":true,\"SwapLimit\":${v2 && exists("/proc/swaps")},\"CpuCfsPeriod\":${v2},\"CpuCfsQuota\":${v2},\"CPUShares\":${v2},\"CPUSet\":${v2},\"PidsLimit\":true,\"OomKillDisable\":false,\"IPv4Forwarding\":true"
+    "{\"ID\":\"capillary\",\"Name\":\"capillary\",\"ServerVersion\":\"0.0.1\",\"Containers\":${all.len()},\"ContainersRunning\":${run},\"ContainersPaused\":${still},\"ContainersStopped\":${all.len() - run - still},\"Images\":${all_images().len()},\"Driver\":\"overlayfs\",\"DockerRootDir\":${q(ROOT)},\"LoggingDriver\":\"json-file\",\"CgroupDriver\":\"cgroupfs\",\"CgroupVersion\":${q(if v2 { "2" } else { "1" })},\"NCPU\":${cpus},\"MemTotal\":${total_memory()},\"KernelVersion\":${q((slurp("/proc/sys/kernel/osrelease") ?? "").trim())},\"OperatingSystem\":${q(name)},${able},\"Plugins\":{\"Volume\":[\"local\"],\"Network\":[\"bridge\",\"host\",\"null\"],\"Log\":[\"json-file\",\"local\"]},\"OSType\":\"linux\",\"Architecture\":${q(arch())},\"Runtimes\":{\"runc\":{\"path\":\"capillary\"}},\"DefaultRuntime\":\"runc\",\"Swarm\":{\"LocalNodeState\":\"inactive\"},\"SecurityOptions\":[${if confinement("") == "unconfined" { "" } else { "\"name=apparmor\"," }}\"name=seccomp,profile=builtin\",\"name=cgroupns\"],\"IndexServerAddress\":\"https://index.docker.io/v1/\",\"RegistryConfig\":{\"InsecureRegistryCIDRs\":[\"127.0.0.0/8\"],\"IndexConfigs\":{${open_registries()}},\"Mirrors\":[]}}"
+}
+
+/// `docker top`: the processes of a container as this computer sees them, by its own `ps`. The VM on a Mac has only a small one,
+/// so there the engine makes the usual list itself.
+pub fn top(s: Spec, args: str) -> str needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    if pid_of(s.id) <= 0 { fail fault(409, "container ${s.id} is not running") }
+    if restarting(s.id) { fail fault(409, "Container ${s.id} is restarting, wait until the container is running") }
+    let mine = procs_of(s.id)
+    let program = ""
+    for p in ["/usr/bin/ps", "/bin/ps"] { if program.is_empty() && exists(p) && !(std.sys.Fs.resolve(p) ?? "busybox").contains("busybox") { program = p.clone() } }
+    if program.is_empty() {
+        if args != "-ef" { fail fault(501, "capillary has no ps on this computer, so docker top takes no options here") }
+        return processes(mine)
+    }
+    let argv: Vec<str> = ["ps"]
+    for a in args.split(" ") { if !a.is_empty() { argv.push(a.clone()) } }
+    let p = Pair { r: 0, w: 0 }
+    let _ = C.pipe2(mut p, O_CLOEXEC)?
+    let pid = C.fork()?
+    if pid == 0 {
+        reset_signals()
+        let null = C.open(z("/dev/null"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        let _ = (try C.dup2(null, 0)).ok()
+        for fd in [1i32, 2i32] { let _ = (try C.dup2(p.w, fd)).ok() }
+        C.exit_now(if exec(program, argv, ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C.UTF-8"]) == 0 { 0 } else { 127 })
+    }
+    let _ = C.close(p.w)
+    let text = std.text.from_utf8_lossy(read_fd(p.r).view_of())
+    let _ = C.close(p.r)
+    if finish(pid) != 0 { fail fault(500, "ps: ${text.trim()}") }
+    let lines = text.lines()
+    if lines.is_empty() { fail fault(500, "Couldn't find PID field in ps output") }
+    let titles = [w.clone() for w in lines[0].split(" ") if !w.is_empty()]
+    let column = titles.len()
+    for i in 0..titles.len() { if titles[i] == "PID" && column == titles.len() { column = i } }
+    if column == titles.len() { fail fault(500, "Couldn't find PID field in ps output") }
+    let rows: Vec<str> = []
+    for l in lines.slice(1, lines.len()) {
+        // The last column has all the rest, with its spaces.
+        let row: Vec<str> = []
+        let rest = l.trim()
+        while row.len() + 1 < titles.len() && !rest.is_empty() {
+            let cut = rest.find(" ") ?? rest.len()
+            row.push(sub(rest, 0, cut))
+            rest = sub(rest, cut, rest.len()).trim()
+        }
+        row.push(rest)
+        if row.len() > column && mine.contains(row[column]) { rows.push(list(row)) }
+    }
+    "{\"Titles\":${list(titles)},\"Processes\":[${std.text.join(rows, ",")}]}"
+}
+
+/// The same columns as `ps -ef` has.
+fn processes(pids: Vec<str>) -> str needs { C, std.sys.Fs } {
+    let up = (std.num.parse_i64((slurp("/proc/uptime") ?? "0").split(".")[0]) ?? 0)
+    let now = C.time(0)
+    let rows: Vec<str> = []
+    for p in pids {
+        let stat = slurp("/proc/${p}/stat") ?? ""
+        let .Ok((uid, _)) = (try owner_of("/proc/${p}")) else { continue }
+        // The name in it can have spaces and brackets of its own.
+        let end = stat.rfind(")") ?? 0
+        if end == 0 { continue }
+        let f = sub(stat, end + 2, stat.len()).split(" ")
+        if f.len() < 20 { continue }
+        let used = ((std.num.parse_i64(f[11]) ?? 0) + (std.num.parse_i64(f[12]) ?? 0)) / 100
+        let old = up - (std.num.parse_i64(f[19]) ?? 0) / 100
+        let since = rfc3339(now - old)
+        let tty = std.num.parse_i64(f[4]) ?? 0
+        let user = "${uid}"
+        for l in (slurp("/etc/passwd") ?? "").lines() { let u = l.split(":"); if u.len() > 2 && u[2] == user { user = u[0].clone(); break } }
+        let args = std.text.from_utf8_lossy(slurp_bytes("/proc/${p}/cmdline")).replace("\0", " ").trim()
+        if args.is_empty() { args = "[${sub(stat, (stat.find("(") ?? 0) + 1, end)}]" }
+        rows.push(list([user, p.clone(), f[1].clone(), "${if old > 0 { used * 100 / old } else { 0 }}", if old < 86400 { sub(since, 11, 16) } else { sub(since, 5, 10) }, if tty == 0 { "?" } else { "pts/${tty & 255}" }, "${two(used / 3600)}:${two(used / 60 % 60)}:${two(used % 60)}", args]))
+    }
+    "{\"Titles\":[\"UID\",\"PID\",\"PPID\",\"C\",\"STIME\",\"TTY\",\"TIME\",\"CMD\"],\"Processes\":[${std.text.join(rows, ",")}]}"
+}
+
+fn slurp_bytes(path: str) -> std.bytes.Bytes needs { C } {
+    let .Ok(fd) = (try C.open(z(path), O_RDONLY | O_CLOEXEC, 0)) else { return std.bytes.Bytes.new() }
+    let out = read_fd(fd)
+    let _ = C.close(fd)
+    out
+}

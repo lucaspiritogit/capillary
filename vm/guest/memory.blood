@@ -1,0 +1,261 @@
+/// Tells the Mac what the guest does and how much memory it can have back, and gets the guest ready to sleep.
+///
+/// Both sides send records of 64 bytes, which are words and spaces:
+/// `now RUNNING DUE CHANGES BACK USED STALL`  containers, planned starts and checks, a number that grows with every change of
+///                                           these, and in MB what the Mac should take back in all and what is in use. STALL is
+///                                           how much of the last seconds something waited for memory, in percent
+/// `set`      the clock is right, as an answer to `wake`
+/// `rest 1`   the guest may be paused now. `rest 0` if it has something to do
+/// `time NS`  from the Mac: the time in nanoseconds since 1970
+/// `wake NS`  the same after a pause. The guest then needs all of its memory
+/// `rest`     asks the guest to get ready for a pause
+///
+/// Taking memory away must never end a program that would have fitted. So while the Mac has some of it, containers and the
+/// engine have a brake: a `memory.high` below what is really there. The kernel slows down whoever reaches it, and does not end
+/// it. The guest then asks for everything back, which costs the Mac nothing until it is used.
+namespace guest
+
+/// So much stays free for whatever starts next, in MB, and so much for a guest that sleeps.
+const KEEP: u64 = 256
+const KEEP_ASLEEP: u64 = 96
+/// The brakes never let anybody have this. They follow what is free again and again, so a part of it would become nothing.
+const RESERVE: u64 = 32
+/// Less than this is not worth a change.
+const STEP: u64 = 32
+/// After memory was short or a container started, nothing goes back for so long, in milliseconds.
+const HOLD: i64 = 30000
+/// After something was read from the disk, files stay in memory for so long.
+const HOLD_FILES: i64 = 60000
+/// How much of the files in memory is let go of at a time.
+const SIP: u64 = 64
+/// Is there while the Mac has some of the memory. The engine then waits before it lets a program begin.
+const AWAY: str = "/run/capillary.away"
+const GROUPS: str = "/sys/fs/cgroup"
+const DUE: str = "/var/lib/capillary/due"
+
+/// In MB. `given` is what the Mac has taken, and `free` is without what files occupy.
+@derive(Copy) pub struct Memory { free: u64 = 0, available: u64 = 0, given: u64 = 0 }
+
+/// What the Mac should have in all, and until when it gets no more than that. `asked` is what it may still be taking, because it has
+/// not heard yet that it should have less. `given` is what it had the last time, and `turned` when `back` was last lowered.
+@derive(Copy) pub struct Plan { back: u64 = 0, hold: i64 = 0, asked: u64 = 0, given: u64 = 0, turned: i64 = 0 }
+
+/// If the Mac has taken nothing at all for so long after it was told to stop, nothing is on its way any more. In milliseconds.
+const HEARD: i64 = 1000
+
+/// What will be free once the Mac has taken all it was told to.
+pub fn left(m: Memory, back: u64) -> u64 {
+    let on_its_way = if back > m.given { back - m.given } else { 0 }
+    if m.free > on_its_way { m.free - on_its_way } else { 0 }
+}
+
+/// The next plan. `short` says that something needs memory now, or soon.
+pub fn next_plan(p: Plan, m: Memory, short: bool, keep: u64, now: i64) -> Plan {
+    let heard = m.given < p.given || p.asked <= p.back || (m.given == 0 && now >= p.turned + HEARD)
+    let same = Plan { asked: if heard { p.back } else { p.asked }, given: m.given, ..p }
+    let rest = left(m, same.asked)
+    // While memory is on its way back, little can be free without that being news.
+    if short || (p.back > 0 && rest < keep / 2) { return Plan { back: 0, hold: now + HOLD, turned: if p.back > 0 { now } else { p.turned }, ..same } }
+    if now < p.hold || rest < keep + STEP { return same }
+    let back = p.back + rest - keep
+    Plan { back, asked: std.num.max<u64>(back, same.asked), ..same }
+}
+
+/// How much more a group may take before it is slowed down. None if all the memory is here. The kernel lets a program that is only
+/// a little above its brake go on almost as before. So once the reserve is touched, the brake goes below what the group has, and
+/// further with every MB: then a program stands almost still.
+pub fn room(m: Memory, asked: u64) -> Option<i64> {
+    if asked == 0 && m.given == 0 { return .None }
+    let rest = left(m, asked)
+    // There are two groups.
+    .Some(if rest > RESERVE { ((rest - RESERVE) / 2).to_i64() } else { (rest.to_i64() - RESERVE.to_i64()) * 16 })
+}
+
+/// How much of the files in memory to let go of: a part at a time, so that only those go that nobody has used for some time.
+pub fn sip(m: Memory, stall: u64, held: bool) -> u64 {
+    let files = if m.available > m.free { m.available - m.free } else { 0 }
+    if held || stall > 5 || files < SIP { 0 } else { std.num.min<u64>(files / 8 + 8, SIP) }
+}
+
+/// What is in use, in steps of 16 MB, so that small changes are no news.
+pub fn used(all: u64, m: Memory) -> u64 { if all > m.given + m.available { (all - m.given - m.available + 15) / 16 * 16 } else { 0 } }
+
+/// The number after `name` in a file like /proc/meminfo or /proc/vmstat, or 0.
+pub fn number_of(text: str, name: str) -> u64 {
+    for l in text.lines() {
+        if !l.starts_with(name) || l.len() == name.len() { continue }
+        let rest = l.replace(name, "").replace(":", " ")
+        if rest.starts_with(" ") { return std.num.parse_u64(rest.trim().split(" ")[0]) ?? 0 }
+    }
+    0
+}
+
+/// `avg10` of the line `some` in a file like /proc/pressure/memory, without what comes after the point.
+pub fn stall_of(text: str) -> u64 {
+    let parts = text.split("avg10=")
+    if parts.len() < 2 { 0 } else { std.num.parse_u64(parts[1].split(".")[0]) ?? 0 }
+}
+
+/// What the Mac took, in MB. The kernel counts pages of 4 kB.
+pub fn given_in(vmstat: str) -> u64 {
+    let (more, less) = (number_of(vmstat, "balloon_inflate"), number_of(vmstat, "balloon_deflate"))
+    if more > less { (more - less) / 256 } else { 0 }
+}
+
+/// What was read from the disk so far, or again from a folder of the Mac, in MB.
+pub fn read_in(vmstat: str) -> u64 { number_of(vmstat, "pgpgin") / 1024 + number_of(vmstat, "workingset_refault_file") / 256 }
+
+fn slurp(path: str) -> str needs { C } {
+    let fd = C.open(std.bytes.of_str("${path}\0"), 0, 0) ?? -1
+    if fd < 0 { return "" }
+    let all = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let n = C.read(fd, mut buf) ?? 0
+        if n <= 0 { break }
+        all.push_bytes(buf[0..n.to_u64()])
+    }
+    let _ = C.close(fd)
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// False if the kernel did not take all of it.
+fn put(path: str, text: str) -> bool needs { C } {
+    let fd = C.open(std.bytes.of_str("${path}\0"), 1, 0) ?? -1
+    let ok = (try C.write(fd, std.bytes.of_str(text))).is_ok()
+    let _ = C.close(fd)
+    ok
+}
+
+fn look(vmstat: str) -> Memory needs { C } {
+    let mem = slurp("/proc/meminfo")
+    Memory { free: number_of(mem, "MemFree") / 1024, available: number_of(mem, "MemAvailable") / 1024, given: given_in(vmstat) }
+}
+
+/// How many files a folder has, without those that are still being written.
+fn count(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if !e.name.contains(".") { n += 1 } }
+    n
+}
+
+fn say(conn: i32, text: str) -> bool needs { C } {
+    let line = text.clone()
+    while line.len() < 63 { line.push(" ") }
+    (C.write(conn, std.bytes.of_str("${line}\n")) ?? 0) == 64
+}
+
+fn clock(what: i32) -> i64 needs { C } {
+    let t: [i64; 2] = [0; 2]
+    let _ = C.clock_get(what, mut t)
+    t[0] * 1000000000 + t[1]
+}
+
+/// Sets the clock to the Mac's. It stands still while the Mac or this guest sleeps.
+fn set_clock(text: str) needs { C } {
+    let want = std.num.parse_i64(text) ?? 0
+    let off = want - clock(0)
+    if want <= 0 || (off > -20000000 && off < 20000000) { return }
+    let _ = (try C.clock_set(0, [want / 1000000000, want % 1000000000])).ok()
+    // Whoever hands out addresses may have forgotten this guest by now.
+    if off > 60000000000 { let _ = (try C.kill(std.num.parse_i32(slurp("/run/udhcpc.pid").trim()) ?? 0, 10)).ok() }
+}
+
+/// Puts the brakes where `room` says, or lets go of them.
+fn brake(groups: Vec<str>, r: Option<i64>) needs { C } {
+    for g in groups {
+        let high = if r is .Some(mb) { "${std.num.max<i64>((std.num.parse_i64(slurp("${g}/memory.current").trim()) ?? 0) + mb * 1048576, 0)}" } else { "max" }
+        let _ = put("${g}/memory.high", high)
+    }
+}
+
+/// Whether a group ran into its brake since the last time. `seen` counts how often that was.
+fn hit(groups: Vec<str>, mut seen: u64) -> bool needs { C } {
+    let n: u64 = 0
+    for g in groups { n += number_of(slurp("${g}/memory.events.local"), "high") }
+    let more = n > seen
+    seen = n
+    more
+}
+
+/// Looks after the memory for as long as the Mac listens.
+fn report(conn: i32) needs { C, std.sys.Fs } {
+    let groups: Vec<str> = ["${GROUPS}/capillary", "${GROUPS}/engine"]
+    let wait: Vec<PollFd> = [ready(conn), ready(C.inotify_init(0x800) ?? -1)]
+    for d in [RUNNING, DUE] { let _ = (try C.inotify_add(wait[1].fd, std.bytes.of_str("${d}\0"), 0x380)).ok() }
+    // The kernel reports a brake as urgent news about these files.
+    for g in groups { wait.push(PollFd { fd: C.open(std.bytes.of_str("${g}/memory.events.local\0"), 0, 0) ?? -1, events: 2, revents: 0 }) }
+    let buf: [u8; 4096] = [0; 4096]
+    let first = slurp("/proc/vmstat")
+    let all = number_of(slurp("/proc/meminfo"), "MemTotal") / 1024 + given_in(first)
+    let was_read = read_in(first)
+    let plan = Plan { hold: clock(1) / 1000000 + HOLD }
+    let files_hold: i64 = 0
+    let was_running: u64 = 0
+    let changes: u64 = 0
+    let seen: u64 = 0
+    let _ = hit(groups, mut seen)
+    let short = false
+    let braked = false
+    // Until when the guest may take to get ready for its sleep, or 0.
+    let resting: i64 = 0
+    let said = ""
+    loop {
+        let now = clock(1) / 1000000
+        let running = count(RUNNING)
+        let due = count(DUE)
+        // A container starts, and nobody knows yet how much it needs.
+        if running > was_running { short = true }
+        was_running = running
+        if resting > 0 && (short || running + due > 0) {
+            resting = 0
+            if !say(conn, "rest 0") { break }
+        }
+        let vmstat = slurp("/proc/vmstat")
+        let m = look(vmstat)
+        let read = read_in(vmstat)
+        if read > was_read { files_hold = now + HOLD_FILES }
+        was_read = read
+        let stall = stall_of(slurp("/proc/pressure/memory"))
+        let before = plan.back
+        if resting > 0 { plan.hold = 0 }
+        plan = next_plan(plan, m, short, if resting > 0 { KEEP_ASLEEP } else { KEEP }, now)
+        // The brakes, and the word to the engine, come before the Mac hears of it. In the other direction, they follow what has really come back.
+        let limit = room(m, plan.asked)
+        if braked || limit.is_some() { brake(groups, limit) }
+        if limit.is_some() && !braked { let _ = C.close(C.open(std.bytes.of_str("${AWAY}\0"), 0x40, 384) ?? -1) } // O_CREAT
+        if limit.is_none() && braked { let _ = (try C.unlink(std.bytes.of_str("${AWAY}\0"))).ok() }
+        braked = limit.is_some()
+        let line = "now $running $due $changes ${plan.back} ${used(all, m)} $stall"
+        let news = line != said
+        if news { if !say(conn, line) { break }; said = line }
+        let settled = plan.back == before && m.given + STEP >= plan.back
+        if resting > 0 && (now > resting || (settled && !put("${GROUPS}/memory.reclaim", "${SIP}M"))) {
+            // If the Mac ends while the guest is paused, nothing is lost.
+            C.sync()
+            resting = 0
+            if !say(conn, if count(RUNNING) + count(DUE) == 0 { "rest 1" } else { "rest 0" }) { break }
+        }
+        let files = if resting > 0 { 0 } else { sip(m, stall, now < plan.hold || now < files_hold) }
+        if files > 0 { let _ = put("${GROUPS}/memory.reclaim", "${files}M") }
+        // Memory that comes back takes a moment, and the brakes have to follow it.
+        let ms: i32 = if resting > 0 || (plan.back == 0 && m.given > 0) { 10 } else if news || files > 0 || !settled || now < plan.hold { 2000 } else { 10000 }
+        short = false
+        let _ = (try C.poll(mut wait, ms)).ok()
+        for i in 2..4u64 { if wait[i].revents != 0 { let _ = (try C.pread(wait[i].fd, mut buf, 0)).ok() } }
+        if hit(groups, mut seen) { short = true }
+        if wait[1].revents != 0 && (C.read(wait[1].fd, mut buf) ?? 0) > 0 { changes += 1 }
+        if wait[0].revents == 0 { continue }
+        let order: [u8; 64] = [0; 64]
+        if (C.read(conn, mut order) ?? 0) != 64 { break }
+        let words = std.text.from_utf8_lossy(order).trim().split(" ")
+        if words[0] == "rest" { resting = clock(1) / 1000000 + 5000 } else if words.len() > 1 { set_clock(words[1]) }
+        if words[0] == "wake" {
+            short = true
+            resting = 0
+            if !say(conn, "set") { break }
+        }
+    }
+    brake(groups, .None)
+    let _ = (try C.unlink(std.bytes.of_str("${AWAY}\0"))).ok()
+}

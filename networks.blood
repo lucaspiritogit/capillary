@@ -1,0 +1,505 @@
+/// Networks: the ones users make, and which containers are on them. A network is a file in `networks/`
+/// and a bridge of its own. `net.blood` does the kernel setup and `dns.blood` the names.
+namespace capillary
+
+/// `subnet` and `gateway` are empty for `host` and `none`, and those for IPv6 for a network without that.
+@derive(std.Json)
+pub struct Net { name: str, id: str, created: i64, labels: str, subnet: str, gateway: str, internal: bool, attachable: bool = false, subnet6: str = "", gateway6: str = "" }
+
+/// A container's place on a network, in its `nets.json`. `want` and `want6` are addresses it asked for, and so is `mac`, which otherwise follows from the IP address. Links are `NAME:ALIAS`.
+@derive(std.Json)
+pub struct Endpoint { net: str, id: str, aliases: Vec<str>, links: Vec<str>, want: str, want6: str = "", mac: str = "" }
+
+/// The addresses a running container has on a network, in its `ip` file, and the number of its interface.
+@derive(std.Json)
+pub struct At { id: str, ip: str, n: u64, ip6: str = "" }
+
+fn net_path(name: str) -> str { "${ROOT}/networks/${name}.json" }
+
+/// The networks that are always there.
+fn builtin(name: str) -> Net {
+    let on = name == "bridge"
+    Net {
+        name: name.clone(), id: sub(sha("capillary ${name}"), 7, 71), created: 0, labels: "{}",
+        subnet: if on { "10.213.0.0/16" } else { "" }, gateway: if on { "10.213.0.1" } else { "" }, internal: false,
+    }
+}
+
+pub fn all_nets() -> Vec<Net> needs { C, std.sys.Fs } {
+    let out: Vec<Net> = [builtin("bridge"), builtin("host"), builtin("none")]
+    for e in (try std.sys.Fs.list("${ROOT}/networks")).ok() ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        if (try std.json.decode<Net>(slurp("${ROOT}/networks/${e.name}") ?? "")) is .Ok(n) { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Networks made by a user, where containers find each other by name.
+pub fn custom(net: str) -> bool { net != "bridge" && net != "host" && net != "none" }
+
+/// Finds a network by name, full ID, or an unambiguous ID prefix.
+pub fn find_net(key: str) -> Net needs { C, std.sys.Fs } fails { Fault } {
+    let want = if key == "default" { "bridge" } else { key.clone() }
+    let hits: Vec<Net> = []
+    for n in all_nets() {
+        if n.name == want || n.id == want { return n.clone() }
+        if !want.is_empty() && n.id.starts_with(want) { hits.push(n.clone()) }
+    }
+    if hits.len() > 1 { fail fault(400, "multiple networks match ${want}") }
+    if hits.is_empty() { fail fault(404, "network ${want} not found") }
+    hits[0].clone()
+}
+
+/// The networks a container joins when it starts. Without a file, that is only the default one.
+pub fn endpoints(s: Spec) -> Vec<Endpoint> needs { C } {
+    if !bridged(s) { return [] }
+    if slurp("${cdir(s.id)}/nets.json") is .Some(t) { return std.json.decode<Vec<Endpoint>>(t) ?? [] }
+    let b = builtin("bridge")
+    [Endpoint { net: b.name.clone(), id: b.id.clone(), aliases: [], links: [], want: "" }]
+}
+
+pub fn addresses(id: str) -> Vec<At> needs { C } {
+    std.json.decode<Vec<At>>(slurp("${cdir(id)}/ip") ?? "[]") ?? []
+}
+
+/// A container's IPv4 and IPv6 address on a network. Either can be empty.
+pub fn address_on(id: str, net: str) -> (str, str) needs { C } {
+    for a in addresses(id) { if a.id == net { return (a.ip.clone(), a.ip6.clone()) } }
+    ("", "")
+}
+
+/// The names a container has on a network that a user made.
+pub fn names_of(s: Spec, e: Endpoint) -> Vec<str> {
+    let out: Vec<str> = []
+    if !custom(e.net) { return out }
+    let all: Vec<str> = [s.name.clone(), sub(s.id, 0, 12), s.hostname.clone()]
+    for a in e.aliases { all.push(a.clone()) }
+    for v in all { if !out.contains(v) { out.push(v.clone()) } }
+    out
+}
+
+/// First address and size of a network such as `10.214.0.0/24`.
+pub fn range_of(subnet: str) -> (u32, u32) fails { Fault } {
+    let f = subnet.split("/")
+    let len = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
+    let .Some(base) = parse_ip(f[0]) else { fail fault(400, "invalid subnet ${subnet}") }
+    if len < 8 || len > 29 { fail fault(400, "invalid subnet ${subnet}: its length must be from /8 to /29") }
+    let size = 1u32 << (32 - len).to_u32()
+    if base % size != 0 { fail fault(400, "invalid subnet ${subnet}: it should be ${show_ip(base - base % size)}/${len}") }
+    (base, size)
+}
+
+/// True if `ip` is an address that a container or gateway on the network can have.
+fn fits(ip: str, subnet: str) -> bool fails { Fault } {
+    let (base, size) = range_of(subnet)?
+    let n = parse_ip(ip) ?? 0
+    n > base && n < base + (size - 1)
+}
+
+fn overlaps(a: str, b: str) -> bool fails { Fault } {
+    let (x, xs) = range_of(a)?
+    let (y, ys) = range_of(b)?
+    x <= y + (ys - 1) && y <= x + (xs - 1)
+}
+
+/// True if the host already has a way to addresses in A.B.C.0/24, such as its own LAN or a VPN.
+fn routed(a: u32, b: u32, c: u32) -> bool needs { C } {
+    for l in (slurp("/proc/net/route") ?? "").lines() {
+        let f = l.split("\t")
+        if f.len() < 8 { continue }
+        // These numbers have their first byte last.
+        let to = (std.num.parse_u64_radix(f[1], 16) ?? 0).to_u32()
+        let mask = (std.num.parse_u64_radix(f[7], 16) ?? 0).to_u32()
+        // Routes wider than a /8 are ways to everywhere, not to a network.
+        if mask & 255 == 255 && (to ^ (a | b << 8 | c << 16)) & mask & 0xffffff == 0 { return true }
+    }
+    false
+}
+
+/// The subnet a user wants, or the first free one.
+fn choose(want: str) -> str needs { C, std.sys.Fs } fails { Fault } {
+    let used: Vec<str> = []
+    for n in all_nets() { if !n.subnet.is_empty() { used.push(n.subnet.clone()) } }
+    if !want.is_empty() {
+        for u in used { if overlaps(u, want)? { fail fault(403, "subnet ${want} overlaps with ${u}, which another network uses") } }
+        return want.clone()
+    }
+    for f in [(10u32, 214u32), (192u32, 168u32)] {
+        for i in 0..256u32 {
+            let one = "${f.0}.${f.1}.${i}.0/24"
+            let free = !routed(f.0, f.1, i)
+            for u in used { if overlaps(u, one)? { free = false } }
+            if free { return one }
+        }
+    }
+    fail fault(500, "no free subnets left: remove a network that is not used, or choose one with --subnet")
+}
+
+/// The same for IPv6. The first free one follows from the network's ID, which is random.
+fn choose6(want: str, id: str) -> str needs { C, std.sys.Fs } fails { Fault } {
+    // From the range for private networks, fd00::/8.
+    let one = if want.is_empty() { "${show_ip6(Ip6 { net: 0xfd00000000000000 | (std.num.parse_u64_radix(sub(id, 0, 14), 16) ?? 0), host: 0 })}/64" } else { want.clone() }
+    for n in all_nets() { if !n.subnet6.is_empty() { if overlaps6(n.subnet6, one)? { fail fault(403, "subnet ${one} overlaps with ${n.subnet6}, which another network uses") } } }
+    one
+}
+
+/// Free addresses on a network, or the ones the container asked for. The second is empty without IPv6. Runs under the network lock.
+pub fn free_ips(net: Net, e: Endpoint, id: str) -> (str, str) needs { C, std.sys.Fs } fails { Fault } {
+    let live: Vec<str> = [net.gateway.clone(), net.gateway6.clone()]
+    let kept: Vec<str> = []
+    for c in (try std.sys.Fs.list("${ROOT}/containers")).ok() ?? [] {
+        if c.name == id { continue }
+        for a in addresses(c.name) { if a.id == net.id { live.push(a.ip.clone()); live.push(a.ip6.clone()) } }
+        if custom(net.name) {
+            for o in std.json.decode<Vec<Endpoint>>(slurp("${cdir(c.name)}/nets.json") ?? "[]") ?? [] { if o.id == net.id { kept.push(o.want.clone()); kept.push(o.want6.clone()) } }
+        }
+    }
+    for w in [e.want.clone(), e.want6.clone()] { if !w.is_empty() && live.contains(w) { fail fault(403, "address ${w} is already in use on network ${net.name}") } }
+    let (base, size) = range_of(net.subnet)?
+    let ip = e.want.clone()
+    if ip.is_empty() {
+        for i in 1..size - 1 {
+            let one = show_ip(base + i)
+            if !live.contains(one) && !kept.contains(one) { ip = one; break }
+        }
+    }
+    if ip.is_empty() { fail fault(500, "no addresses left on network ${net.name}") }
+    if net.subnet6.is_empty() { return (ip, "") }
+    if !e.want6.is_empty() { return (ip, e.want6.clone()) }
+    // The same place in both networks. The hardware address follows from the first address, so others who still know it for the second one are right.
+    let (first, len) = range6_of(net.subnet6)?
+    let most: u64 = if len <= 96 { 0xffffffff } else { (1u64 << (128 - len)) - 1 }
+    let place = ((parse_ip(ip) ?? 0) - base).to_u64()
+    for i in 0..std.num.min<u64>(most, 100000) {
+        let at = if i == 0 { place } else { i }
+        if at > most { continue }
+        let one = show_ip6(Ip6 { net: first.net, host: first.host + at })
+        if !live.contains(one) && !kept.contains(one) { return (ip, one) }
+    }
+    fail fault(500, "no IPv6 addresses left on network ${net.name}")
+}
+
+/// Checks a hardware address such as `02:42:ac:11:00:02`.
+fn hardware(v: str) -> str fails { Fault } {
+    let f = lower(v).split(":")
+    let ok = f.len() == 6
+    for p in f { if p.len() != 2 || !std.text.is_ascii_hexdigit(p.byte(0)) || !std.text.is_ascii_hexdigit(p.byte(1)) { ok = false } }
+    if !ok && !v.is_empty() { fail fault(400, "invalid MAC address: ${v}") }
+    // The lowest bit is for addresses of groups.
+    if ok && "13579bdf".contains(sub(f[0], 1, 2)) { fail fault(400, "invalid MAC address: ${v} is not the address of one computer") }
+    lower(v)
+}
+
+/// Reads one entry of `EndpointsConfig`, and refuses what it cannot do.
+fn endpoint(net: Net, c: Option<std.json.Cursor>) -> Endpoint fails { Fault, std.json.Bad } {
+    let e = Endpoint { net: net.name.clone(), id: net.id.clone(), aliases: [], links: [], want: "" }
+    let .Some(v) = c else { return e }
+    if v.kind()? is .Null { return e }
+    e.aliases = strings(v, "Aliases")?
+    e.links = strings(v, "Links")?
+    e.mac = hardware(v.str_or("MacAddress", "")?)?
+    if !e.mac.is_empty() && !bridged_net(net) { fail fault(400, "conflicting options: mac-address and the network mode") }
+    if v.i64_or("GwPriority", 0)? != 0 { fail fault(501, "capillary does not support GwPriority yet") }
+    if keys(v, "DriverOpts")?.len() > 0 { fail fault(501, "capillary does not support DriverOpts of a network yet") }
+    if v.opt_field("IPAMConfig")? is .Some(i) {
+        e.want = i.str_or("IPv4Address", "")?
+        e.want6 = i.str_or("IPv6Address", "")?
+        if parse_ip6(e.want6) is .Some(a) { e.want6 = show_ip6(a) }
+        if strings(i, "LinkLocalIPs")?.len() > 0 { fail fault(501, "capillary does not support LinkLocalIPs (--link-local-ip) yet") }
+    }
+    // Compose gives every service its name, also on the host's network, where names mean nothing.
+    if net.name == "host" { e.aliases = [] }
+    if !custom(net.name) && !(e.aliases.is_empty() && e.links.is_empty() && e.want.is_empty() && e.want6.is_empty()) { fail fault(400, "aliases, links and fixed addresses need a network made with network create, not ${net.name}") }
+    if !e.want.is_empty() && !fits(e.want, net.subnet)? { fail fault(400, "address ${e.want} is not in subnet ${net.subnet} of network ${net.name}") }
+    if !e.want6.is_empty() {
+        if net.subnet6.is_empty() { fail fault(400, "network ${net.name} has no IPv6: make it with --ipv6 to use address ${e.want6}") }
+        if !fits6(e.want6, net.subnet6)? { fail fault(400, "address ${e.want6} is not in subnet ${net.subnet6} of network ${net.name}") }
+    }
+    e
+}
+
+/// The networks a new container asks for. Sets `s.net` to `container:ID` if it shares another one's.
+pub fn wanted_nets(mut s: Spec, c: std.json.Cursor) -> Vec<Endpoint> needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let out: Vec<Endpoint> = []
+    let mac = hardware(c.str_or("MacAddress", "")?)?
+    if c.opt_field("NetworkingConfig")? is .Some(n) {
+        if n.opt_field("EndpointsConfig")? is .Some(found) {
+            let map = found
+            loop {
+                let .Some(f) = map.next_field()? else { break }
+                let key = f.key_str()?
+                // Clients repeat the mode here.
+                if key.starts_with("container:") { continue }
+                out.push(endpoint(find_net(key)?, .Some(f.value))?)
+            }
+        }
+    }
+    if s.net.starts_with("container:") {
+        let other = find(sub(s.net, 10, s.net.len()))?
+        if out.len() > 0 || s.publish.len() > 0 || s.dns.len() + s.dns_search.len() + s.dns_options.len() + s.hosts.len() > 0 { fail fault(400, "a container that uses the network of another one cannot have networks, published ports, DNS options or extra hosts of its own") }
+        if !c.str_or("Hostname", "")?.is_empty() || !s.domainname.is_empty() { fail fault(400, "a container that uses the network of another one cannot have a host name of its own") }
+        if !own_net(other) { fail fault(501, "capillary cannot share the network of ${other.name}, because it has none of its own") }
+        s.net = "container:${other.id}"
+        s.hostname = other.hostname.clone()
+        s.domainname = other.domainname.clone()
+        return []
+    }
+    let main = find_net(s.net)?
+    if !custom(main.name) { s.net = main.name.clone() }
+    let there = false
+    for e in out { if e.id == main.id { there = true } }
+    if !there { out.push(endpoint(main, .None)?) }
+    // Clients also give the links here, apart from the networks.
+    if c.opt_field("HostConfig")? is .Some(h) {
+        for l in strings(h, "Links")? {
+            if !custom(main.name) { fail fault(501, "capillary only supports links on a network made with network create") }
+            for i in 0..out.len() { if out[i].id == main.id && !out[i].links.contains(l) { out[i].links.push(l.clone()) } }
+        }
+    }
+    // Older clients give this for the whole container.
+    if !mac.is_empty() { for i in 0..out.len() { if out[i].id == main.id && out[i].mac.is_empty() { out[i].mac = mac.clone() } } }
+    if out.len() > 1 { for e in out { if e.net == "host" || e.net == "none" { fail fault(400, "a container on network ${e.net} cannot be on another one") } } }
+    out
+}
+
+/// False for a container that is only on internal networks.
+pub fn leads_out(s: Spec) -> bool needs { C, std.sys.Fs } {
+    for e in endpoints(s) { if (try find_net(e.id)) is .Ok(n) { if !n.internal { return true } } }
+    false
+}
+
+/// One network of a container, in the form `inspect` and `ps` use.
+fn endpoint_row(s: Spec, e: Endpoint) -> str needs { C, std.sys.Fs } {
+    let (ip, ip6) = address_on(s.id, e.id)
+    let net = find_net(e.id) ?? builtin(e.net)
+    let on = !ip.is_empty()
+    let fixed: Vec<str> = []
+    if !e.want.is_empty() { fixed.push("\"IPv4Address\":${q(e.want)}") }
+    if !e.want6.is_empty() { fixed.push("\"IPv6Address\":${q(e.want6)}") }
+    "${q(e.net)}:{\"IPAMConfig\":${if fixed.is_empty() { "null" } else { "{${std.text.join(fixed, ",")}}" }},\"Links\":${list(e.links)},\"Aliases\":${list(e.aliases)},\"MacAddress\":${q(if on { mac_on(e, ip) } else { e.mac.clone() })},\"NetworkID\":${q(e.id)},\"EndpointID\":${q(if on { endpoint_id(s, e.id) } else { "" })},\"Gateway\":${q(if on { net.gateway.clone() } else { "" })},\"IPAddress\":${q(ip)},\"IPPrefixLen\":${if on { length_of(net) } else { "0" }},\"IPv6Gateway\":${q(if ip6.is_empty() { "" } else { net.gateway6.clone() })},\"GlobalIPv6Address\":${q(ip6)},\"GlobalIPv6PrefixLen\":${if ip6.is_empty() { "0" } else { length6_of(net) }},\"DNSNames\":${list(names_of(s, e))}}"
+}
+
+fn endpoint_id(s: Spec, net: str) -> str { sub(sha("${s.id} ${net}"), 7, 71) }
+
+pub fn length_of(net: Net) -> str { after_slash(net.subnet) }
+pub fn length6_of(net: Net) -> str { after_slash(net.subnet6) }
+fn after_slash(subnet: str) -> str { let f = subnet.split("/"); if f.len() == 2 { f[1].clone() } else { "0" } }
+
+pub fn network_rows(s: Spec) -> str needs { C, std.sys.Fs } {
+    if s.net == "host" || s.net == "none" {
+        let n = builtin(s.net)
+        return "{${endpoint_row(s, Endpoint { net: n.name.clone(), id: n.id.clone(), aliases: [], links: [], want: "" })}}"
+    }
+    let out = [endpoint_row(s, e) for e in endpoints(s)]
+    "{${std.text.join(out, ",")}}"
+}
+
+fn describe_net(n: Net, containers: bool) -> str needs { C, std.sys.Fs } {
+    let inside: Vec<str> = []
+    if containers {
+        for s in all_specs() {
+            if pid_of(s.id) <= 0 { continue }
+            let (ip, ip6) = address_on(s.id, n.id)
+            if ip.is_empty() && !(s.net == n.name && !bridged(s)) { continue }
+            let mac = ""
+            for e in endpoints(s) { if e.id == n.id && !ip.is_empty() { mac = mac_on(e, ip) } }
+            inside.push("${q(s.id)}:{\"Name\":${q(s.name)},\"EndpointID\":${q(endpoint_id(s, n.id))},\"MacAddress\":${q(mac)},\"IPv4Address\":${q(if ip.is_empty() { "" } else { "${ip}/${length_of(n)}" })},\"IPv6Address\":${q(if ip6.is_empty() { "" } else { "${ip6}/${length6_of(n)}" })}}")
+        }
+    }
+    let range = if n.subnet.is_empty() { "" } else { "{\"Subnet\":${q(n.subnet)},\"Gateway\":${q(n.gateway)}}" }
+    if !n.subnet6.is_empty() { range.push(",{\"Subnet\":${q(n.subnet6)},\"Gateway\":${q(n.gateway6)}}") }
+    "{\"Name\":${q(n.name)},\"Id\":${q(n.id)},\"Created\":${q(rfc3339(n.created))},\"Scope\":\"local\",\"Driver\":${q(driver_of(n))},\"EnableIPv4\":true,\"EnableIPv6\":${!n.subnet6.is_empty()},\"IPAM\":{\"Driver\":\"default\",\"Options\":null,\"Config\":[${range}]},\"Internal\":${n.internal},\"Attachable\":${n.attachable},\"Ingress\":false,\"ConfigFrom\":{\"Network\":\"\"},\"ConfigOnly\":false,\"Containers\":{${std.text.join(inside, ",")}},\"Options\":{},\"Labels\":${n.labels}}"
+}
+
+fn driver_of(n: Net) -> str { if n.name == "none" { "null" } else if n.name == "host" { "host" } else { "bridge" } }
+
+/// The names of the containers on a network: the running ones, or with `all` also the others.
+fn members(n: Net, all: bool) -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in all_specs() {
+        if !all && pid_of(s.id) <= 0 { continue }
+        for e in endpoints(s) { if e.id == n.id { out.push(s.name.clone()) } }
+    }
+    out
+}
+
+fn net_wanted(n: Net, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    for f in want {
+        let hit = f.0 == "label"
+        for v in f.1 {
+            if f.0 == "name" { if name_matches(n.name, v) { hit = true }
+            } else if f.0 == "id" { if n.id.starts_with(v) { hit = true }
+            } else if f.0 == "driver" { if driver_of(n) == v { hit = true }
+            } else if f.0 == "scope" { if v == "local" { hit = true }
+            } else if f.0 == "type" { if v == (if custom(n.name) { "custom" } else { "builtin" }) { hit = true }
+            } else if f.0 == "dangling" { if (v == "true" || v == "1") == (custom(n.name) && members(n, true).is_empty()) { hit = true }
+            } else if f.0 == "label" { if !labelled(n.labels, v) { hit = false }
+            } else { fail fault(501, "capillary does not support the network filter ${f.0} yet") }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Closing the result, also when this process ends, gives the lock back.
+pub fn lock_nets() -> i32 needs { C } fails { Fault } {
+    let lock = must(try C.open(z("${ROOT}/net.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open network lock")?
+    let _ = must(try C.flock(lock, 2), "network lock")?
+    lock
+}
+
+fn make_net(c: std.json.Cursor) -> Net needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let name = c.str_or("Name", "")?
+    let ok = !name.is_empty() && !name.starts_with(".") && name.len() < 250
+    for b in std.bytes.of_str(name) { ok = ok && (std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) }
+    if !ok { fail fault(400, "invalid network name: ${name}") }
+    if name == "default" { fail fault(403, "the network name default is reserved") }
+    let driver = c.str_or("Driver", "")?
+    if driver == "host" || driver == "null" { fail fault(403, "only one instance of \"${driver}\" network is allowed") }
+    if !driver.is_empty() && driver != "bridge" { fail fault(501, "capillary only supports the bridge network driver, not ${driver}") }
+    for k in ["Ingress", "ConfigOnly"] { if c.bool_or(k, false)? { fail fault(501, "capillary does not support the network option ${k} yet") } }
+    if !c.bool_or("EnableIPv4", true)? { fail fault(501, "capillary does not support networks without IPv4") }
+    let scope = c.str_or("Scope", "")?
+    if !scope.is_empty() && scope != "local" { fail fault(501, "capillary does not support the network scope ${scope}") }
+    if c.opt_field("ConfigFrom")? is .Some(f) { if !f.str_or("Network", "")?.is_empty() { fail fault(501, "capillary does not support the network option ConfigFrom yet") } }
+    for k in keys(c, "Options")? { fail fault(501, "capillary does not support the network option ${k} yet") }
+    let six = c.bool_or("EnableIPv6", false)?
+    if six && !has_ipv6() { fail fault(400, "IPv6 is turned off on this computer, so it cannot have a network with IPv6") }
+    let subnet = ""
+    let gateway = ""
+    let subnet6 = ""
+    let gateway6 = ""
+    if c.opt_field("IPAM")? is .Some(i) {
+        let d = i.str_or("Driver", "")?
+        if !d.is_empty() && d != "default" { fail fault(501, "capillary does not support the IPAM driver ${d}") }
+        for k in keys(i, "Options")? { fail fault(501, "capillary does not support the IPAM option ${k} yet") }
+        if i.opt_field("Config")? is .Some(found) {
+            let all = found
+            loop {
+                let .Some(one) = all.next_elem()? else { break }
+                if !one.str_or("IPRange", "")?.is_empty() { fail fault(501, "capillary does not support the IPAM option IPRange yet") }
+                if keys(one, "AuxiliaryAddresses")?.len() > 0 { fail fault(501, "capillary does not support the IPAM option AuxiliaryAddresses yet") }
+                let range = one.str_or("Subnet", "")?
+                let way = one.str_or("Gateway", "")?
+                if range.is_empty() && way.is_empty() { continue }
+                if range.is_empty() { fail fault(400, "a gateway needs a subnet") }
+                if !(if range.contains(":") { subnet6.clone() } else { subnet.clone() }).is_empty() { fail fault(501, "capillary only supports one subnet of each kind for a network") }
+                if range.contains(":") { subnet6 = range; gateway6 = way } else { subnet = range; gateway = way }
+            }
+        }
+    }
+    if !six && !subnet6.is_empty() { fail fault(400, "subnet ${subnet6} needs a network with IPv6: add --ipv6, or enable_ipv6 in a Compose file") }
+    let labels = match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }
+    if labels == "null" { labels = "{}" }
+
+    let lock = lock_nets()?
+    defer { let _ = C.close(lock) }
+    for n in all_nets() { if n.name == name { fail fault(409, "network with name ${name} already exists") } }
+    subnet = choose(subnet)?
+    let (base, _) = range_of(subnet)?
+    if gateway.is_empty() { gateway = show_ip(base + 1) }
+    if !fits(gateway, subnet)? { fail fault(400, "gateway ${gateway} is not in subnet ${subnet}") }
+    let id = new_id()?
+    if six {
+        subnet6 = choose6(subnet6, id)?
+        let (first, len) = range6_of(subnet6)?
+        subnet6 = "${show_ip6(first)}/${len}"
+        gateway6 = if gateway6.is_empty() { show_ip6(Ip6 { net: first.net, host: first.host + 1 }) } else if parse_ip6(gateway6) is .Some(a) { show_ip6(a) } else { gateway6 }
+        if !fits6(gateway6, subnet6)? { fail fault(400, "gateway ${gateway6} is not in subnet ${subnet6}") }
+    }
+    let n = Net { name, id, created: C.time(0), labels, subnet, gateway, internal: c.bool_or("Internal", false)?, attachable: c.bool_or("Attachable", false)?, subnet6, gateway6 }
+    spit(net_path(n.name), std.json.encode<Net>(n))?
+    if (try setup_nets()) is .Err(e) {
+        let _ = (try C.unlink(z(net_path(n.name)))).ok()
+        let _ = (try setup_nets()).ok()
+        fail fault(e.status, e.msg)
+    }
+    emit("network", "create", n.id, [("name", n.name.clone()), ("type", "bridge")])
+    n
+}
+
+/// Deletes a network. The next setup, under the same lock, removes its bridge and rules.
+fn drop_net(n: Net) needs { C, std.sys.Fs } {
+    let _ = (try C.unlink(z(net_path(n.name)))).ok()
+    emit("network", "destroy", n.id, [("name", n.name.clone()), ("type", "bridge")])
+}
+
+/// Puts a container on one more network, now if it runs and otherwise when it starts.
+fn join(s: Spec, net: Net, c: Option<std.json.Cursor>) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let e = endpoint(net, c)?
+    if !bridged(s) || !bridged_net(net) { fail fault(400, "container ${s.name} uses network ${s.net}, so it cannot be connected to ${net.name}") }
+    let all = endpoints(s)
+    for o in all { if o.id == net.id { fail fault(403, "container ${s.name} is already on network ${net.name}") } }
+    all.push(e.clone())
+    if pid_of(s.id) > 0 {
+        if (try connect(s, [e.clone()], pid_of(s.id), false)) is .Err(why) {
+            let _ = (try disconnect(s, e, pid_of(s.id))).ok()
+            fail fault(why.status, why.msg)
+        }
+    }
+    spit("${cdir(s.id)}/nets.json", std.json.encode<Vec<Endpoint>>(all))?
+    if pid_of(s.id) > 0 { refresh(s) }
+}
+
+fn bridged_net(n: Net) -> bool { n.name != "host" && n.name != "none" }
+
+fn leave(s: Spec, key: str) needs { C, std.sys.Fs } fails { Fault } {
+    // The network itself may be gone already.
+    let left: Vec<Endpoint> = []
+    let gone: Vec<Endpoint> = []
+    let id = match (try find_net(key)) { .Ok(n) => n.id.clone(), .Err(_) => key.clone() }
+    for e in endpoints(s) { if e.id == id || e.net == key { gone.push(e.clone()) } else { left.push(e.clone()) } }
+    if gone.is_empty() { fail fault(403, "container ${s.name} is not on network ${key}") }
+    spit("${cdir(s.id)}/nets.json", std.json.encode<Vec<Endpoint>>(left))?
+    if pid_of(s.id) > 0 {
+        disconnect(s, gone[0], pid_of(s.id))?
+        refresh(s)
+    }
+}
+
+pub fn network_call(conn: i32, r: Req, name: str, what: str) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    let json = "application/json"
+    if r.method == "GET" && name.is_empty() {
+        let want = filters(r)?
+        let out: Vec<str> = []
+        for n in all_nets() { if net_wanted(n, want)? { out.push(describe_net(n, false)) } }
+        send(conn, 200, json, "[${std.text.join(out, ",")}]")?
+    } else if r.method == "GET" && what.is_empty() {
+        send(conn, 200, json, describe_net(find_net(name)?, true))?
+    } else if r.method == "POST" && name == "create" && what.is_empty() {
+        let n = make_net(std.json.Cursor.new(r.body.view_of()))?
+        send(conn, 201, json, "{\"Id\":${q(n.id)},\"Warning\":\"\"}")?
+    } else if r.method == "POST" && name == "prune" && what.is_empty() {
+        let want = filters(r)?
+        let _ = spared(want, 0, "{}")?
+        let lock = lock_nets()?
+        defer { let _ = C.close(lock) }
+        let gone: Vec<str> = []
+        for n in all_nets() {
+            if !custom(n.name) || !spared(want, n.created, n.labels)? || members(n, true).len() > 0 { continue }
+            drop_net(n)
+            gone.push(n.name.clone())
+        }
+        if gone.len() > 0 { setup_nets()? }
+        pruned("network", 0)
+        send(conn, 200, json, "{\"NetworksDeleted\":${list(gone)}}")?
+    } else if r.method == "DELETE" && what.is_empty() {
+        let lock = lock_nets()?
+        defer { let _ = C.close(lock) }
+        let n = find_net(name)?
+        if !custom(n.name) { fail fault(403, "${n.name} is a pre-defined network and cannot be removed") }
+        let by = members(n, false)
+        if by.len() > 0 { fail fault(403, "network ${n.name} is in use by ${std.text.join(by, ", ")}") }
+        drop_net(n)
+        setup_nets()?
+        send(conn, 204, json, "")?
+    } else if r.method == "POST" && (what == "connect" || what == "disconnect") {
+        let c = std.json.Cursor.new(r.body.view_of())
+        let s = find(c.str_or("Container", "")?)?
+        // So that it does not start or stop being removed in the middle of this.
+        let lock = lock_container(s)?
+        defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
+        if what == "connect" { join(s, find_net(name)?, c.opt_field("EndpointConfig")?)? } else { leave(s, name)? }
+        send(conn, 200, json, "")?
+    } else { fail fault(501, "capillary does not support this network call yet") }
+}

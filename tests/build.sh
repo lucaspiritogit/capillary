@@ -1,0 +1,228 @@
+#!/bin/bash
+# Checks builds: Capillary's own builder against BuildKit, BuildKit through buildx and Compose, and its idle stop. Needs root, the
+# Docker CLI with the buildx and Compose plugins, internet, and a running capillary daemon. Takes about a minute, and two the first
+# time, because it downloads BuildKit (114 MB) and removes it again if it was not there.
+# `plain` comes first, because it checks that no BuildKit was needed. Then `same`, `kit` and `wire` run at the same time, and at the
+# end `idle`. Name some to run only those: tests/build.sh plain same
+cd "$(dirname "$0")/.." || exit 1
+export DOCKER_HOST=unix:///run/capillary.sock
+unset DOCKER_BUILDKIT BUILDX_BUILDER
+IMG=${IMG:-mirror.gcr.io/library/alpine:3.20}; NODE=${NODE:-mirror.gcr.io/library/node:22-alpine}
+docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
+docker buildx version >/dev/null 2>&1 || { echo "these checks need the buildx plugin"; exit 1; }
+SLOW=${SLOW:-1}; ROOT=/var/lib/capillary; CAP=$PWD/cap-docker; BOX=buildx_buildkit_capillary
+pass=0; fail=0
+all=$(mktemp -d); export BUILDX_CONFIG=$all/buildx # so that the user's own list of builders stays as it is
+t() { timeout -k 1 $((60*SLOW)) "$@"; }
+run() { t docker run --rm --network none "$@"; }
+check() { # name, wanted, got
+  if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
+own() { t "$CAP" build "$@" 2>&1; }
+# The first build with BuildKit also downloads it, and its images.
+kit() { DOCKER_BUILDKIT=1 timeout -k 1 $((240*SLOW)) "$CAP" build --progress plain "$@" 2>&1; }
+file() { printf "FROM $IMG\n$1\n" >"$d/Dockerfile"; }
+had_box=$(docker ps -aq --no-trunc -f "name=^$BOX\$"); had_image=$(docker images -q moby/buildkit | head -1)
+traces() { echo "$(docker ps -aq -f name=buildx_buildkit_ | wc -l) $(docker images -q moby/buildkit | wc -l) $(docker volume ls -q -f name=buildx_buildkit_ | wc -l)"; }
+
+context() { # files for the builds in tests/build
+  mkdir -p src/sub/deep src/logs pk/etc empty; echo a >src/a.txt; echo b >src/b.md; echo c >src/sub/c.txt; echo d >src/sub/deep/d.md; echo l >src/logs/l.log; echo r >root.txt; echo s >root.md
+  chmod 750 src/sub; chmod 700 src/sub/deep; ln -s a.txt src/link; echo conf >pk/etc/conf; echo x >pk/run.sh; chmod 755 pk/run.sh; ln -s run.sh pk/ln
+  tar -C pk --owner=7 --group=8 --mtime=@1000000000 -cf t.tar .; gzip -nkf t.tar; mv t.tar.gz t.tgz; zstd -qf t.tar -o t.tar.zst 2>/dev/null || cp t.tar t.tar.zst; cp t.tgz noext
+  echo plain | gzip -n >data.gz; printf 'not a tar' >fake.tar
+}
+# Runs in an image, and lists what is in it, without what every container gets.
+LIST='cd / && find . -xdev \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./lib -o -path ./etc/hosts -o -path ./etc/hostname -o -path ./etc/resolv.conf \) -prune -o -print |
+  grep -v "^./\(bin\|sbin\|usr/\(bin\|sbin\|lib\|share\)\|lib\|media\|srv\|home\|opt\|mnt\)/" | sort | while read -r f; do
+  if [ -L "$f" ]; then stat -c "%N %u:%g" "$f"; elif [ -f "$f" ]; then echo "$(stat -c "%n %A %u:%g" "$f") $(md5sum <"$f" | cut -c1-8)"; else stat -c "%n %A %u:%g" "$f"; fi; done'
+
+plain() { # what the own builder refuses, and that nothing of BuildKit appears without a build that needs it
+local before; before=$(traces)
+echo x >"$d/f"; tar -cJf "$d/x.tar.xz" -C "$d" f; ln -s /etc "$d/out"; ln -s /etc/passwd "$d/pw"
+no() { file "$2"; check "refused: $1" "1 1" "$(own "${@:3}" "$d" | awk '/capillary does not support/ {a++} /DOCKER_BUILDKIT=1 in front/ {b++} END {print a+0, b+0}')"; }
+no "a secret" 'RUN --mount=type=secret,id=x true'
+no "SSH" 'RUN --mount=type=ssh true'
+no "RUN --security" 'RUN --security=insecure true'
+no "a filled cache" 'RUN --mount=type=cache,target=/x,from=busybox true'
+no "xz archives" 'ADD x.tar.xz /x'
+no "Git repositories" 'ADD https://github.com/moby/moby.git /x'
+no "an address without https" 'ADD http://example.com/ /x'
+no "ONBUILD" 'ONBUILD RUN true'
+no "--cache-from" 'RUN true' --cache-from x
+sed -i '1i # syntax=example.com/other' "$d/Dockerfile"; check "refused: another syntax" "1" "$(own "$d" | grep -c 'DOCKER_BUILDKIT=1 in front')"
+file 'RUN --mount=type=what,target=/x true'; check "refused: unknown mount" "1" "$(own "$d" | grep -c "unsupported mount type 'what'")"
+file 'ADD --checksum=sha256:0000000000000000000000000000000000000000000000000000000000000000 https://raw.githubusercontent.com/moby/moby/v28.0.0/LICENSE /x'
+check "refused: wrong checksum" "1 0" "$(own -t cap-build-bad "$d" | grep -c '^Error.*\|checksum.*') $(docker images -q cap-build-bad | wc -l)"
+file 'ADD https://127.0.0.1/x /x'; check "a failed download ends the build" "0" "$(own -t cap-build-bad "$d" >/dev/null; docker images -q cap-build-bad | wc -l)"
+file 'RUN --mount=type=bind,target=/ctx cat /ctx/pw /ctx/out/hostname | md5sum\nRUN --mount=type=bind,source=out,target=/o ls /o\nRUN echo reached'
+check "links in a mount cannot reach this computer" "0 0" "$(o=$(own --no-cache "$d"); echo "$o" | grep -c '^reached') $(echo "$o" | grep -c "$(cat /etc/passwd /etc/hostname | md5sum | cut -c1-32)")"
+file 'RUN --mount=type=bind,source=pw,target=/o cat /o\nRUN echo reached'; check "nor as the source of one" "0" "$(own --no-cache "$d" | grep -c '^reached\|^root:')"
+mkdir "$d/two"; echo there >"$d/two/f"; printf "FROM $IMG\nCOPY f /f\n" >"$d/apart.df"
+check "Dockerfile outside of the context" "there" "$(own -q -t cap-build-apart -f "$d/apart.df" "$d/two" >/dev/null; run cap-build-apart cat /f)"
+# Caches of the own builder
+file "RUN --mount=type=cache,id=capbuild$$,target=/c echo \$RANDOM\$RANDOM >>/c/n; wc -l </c/n"
+one() { own --no-cache "$d" | grep -xE '[0-9]+'; }
+check "a cache stays"         "1 2"      "$(one) $(one)"
+check "unused step is reused" "1"        "$(own "$d" >/dev/null; own "$d" | grep -c 'Using cache')"
+check "caches in system df"   "1"        "$(docker system df -v 2>/dev/null | grep -c 'exec.cachemount' | awk '{print ($1 > 0)}')"
+"$CAP" builder prune -af --filter until=1h >/dev/null 2>&1; check "prune by age keeps it" "4" "$(one)"
+"$CAP" builder prune -af >/dev/null 2>&1; check "prune removes it" "1" "$(one)"
+file 'RUN --mount=type=cache,target=/c,sharing=locked if mkdir /c/lock; then sleep .4; rmdir /c/lock; else echo clash; fi'
+check "locked caches take turns" "0" "$( (own --no-cache "$d" & own --no-cache "$d" & own --no-cache "$d" & wait) | grep -c '^clash')"
+"$CAP" buildx ls >/dev/null 2>&1; docker buildx ls >/dev/null 2>&1; docker system df >/dev/null
+check "no BuildKit without need" "$before" "$(traces)"
+docker rmi cap-build-apart >/dev/null 2>&1
+}
+
+same() { # each file in tests/build, by both builders
+one() { local c=$1 w=$2
+  sed "s,BASE,$IMG," "tests/build/$c.df" >"$d/$c.$w"
+  "$w" -t "cap-build-$c-$w" -f "$d/$c.$w" "$d/ctx" >"$d/$c.$w.log" || { tail -5 "$d/$c.$w.log" >"$d/$c.$w.txt"; return; }
+  run "cap-build-$c-$w" sh -c "$LIST" >"$d/$c.$w.txt" 2>&1; docker rmi "cap-build-$c-$w" >/dev/null; }
+mkdir "$d/ctx"; (cd "$d/ctx" && context)
+for c in heredoc copy add mounts stage; do one $c own & done; wait
+for c in heredoc copy add mounts stage; do one $c kit & done; wait
+for c in heredoc copy add mounts stage; do check "same result as BuildKit: $c" "yes" "$([ "$(wc -l <"$d/$c.own.txt")" -gt 50 ] && diff "$d/$c.kit.txt" "$d/$c.own.txt" >"$d/diff" && echo yes || head -12 "$d/diff" "$d/$c.own.txt")"; done
+}
+
+kit_() { # what a project of today needs, through buildx and Compose
+printf 'very-secret-%s' $$ >"$d/token"; mkdir "$d/app" "$d/inline"
+cat >"$d/app/package.json" <<'P'
+{"name": "app", "version": "1.0.0", "dependencies": {"is-odd": "3.0.1"}, "scripts": {"build": "mkdir -p dist && cp main.js dist/ && cp -r node_modules dist/"}}
+P
+echo 'console.log("odd", require("is-odd")(7), require("fs").readFileSync("/size", "utf8").trim())' >"$d/app/main.js"
+cat >"$d/app/Dockerfile" <<P
+# syntax=docker/dockerfile:1
+FROM $NODE AS deps
+WORKDIR /app
+COPY package.json .
+RUN --mount=type=cache,target=/root/.npm npm install --no-audit --no-fund
+FROM deps AS build
+COPY . .
+RUN npm run build
+FROM $NODE
+COPY --from=build /app/dist /app
+RUN --mount=type=secret,id=token <<EOF
+wc -c </run/secrets/token >/size
+echo heredoc >/doc
+EOF
+CMD ["node", "/app/main.js"]
+P
+kit -t cap-build-node --secret id=token,src="$d/token" "$d/app" >"$d/log"; check "a Node project builds with BuildKit" "0" $?
+[ -s "$d/log" ] && tail -3 "$d/log" | grep -i error
+check "and runs"              "odd true $(wc -c <"$d/token") heredoc" "$(run cap-build-node) $(run cap-build-node cat /doc)"
+docker save cap-build-node -o "$d/image.tar"; mkdir "$d/image"; tar -xf "$d/image.tar" -C "$d/image"
+hits() { LC_ALL=C grep -aoF "$1" | wc -l; }
+unpacked() { find "$d/image" -type f | while read -r f; do gzip -dcq "$f" 2>/dev/null || cat "$f"; done; } # a layer may be packed
+check "the secret is not in the image" "0 0 yes" "$(docker history --no-trunc cap-build-node | hits very-secret) $(unpacked | hits "$(cat "$d/token")") $([ "$(unpacked | hits is-odd)" -gt 0 ] && echo yes)"
+check "a second build is reused" "yes" "$([ "$(kit -t cap-build-node --secret id=token,src="$d/token" "$d/app" | grep -c CACHED)" -ge 8 ] && echo yes)"
+file 'RUN --mount=type=secret,id=token wc -c </run/secrets/token'
+check "cap-docker sees that --secret needs BuildKit" "$(wc -c <"$d/token")" "$(t "$CAP" build --progress plain --no-cache --secret id=token,src="$d/token" "$d" 2>&1 | awk '$3 ~ /^[0-9]+$/ && NF == 3 {print $3}')"
+check "BuildKit's container"  "true $BOX" "$(docker inspect -f '{{.State.Running}} {{slice .Name 1}}' $BOX)"
+cp "$d/token" "$d/inline/"
+cat >"$d/inline/compose.yaml" <<P
+name: capbuild
+services:
+  app:
+    image: cap-build-inline
+    network_mode: none
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM $IMG
+        RUN --mount=type=cache,target=/c --mount=type=secret,id=token <<EOF
+        wc -c </run/secrets/token >/size
+        EOF
+        CMD ["cat", "/size"]
+      secrets: [token]
+secrets: {token: {file: ./token}}
+P
+printf "FROM $IMG\nCMD echo wrong\n" >"$d/inline/Dockerfile"
+check "Compose with dockerfile_inline" "$(wc -c <"$d/token")" "$(cd "$d/inline" && DOCKER_BUILDKIT=1 t "$CAP" compose build >"$d/log" 2>&1 || tail -5 "$d/log"; DOCKER_BUILDKIT=1 t "$CAP" compose run --rm -T app 2>/dev/null)"
+(cd "$d/inline" && "$CAP" compose down >/dev/null 2>&1)
+# A context with a builder of its name, as the Mac app makes them: `docker build` alone then keeps the image.
+file 'RUN echo plain >/p'
+( export DOCKER_CONFIG=$d/config; mkdir -p "$DOCKER_CONFIG/cli-plugins"
+  for p in ~/.docker/cli-plugins /usr/local/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins /usr/lib/docker/cli-plugins; do [ -d $p ] && cp -sn $p/* "$DOCKER_CONFIG/cli-plugins/" 2>/dev/null; done
+  unset DOCKER_HOST
+  docker buildx create --name capillary --node capillary --driver docker-container --driver-opt default-load=true unix:///run/capillary.sock
+  docker context create capillary --docker host=unix:///run/capillary.sock; docker context use capillary
+  t docker build -t cap-build-context "$d" ) >"$d/log" 2>&1
+check "plain docker with the context" "plain" "$(run cap-build-context cat /p)"
+docker rmi cap-build-node cap-build-inline cap-build-context >/dev/null 2>&1
+}
+
+wire() { # how requests are read, and programs whose client leaves
+python3 -I - "$d" "$IMG" <<'P' >"$d/wire"
+import io, json, re, socket, sys, tarfile, time
+def dial():
+    s = socket.socket(socket.AF_UNIX); s.settimeout(30); s.connect("/run/capillary.sock"); return s
+def ask(s, method, path, body=b"", chunks=None, extra=""):
+    head = f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{extra}"
+    if chunks is None: s.sendall(f"{head}Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    else:
+        s.sendall(f"{head}Transfer-Encoding: chunked\r\n\r\n".encode())
+        for c in chunks: s.sendall(b"%x\r\n%s\r\n" % (len(c), c))
+        s.sendall(b"0\r\n\r\n")
+    got = b""
+    while b"\r\n\r\n" not in got:
+        x = s.recv(1)
+        if not x: return 0, b""
+        got += x
+    if b" 204 " in got.split(b"\r\n")[0] or b" 101 " in got.split(b"\r\n")[0]: return int(got.split()[1]), b""
+    n = re.search(rb"content-length: (\d+)", got, re.I); out = b""
+    while n and len(out) < int(n[1]): out += s.recv(65536)
+    return int(got.split()[1]), out
+s = dial()
+code, out = ask(s, "POST", "/v1.44/containers/create?name=capbuild_buildx_build", json.dumps({"Image": sys.argv[2], "Cmd": ["sleep", "100"], "HostConfig": {"NetworkMode": "none"}}).encode())
+print("create", code)
+b = io.BytesIO(); a = tarfile.open(fileobj=b, mode="w"); i = tarfile.TarInfo("f"); i.size = 3; a.addfile(i, io.BytesIO(b"abc")); a.close()
+raw = b.getvalue()
+print("upload", ask(s, "PUT", "/v1.44/containers/capbuild_buildx_build/archive?path=/", chunks=[raw[:700], raw[700:]], extra="")[0])
+print("start on the same connection", ask(s, "POST", "/v1.44/containers/capbuild_buildx_build/start")[0])
+code, out = ask(dial(), "POST", "/v1.44/containers/capbuild_buildx_build/exec", json.dumps({"AttachStdin": True, "AttachStdout": True, "Cmd": ["sh", "-c", "yes | head -c 9000000; cat; echo end >/ended"]}).encode())
+print("exec", code); e = json.loads(out)["Id"]
+s = dial(); ask(s, "POST", f"/v1.44/exec/{e}/start", b'{"Detach":false,"Tty":false}', extra="Connection: Upgrade\r\nUpgrade: tcp\r\n"); s.recv(1000); s.close()
+for _ in range(100):
+    on = json.loads(ask(dial(), "GET", f"/v1.44/exec/{e}/json")[1])["Running"]
+    if not on: break
+    time.sleep(.1)
+print("still running", on)
+P
+t docker exec capbuild_buildx_build cat /ended /f >>"$d/wire"
+check "names with build, uploads, and a client that leaves" "create 201 upload 200 start on the same connection 204 exec 201 still running False end abc" "$(xargs <"$d/wire")"
+docker rm -f capbuild_buildx_build >/dev/null
+}
+
+idle() { # BuildKit stops after some minutes without a build, and the next build starts it
+local id due; file 'RUN echo first >/f'
+kit "$d" >/dev/null; id=$(docker inspect -f '{{.Id}}' $BOX); due=$ROOT/due/sleep-$id
+state() { docker inspect -f '{{.State.Status}}' $BOX; }
+left() { echo $(( ($(cat "$due") - $(awk '{printf "%d", $1 * 1000}' /proc/uptime)) / 60000 )); }
+hurry() { echo 1 >"$due.x"; mv "$due.x" "$due"; } # as if the time were over
+check "BuildKit has minutes left" "4" "$(left)"
+file 'RUN sleep 3; echo slow'; kit --no-cache "$d" >"$d/log" & sleep 1.5; hurry; sleep .5
+check "a long build goes on"  "running"  "$(state)"
+wait $!; check "and ends well" "1" "$(grep -c '^#[0-9]* [0-9.]* slow' "$d/log")"
+hurry; for _ in $(seq $((150*SLOW))); do [ "$(state)" == exited ] && break; sleep .1; done
+check "BuildKit stops when idle" "exited 1" "$(state) $(docker volume ls -q -f name=${BOX}_state | wc -l)"
+file 'RUN echo first >/f'
+check "the next build starts it, with its cache" "running 1" "$(o=$(kit "$d"); echo "$(state) $(echo "$o" | grep -c CACHED)")"
+}
+
+part() { d=$all/$1; mkdir "$d"; shift; "$@"; echo "$pass $fail" >"$d/count"; }
+want=("$@"); [ $# == 0 ] && want=(plain same kit wire idle)
+has() { [[ " ${want[*]} " == *" $1 "* ]]; }
+[ -z "$had_box" ] || echo "note: BuildKit is here already, and stays"
+has plain && (part plain plain)
+has same && (part same same) >"$all/same.out" &
+has kit && (part kit kit_) >"$all/kit.out" &
+has wire && (part wire wire) >"$all/wire.out" &
+wait; cat "$all"/{same,kit,wire}.out 2>/dev/null
+has idle && (part idle idle)
+if [ -z "$had_box" ]; then docker buildx rm cap-docker >/dev/null 2>&1; docker rm -f $BOX >/dev/null 2>&1; docker volume rm ${BOX}_state >/dev/null 2>&1; fi
+docker images --format '{{.Repository}}' 'cap-build-*' | sort -u | xargs -r docker rmi >/dev/null 2>&1 # of a part that broke off
+[ -z "$had_image" ] && docker rmi moby/buildkit:buildx-stable-1 >/dev/null 2>&1
+read -r pass fail < <(cat "$all"/*/count | awk '{p += $1; f += $2} END {print p+0, f+0}')
+echo; echo "$pass passed, $fail failed"
+[ -n "$KEEP" ] && echo "$all" || rm -rf "$all"
+[ "$fail" == 0 ]

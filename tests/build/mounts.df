@@ -1,0 +1,18 @@
+FROM BASE AS one
+RUN mkdir /out && echo built >/out/bin
+FROM BASE
+WORKDIR /w
+RUN --mount=type=cache,target=/c1 --mount=type=cache,id=x,target=/new/deep/c2,uid=5,gid=6,mode=700 echo k >/c1/k; stat -c '%a %u %g' /c1 /new/deep/c2 >/s1
+RUN --mount=type=cache,target=/c1 cat /c1/k >/s2
+RUN --mount=type=cache,target=/new/other,id=x,uid=5,gid=6,mode=700,ro touch /new/other/f 2>/dev/null || echo ro >/s3
+RUN --mount=type=bind,target=. ls >/s4; touch f 2>/dev/null || echo ro >>/s4
+RUN --mount=type=bind,source=src/a.txt,target=a.txt cat a.txt >/s5
+RUN --mount=target=.,rw touch made && ls >/s6
+RUN --mount=type=bind,from=one,source=/out,target=/from cat /from/bin >/s7
+RUN --mount=type=bind,from=one,source=/out/bin,target=/usr/bin/tool,rw echo changed >/usr/bin/tool; cat /usr/bin/tool >/s8
+RUN --mount=type=tmpfs,target=/tm,size=5m df -k /tm | awk 'NR>1 {print $2}' >/s9; echo gone >/tm/x
+RUN --mount=type=cache,target=/etc/kept,sharing=locked --mount=type=cache,target=/etc/kept2,sharing=locked,id=/etc/kept true
+RUN --network=none ip -o link | wc -l >/s10
+RUN --mount=type=cache,target=/var/run/linked/x true
+RUN --mount=type=bind,source=root.txt,dst=/etc/issue cat /etc/issue >/s11
+RUN --mount=type=cache,target=/c3,id=$HOSTNAME-$PATH true

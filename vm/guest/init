@@ -5,12 +5,13 @@ data=/var/lib/capillary
 /bin/busybox --install -s
 mount -t devtmpfs dev /dev
 exec </dev/hvc0 >/dev/hvc0 2>&1
-mkdir -p /proc /sys /run /tmp /dev/pts $data
+mkdir -p /proc /sys /run /dev/pts /Users $data
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t cgroup2 cgroup /sys/fs/cgroup
 mount -t devpts devpts /dev/pts
 mount -t tmpfs run /run
+: >/run/on-mac # Tells the engine to refuse folders that are not the Mac's.
 dmesg -n 1
 
 off() {
@@ -23,33 +24,67 @@ off() {
 while read -r m; do insmod "/modules/$m" || echo "capillary guest: could not load $m"; done </modules/order
 rm -r /modules
 
+# The VM can end at any moment, together with its program on the Mac. So changes reach the disk
+# within about two seconds. The engine itself waits for the disk before it names a new layer.
+opts=discard,commit=1
+echo 100 >/proc/sys/vm/dirty_expire_centisecs
+echo 100 >/proc/sys/vm/dirty_writeback_centisecs
+
+# While the Mac has some of the memory, the kernel would refuse a program that asks for more than the rest at once, although all of
+# it comes back when it is used.
+echo 1 >/proc/sys/vm/overcommit_memory
+
 # Only a disk that starts with zeros is new. Anything else that does not mount is left alone.
-if ! mount -t ext4 -o discard /dev/vda $data 2>/dev/null; then
+if ! mount -t ext4 -o $opts /dev/vda $data 2>/dev/null; then
     cmp -s -n 1048576 /dev/vda /dev/zero || off "the disk is not blank and could not be mounted as ext4. It was not changed."
-    mke2fs -q -t ext4 -m 0 /dev/vda && mount -t ext4 -o discard /dev/vda $data || off "could not format the disk"
+    mke2fs -q -t ext4 -m 0 /dev/vda && mount -t ext4 -o $opts /dev/vda $data || off "could not format the disk"
 fi
 
-mkdir -p /Users
-mount -t virtiofs users /Users 2>/dev/null
+# The disk may be larger than at the last start.
+guest grow $data || echo "capillary guest: could not use all of the disk"
+
+mount -t virtiofs users /Users || off "could not mount /Users"
+# With this, the kernel hands programs for Intel processors to Apple's Rosetta. F opens it now, because containers do not have the
+# file. The mask lets through both kinds of programs, with a fixed address and without. An emulator can also be added later.
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+mkdir /run/rosetta
+if mount -t virtiofs rosetta /run/rosetta 2>/dev/null; then
+    echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/run/rosetta/rosetta:OCF' \
+        >/proc/sys/fs/binfmt_misc/register || echo "capillary guest: could not register Rosetta"
+fi
 hostname capillary
 ip link set lo up
+# Containers and the Mac reach everything here in other ways. Whoever else is on the VM's network gets no answer.
+for t in iptables ip6tables; do
+    $t -A INPUT -i eth0 -m conntrack --ctstate NEW -j DROP || echo "capillary guest: could not close eth0 with $t"
+done
 ip link set eth0 up
-udhcpc -b -S -i eth0 >/dev/null
+udhcpc -b -S -p /run/udhcpc.pid -i eth0 >/dev/null
 
-# The clock is right at boot, but stands still while the Mac sleeps.
+# The engine makes folders that -v names and that do not exist. Here they would be in memory and not on
+# the Mac, so it must not be able to: the container then fails to start.
+mount -o remount,ro / || off "could not protect the root folder"
+
+# The clock is right at boot, but stands still while the Mac or this guest sleeps. The Mac says so when it wakes up. This only
+# helps if that gets lost.
 while sleep 60; do
     d=$(($(cat /sys/class/rtc/rtc0/since_epoch) - $(date +%s)))
     [ ${d#-} -gt 2 ] && hwclock -u -s
 done &
 
-capillary --dashboard off &
+open=
+for w in $(cat /proc/cmdline); do case $w in capillary.insecure=*) open="$open --insecure-registry ${w#*=}" ;; esac; done
+# In a group of its own, because `guest` limits it while the Mac has some of the memory.
+mkdir /sys/fs/cgroup/engine
+(echo 0 >/sys/fs/cgroup/engine/cgroup.procs; exec capillary --dashboard off $open) &
 engine=$!
 guest &
 trap : TERM INT
 wait -n
 kill -0 $engine 2>/dev/null || echo "capillary guest: the engine stopped"
 
-# Containers get five seconds to finish while the engine can still record how they ended.
+# Containers get five seconds to finish, and the engine starts none again while it can still record how they ended.
+: >/run/capillary.stopping
 for sig in TERM KILL; do
     for p in $data/pids/*; do kill -$sig "${p##*/}" 2>/dev/null; done
     n=0

@@ -1,18 +1,49 @@
 /// Talks to the Docker API over a Unix socket and reads its answers.
-/// Each request has its own connection, and the answer ends when Docker closes it.
+/// Each request has its own connection.
 namespace dashboard
 
-@std.Json(rename_all: "PascalCase") @derive(Copy, std.Json)
-pub struct Port { private_port: u16, public_port: u16 = 0 }
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Port { private_port: u16, public_port: u16 = 0, @std.Json(rename: "Type") kind: str = "tcp" }
 
 @std.Json(rename_all: "PascalCase") @derive(std.Json)
 pub struct Container {
     id: str, names: Vec<str>, image: str, state: str, status: str, created: i64, ports: Vec<Port>
+    labels: Option<Map<str, str>> = .None
+    mounts: Vec<Mount> = []
+    network_settings: Joined = Joined {}
     usage: Option<Usage> = .None
 }
 
 @std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Mount { @std.Json(rename: "Type") kind: str = "", name: str = "" }
+
+/// The networks a container is in, by name.
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Joined { networks: Map<str, Member> = Map.new() }
+
+@derive(std.Json)
+pub struct Member {}
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
 pub struct Image { id: str, repo_tags: Option<Vec<str>>, created: i64, size: u64 }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Volume { name: str, created_at: str = "" }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Volumes { volumes: Option<Vec<Volume>> = .None }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Range { subnet: str = "" }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Ranges { config: Option<Vec<Range>> = .None }
+
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Network { id: str, name: str, driver: str = "", @std.Json(rename: "IPAM") ranges: Ranges = Ranges {} }
+
+/// The containers of a Compose project by their place in the list, or those of none if `name` is empty.
+pub struct Group { name: str, all: Vec<u64> }
 
 /// One sample of a container. `tenths` is its CPU use since the one before, in tenths of a percent.
 @derive(Copy, std.Json)
@@ -34,6 +65,38 @@ struct HostConfig { port_bindings: Map<str, Vec<Binding>> }
 struct NewContainer {
     image: str, env: Vec<str>, host_config: HostConfig
     @std.Json(omit_empty: true) cmd: Vec<str>
+}
+
+/// The containers of each Compose project, by its name. Those without a project come first.
+pub fn groups(list: Vec<Container>) -> Vec<Group> {
+    let by: Map<str, Vec<u64>> = Map.new()
+    for i in 0..list.len() {
+        let of = project(list[i])
+        let all = by.lookup(of) ?? []
+        all.push(i)
+        by.insert(of, move all)
+    }
+    let names = by.keys()
+    names.sort()
+    let out: Vec<Group> = []
+    for n in names { out.push(Group { name: n.clone(), all: by.lookup(n) ?? [] }) }
+    out
+}
+
+pub fn project(c: Container) -> str {
+    if c.labels is .Some(l) { l.lookup("com.docker.compose.project") ?? "" } else { "" }
+}
+
+pub fn name_of(c: Container) -> str { if c.names.is_empty() { "" } else { c.names[0].replace("/", "") } }
+
+/// Whether a container has this volume.
+pub fn keeps(c: Container, volume: str) -> bool { c.mounts.any({ m => m.kind == "volume" && m.name == volume }) }
+
+/// The names of the containers for which `uses` is true, or a dash.
+pub fn users(list: Vec<Container>, uses: |Container| -> bool) -> str {
+    let out: Vec<str> = []
+    for c in list { if uses(c) { out.push(name_of(c)) } }
+    if out.is_empty() { "–" } else { std.text.join(out, ", ") }
 }
 
 /// Sends a request and returns the socket, which from then on never blocks.
@@ -73,15 +136,26 @@ pub fn status_of(head: str) -> u64 {
     if w.len() < 2 { 0 } else { std.num.parse_u64(w[1]) ?? 0 }
 }
 
-/// Docker's own words for a failed request.
+/// How long the body is, or None if it goes on until its last chunk or the end of the connection.
+pub fn length_of(head: str) -> Option<u64> {
+    if status_of(head) == 204 || status_of(head) == 304 { return .Some(0) }
+    for l in head.lines() {
+        if l.starts_with("Content-Length: ") { return (try std.num.parse_u64(l["Content-Length: ".len()..l.len()].trim())).ok() }
+    }
+    .None
+}
+
+/// The engine's own words for a failed request.
 pub fn failure(status: u64, body: str) -> str {
-    let f = std.json.decode<Failure>(body) ?? Failure { message: "Docker answered with status $status" }
+    let f = std.json.decode<Failure>(body) ?? Failure { message: "Capillary answered with status $status" }
     f.message.clone()
 }
 
 /// Moves the data of every complete chunk from `buf` to `out`: a length in hex, a line end, data, a line end.
-pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+/// True once the last chunk, which is empty, was there.
+pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
     let at: u64 = 0
+    let last = false
     let d = buf.view_of()
     loop {
         let eol = std.bytes.find(d, at, d.len(), "\r\n")
@@ -90,8 +164,10 @@ pub fn unchunk(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) {
         if n > d.len() || eol + 4 + n > d.len() { break }
         out.push_bytes(d[eol + 2..eol + 2 + n])
         at = eol + 4 + n
+        last = n == 0
     }
     buf.consume(at)
+    last
 }
 
 /// Moves the text of every complete frame from `buf` to `out`: 4 bytes of kind, 4 of length, then text.
@@ -141,9 +217,11 @@ pub fn usage(reply: [u8], before: Option<Usage>) -> Usage fails { std.json.Bad }
     let c = std.json.Cursor.new(reply)
     let m = c.field("memory_stats")?
     let used = m.field("usage")?.as_u64()?
+    // Capillary has already taken the cache off, and then sends no details.
+    let cache = if m.opt_field("stats")? is .Some(details) { details.u64_or("inactive_file", 0)? } else { 0 }
     let cpu = c.field("cpu_stats")?
     let now = Usage {
-        mem: used - std.num.min<u64>(m.field("stats")?.u64_or("inactive_file", 0)?, used)
+        mem: used - std.num.min<u64>(cache, used)
         cpu: cpu.field("cpu_usage")?.field("total_usage")?.as_u64()?
         system: cpu.field("system_cpu_usage")?.as_u64()?
         cpus: cpu.u64_or("online_cpus", 1)?
@@ -179,10 +257,11 @@ pub fn new_container(image: str, command: str, ports: str, env: str) -> str fail
         let pair = p.split(":")
         if pair.len() != 2 { fail std.Malformed { at: 0 } }
         let _ = std.num.parse_u16(pair[0])?
-        let _ = std.num.parse_u16(pair[1])?
-        let list = bindings.lookup("${pair[1]}/tcp") ?? []
+        let inside = if pair[1].ends_with("/tcp") || pair[1].ends_with("/udp") { pair[1].clone() } else { "${pair[1]}/tcp" }
+        let _ = std.num.parse_u16(inside.split("/")[0])?
+        let list = bindings.lookup(inside) ?? []
         list.push(Binding { host_port: pair[0].clone() })
-        bindings.insert("${pair[1]}/tcp", move list)
+        bindings.insert(inside, move list)
     }
     std.json.encode(NewContainer { image: image.clone(), env: words(env), cmd: words(command), host_config: HostConfig { port_bindings: move bindings } })
 }

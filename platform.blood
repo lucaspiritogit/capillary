@@ -1,0 +1,172 @@
+/// Images for another processor: names of platforms, and whether this computer can run them.
+/// A platform is written as `arm64` or `arm/v7`. There is no Linux in it, because nothing else runs here.
+namespace capillary
+
+/// The platform with this processor and variant, in one spelling for all that mean the same. Any 64-bit Arm is `arm64`, and any
+/// x86-64 is `amd64`. These texts can come from an image, and become part of a file name.
+pub fn platform_of(cpu: str, variant: str) -> str fails { Fault } {
+    let a = lower(cpu)
+    let v = lower(variant)
+    for b in std.bytes.of_str("${a}${v}") { if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45) { fail fault(400, "invalid platform: ${cpu}/${variant}") } }
+    if a.is_empty() { fail fault(400, "invalid platform: it names no processor") }
+    if a == "x86_64" || a == "x86-64" { return "amd64" }
+    if a == "aarch64" { return "arm64" }
+    if a == "i386" { return "386" }
+    if a == "armhf" { return "arm/v7" }
+    if a == "armel" { return "arm/v6" }
+    if a != "arm" { return a }
+    if v.is_empty() { "arm/v7" } else if v.starts_with("v") { "arm/${v}" } else { "arm/v${v}" }
+}
+
+/// Reads what a user gives as `--platform`, such as `linux/arm64/v8` or only `arm64`. Nothing at all stays an empty text.
+pub fn asked_platform(p: str) -> str fails { Fault } {
+    if p.is_empty() { return "" }
+    let f = p.split("/")
+    if f.len() > 1 || lower(p) == "linux" {
+        if lower(f[0]) == "arm" { return platform_of(f[0], f[1])? }
+        if lower(f[0]) != "linux" { fail fault(400, "capillary only runs Linux images, not ${p}") }
+        if f.len() == 1 { return arch() }
+        if f.len() > 3 { fail fault(400, "invalid platform: ${p}") }
+        return platform_of(f[1], if f.len() > 2 { f[2].clone() } else { "" })?
+    }
+    platform_of(p, "")?
+}
+
+/// The platform of an image. One for this computer's own has none written down.
+pub fn plat_of(plat: str) -> str { if plat.is_empty() { arch() } else { plat.clone() } }
+
+/// What to write down for a platform.
+pub fn noted(plat: str) -> str { if plat == arch() { "" } else { plat.clone() } }
+
+/// How well an image for one platform serves somebody who wants another: 0 is not at all. An older 32-bit Arm will do for a newer one.
+/// `variant` is what the image itself says, because not every x86-64 computer can run one for `v3`.
+pub fn fit(have: str, variant: str, want: str) -> u64 {
+    if have == want { return if want.starts_with("arm/") || " v1 v8 ".contains(" ${lower(variant)} ") || variant.is_empty() { 100 } else { 50 } }
+    if !want.starts_with("arm/v") || !have.starts_with("arm/v") { return 0 }
+    let a = std.num.parse_u64(sub(have, 5, have.len())) ?? 99
+    let b = std.num.parse_u64(sub(want, 5, want.len())) ?? 0
+    if a < b { a } else { 0 }
+}
+
+/// The two parts of a platform as JSON fields.
+pub fn plat_json(plat: str) -> str {
+    let f = plat_of(plat).split("/")
+    "\"architecture\":${q(f[0])},\"os\":\"linux\"${if f.len() > 1 { ",\"variant\":${q(f[1])}" } else { "" }}"
+}
+
+/// The first bytes of a program for a platform, or nothing if it is not known here.
+fn program_head(plat: str) -> Vec<u8> {
+    // The class (1 for 32 bits, 2 for 64), the byte order (1 for the low one first), and the number of the processor.
+    let known: Vec<(str, u8, u8, u8, u8)> = [
+        ("386", 1, 1, 3, 0), ("amd64", 2, 1, 62, 0), ("arm", 1, 1, 40, 0), ("arm64", 2, 1, 183, 0), ("riscv64", 2, 1, 243, 0),
+        ("ppc64le", 2, 1, 21, 0), ("s390x", 2, 2, 22, 0), ("mips64le", 2, 1, 8, 0), ("mips64", 2, 2, 8, 0), ("loong64", 2, 1, 2, 1),
+    ]
+    let out: Vec<u8> = []
+    for k in known {
+        if k.0 != plat.split("/")[0] { continue }
+        out.push_bytes(b"\x7fELF")
+        for b in [k.1, k.2, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { out.push_byte(b) }
+        // An ordinary program is of type 2.
+        if k.2 == 1 { for b in [2u8, 0u8, k.3, k.4] { out.push_byte(b) } } else { for b in [0u8, 2u8, k.4, k.3] { out.push_byte(b) } }
+        break
+    }
+    out
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let d = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < d.len() { out.push_byte((std.enc.hex_nibble(d[i]) ?? 0) * 16 + (std.enc.hex_nibble(d[i + 1]) ?? 0)); i = i + 2 }
+    out
+}
+
+/// True if the handler that this text from the kernel describes takes programs that begin with `head`.
+fn takes(handler: str, head: Vec<u8>) -> bool {
+    let magic: Vec<u8> = []
+    let mask: Vec<u8> = []
+    let at: u64 = 0
+    for l in handler.lines() {
+        if l.starts_with("magic ") { magic = unhex(sub(l, 6, l.len())) }
+        if l.starts_with("mask ") { mask = unhex(sub(l, 5, l.len())) }
+        if l.starts_with("offset ") { at = std.num.parse_u64(sub(l, 7, l.len())) ?? 0 }
+    }
+    if !handler.starts_with("enabled") || magic.is_empty() || head.is_empty() { return false }
+    for i in 0..magic.len() {
+        let b: u8 = if at + i < head.len() { head[at + i] } else { 0 }
+        if (b ^ magic[i]) & (if i < mask.len() { mask[i] } else { 255 }) != 0 { return false }
+    }
+    true
+}
+
+const BINFMT: str = "/proc/sys/fs/binfmt_misc"
+
+/// The programs that the kernel starts for files it cannot run itself, as it describes them.
+fn handlers() -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list(BINFMT)).ok() ?? [] { if e.name != "register" && e.name != "status" { if slurp("${BINFMT}/${e.name}") is .Some(t) { out.push(t.clone()) } } }
+    out
+}
+
+/// The handler for a platform, or an empty text. It can be there without this computer showing it: then a process looks that has
+/// a view of its own.
+fn handler_for(plat: str) -> str needs { C, std.sys.Fs } {
+    let head = program_head(plat)
+    if exists("${BINFMT}/status") {
+        // One that works in containers is the better one.
+        let any = ""
+        for h in handlers() { if takes(h, head) { any = h.clone(); if fixed(h) { break } } }
+        return any
+    }
+    if !(slurp("/proc/filesystems") ?? "").contains("binfmt_misc") { return "" }
+    let p = Pair { r: 0, w: 0 }
+    if (try C.pipe2(mut p, O_CLOEXEC)).is_err() { return "" }
+    let pid = C.fork() ?? -1
+    if pid == 0 {
+        let _ = (try {
+            let _ = must(try C.unshare(0x00020000), "unshare")?
+            mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
+            mnt("binfmt_misc", BINFMT, "binfmt_misc", 14, "")?
+        }).ok()
+        // Without the mount, this must not begin again.
+        if exists("${BINFMT}/status") { let _ = (try write_all(p.w, handler_for(plat))).ok() }
+        C.exit_now(0)
+    }
+    let _ = C.close(p.w)
+    let text = read_fd(p.r).to_str() ?? ""
+    let _ = C.close(p.r)
+    if pid > 0 { let _ = finish(pid) }
+    text
+}
+
+/// True if the kernel holds the handler's program open, so that it also starts in a container, which does not have that file.
+fn fixed(handler: str) -> bool {
+    for l in handler.lines() { if l.starts_with("flags: ") { return l.contains("F") } }
+    false
+}
+
+/// True if this processor runs programs for the platform by itself.
+fn runs_itself(plat: str) -> bool needs { C } {
+    if plat == arch() || (arch() == "amd64" && plat == "386") { return true }
+    if arch() != "arm64" || !plat.starts_with("arm/") { return false }
+    // Not every 64-bit Arm has the 32-bit instructions. The kernel only agrees to such a personality if this one does.
+    let old = C.personality(0xffffffff)
+    let able = C.personality(8) >= 0
+    let _ = C.personality(old.to_i64().to_u64() & 0xffffffff)
+    able
+}
+
+/// Fails if this computer cannot run programs for a platform, and says what to do about it.
+pub fn must_run(plat: str) needs { C, std.sys.Fs } fails { Fault } {
+    if plat.is_empty() || runs_itself(plat) { return }
+    let h = handler_for(plat)
+    if fixed(h) { return }
+    let why = if h.is_empty() { "it needs an emulator, and there is none" } else { "its emulator was registered without the flag F, so containers cannot use it" }
+    let how = if exists("/run/on-mac") && plat == "amd64" {
+        "This Mac needs Rosetta for that. Run softwareupdate --install-rosetta in a terminal on the Mac, then quit Capillary and start it again"
+    } else {
+        let one = "To install one until ${if exists("/run/on-mac") { "Capillary" } else { "this computer" }} restarts, run: docker run --privileged --rm tonistiigi/binfmt --install ${plat.split("/")[0]}"
+        if exists("/run/on-mac") { one } else { "${one}. The package qemu-user-static of Debian and Ubuntu installs it for good" }
+    }
+    fail fault(400, "cannot run an image for linux/${plat} on this computer, which is linux/${arch()}: ${why}. ${how}")
+}

@@ -1,0 +1,187 @@
+/// `docker push`: uploads an image in OCI form. A layer goes up as the blob it came as, or as one that `make_blob` packs
+/// the same way each time, so a registry that has it already gets nothing twice.
+namespace capillary
+
+/// How a layer got into the registry.
+@derive(std.Json) struct Placed { how: str, form: Form }
+
+const MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+pub const INDEX: str = "application/vnd.oci.image.index.v1+json"
+const CONFIG: str = "application/vnd.oci.image.config.v1+json"
+
+/// Pushes the image with the given tag, or all tags of a repository if there is none.
+pub fn push(conn: i32, r: Req, name: str) needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let tag = param(r, "tag")
+    let want = platform_in(param(r, "platform"))?
+    let list: Vec<str> = []
+    if tag.is_empty() { list = tags_of(canonical(name)) } else if !images_for("${name}:${tag}").is_empty() && images_for("${name}:${tag}")[0].name == canonical("${name}:${tag}") { list.push(canonical("${name}:${tag}")) }
+    if list.is_empty() { fail fault(404, "An image does not exist locally with the tag: ${name}${if tag.is_empty() { "" } else { ":${tag}" }}") }
+    let logins = logins_in(r)?
+    begin_chunks(conn, "application/json")?
+    let end = try { for n in list { push_name(conn, n, want, logins)? }; "" } catch { Fault { msg, .. } => "{\"errorDetail\":{\"message\":${q(msg)}},\"error\":${q(msg)}}\r\n" }
+    chunk(conn, end)?
+    end_chunks(conn)?
+}
+
+/// The names with a tag that a repository has here, each once.
+pub fn tags_of(name: str) -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in all_images() { if !i.name.is_empty() && !i.name.contains("@") && repo_of(i.name) == repo_of(name) && !out.contains(i.name) { out.push(i.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// The platform in a request that has it as JSON, as newer calls do, or an empty text.
+pub fn platform_in(text: str) -> str fails { Fault } {
+    if text.is_empty() { return "" }
+    try {
+        let c = std.json.Cursor.new(text)
+        platform_of(c.str_or("architecture", "")?, c.str_or("variant", "")?)?
+    } catch { std.json.Bad { .. } => fail fault(400, "invalid platform: ${text}"), _ => ? }
+}
+
+/// Pushes what a name stands for. Several images for different platforms go up together, with an index for the tag.
+fn push_name(conn: i32, name: str, want: str, logins: Vec<Login>) needs { C, std.sys.Fs } fails { Fault } {
+    let to = parse_ref(name)?
+    let list = [i.clone() for i in images_for(name) if want.is_empty() || fit(plat_of(i.plat), "", want) > 0]
+    if list.is_empty() { fail fault(404, "${name} is not here for linux/${want}") }
+    let r = remote(to, logins, "pull,push")?
+    let _ = (try chunk(conn, "{\"status\":${q("The push refers to repository [${repo_of(name)}]")}}\r\n")).ok()
+    let rows: Vec<str> = []
+    let digest = ""
+    let size: u64 = 0
+    for i in list {
+        let (d, n) = push_one(conn, mut r, i, to, list.len() == 1)?
+        digest = d
+        size = n
+        rows.push("{\"mediaType\":\"${MANIFEST}\",\"digest\":${q(digest)},\"size\":${size},\"platform\":{${plat_json(i.plat)}}}")
+    }
+    if list.len() > 1 {
+        let tmp = "${ROOT}/tmp/index-${sub(new_id()?, 0, 12)}"
+        let text = "{\"schemaVersion\":2,\"mediaType\":\"${INDEX}\",\"manifests\":[${std.text.join(rows, ",")}]}"
+        spit(tmp, text)?
+        defer { let _ = (try C.unlink(z(tmp))).ok() }
+        put_manifest(mut r, to.tag, tmp, INDEX)?
+        digest = sha(text)
+        size = text.len()
+    }
+    for i in list {
+        // From now on, this is what the name stands for there. The image may be gone or another one by now.
+        for now in images_for(name) { if now.id == i.id && now.name == i.name { let known = now.clone(); known.digest = digest.clone(); keep_image(known)? } }
+        emit_image("push", i.id, i.name)
+    }
+    let _ = (try chunk(conn, "{\"status\":${q("${to.tag}: digest: ${digest} size: ${size}")}}\r\n{\"progressDetail\":{},\"aux\":{\"Tag\":${q(to.tag)},\"Digest\":${q(digest)},\"Size\":${size}}}\r\n")).ok()
+}
+
+/// Uploads an image, and its manifest under the tag or only by its digest. Returns the digest and size of that.
+fn push_one(conn: i32, mut r: Remote, i: Image, to: Ref, tagged: bool) -> (str, u64) needs { C, std.sys.Fs } fails { Fault } {
+    let keys: Vec<str> = []
+    for l in i.layers { if !keys.contains(l) { keys.push(l.clone()) } }
+    // Layers from other repositories of the same registry need not be uploaded, if the login may read them.
+    for k in keys {
+        let from = kept(k).from
+        if from.starts_with("${to.host}/") && from != "${to.host}/${to.repo}" {
+            let s = "repository:${sub(from, to.host.len() + 1, from.len())}:pull"
+            if !r.scope.contains(s) { r.scope = "${r.scope} ${s}" }
+        }
+    }
+    // Before any work, find out whether the registry takes the login.
+    let hello = greet(mut r)?
+    if hello.status != 200 { agreed_push(hello, r.repo)?; fail fault(502, "${to.host} does not answer like a registry") }
+
+    let tmp = "${ROOT}/tmp/push-${sub(new_id()?, 0, 12)}"
+    mkdirs(tmp)
+    defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+    let done: Vec<Placed> = []
+    let pids: Vec<i32> = []
+    for k in keys { progress(conn, "Preparing", sub(k, 0, 12)) }
+    // Compressing keeps a processor busy, so only a few at a time.
+    for n in 0..keys.len() {
+        if n >= 4 { done.push(placed(conn, pids[n - 4], keys[n - 4], tmp)?) }
+        let pid = must(try C.fork(), "fork")?
+        if pid == 0 {
+            let text = try { "+${std.json.encode<Placed>(place_layer(mut r, to, keys[n], "${tmp}/${keys[n]}.gz")?)}" } catch { Fault { msg, .. } => "-${msg}" }
+            C.exit_now(if (try spit("${tmp}/${keys[n]}", text)).is_ok() { 0 } else { 1 })
+        }
+        pids.push(pid)
+    }
+    while done.len() < keys.len() { done.push(placed(conn, pids[done.len()], keys[done.len()], tmp)?) }
+
+    let insides: Vec<str> = []
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    for l in i.layers {
+        for n in 0..keys.len() {
+            if keys[n] != l { continue }
+            let f = done[n].form.clone()
+            insides.push(f.diff.clone())
+            rows.push("{\"mediaType\":${q(f.kind)},\"digest\":${q(f.digest)},\"size\":${f.size}}")
+        }
+    }
+    let conf = config_of(i, insides)
+    let cid = sha(conf)
+    if !has_blob(mut r, cid)? { spit("${tmp}/config", conf)?; put_blob(mut r, cid, "${tmp}/config")? }
+    let man = manifest_of(conf, rows)
+    spit("${tmp}/manifest", man)?
+    put_manifest(mut r, if tagged { to.tag } else { sha(man) }, "${tmp}/manifest", MANIFEST)?
+    (sha(man), man.len())
+}
+
+pub fn manifest_of(conf: str, rows: Vec<str>) -> str {
+    "{\"schemaVersion\":2,\"mediaType\":\"${MANIFEST}\",\"config\":{\"mediaType\":\"${CONFIG}\",\"digest\":${q(sha(conf))},\"size\":${conf.len()}},\"layers\":[${std.text.join(rows, ",")}]}"
+}
+
+fn placed(conn: i32, pid: i32, key: str, tmp: str) -> Placed needs { C, std.sys.Fs } fails { Fault } {
+    let _ = finish(pid)
+    let text = slurp("${tmp}/${key}") ?? ""
+    if text.starts_with("+") {
+        if (try std.json.decode<Placed>(sub(text, 1, text.len()))) is .Ok(p) { progress(conn, p.how, sub(key, 0, 12)); return p.clone() }
+    }
+    fail fault(502, if text.len() > 1 { sub(text, 1, text.len()) } else { "pushing layer ${sub(key, 0, 12)} failed" })
+}
+
+/// The type of a layer as OCI calls it. Docker's own names mean the same formats.
+fn oci(kind: str) -> str {
+    if kind.ends_with("zstd") { "application/vnd.oci.image.layer.v1.tar+zstd" } else if kind.ends_with("gzip") { GZIP } else { "application/vnd.oci.image.layer.v1.tar" }
+}
+
+/// Makes sure that the registry has a layer, with as little work as possible.
+fn place_layer(mut r: Remote, to: Ref, key: str, file: str) -> Placed needs { C, std.sys.Fs } fails { Fault } {
+    let k = kept(key)
+    if k.forms.is_empty() && !exists("${ROOT}/layers/${key}.built") { fail fault(409, OLD_LAYER) }
+    for one in k.forms {
+        let f = one.clone()
+        f.kind = oci(f.kind)
+        if has_blob(mut r, f.digest)? { return Placed { how: "Layer already exists", form: f } }
+    }
+    if k.from.starts_with("${to.host}/") && !k.forms.is_empty() {
+        let from = sub(k.from, to.host.len() + 1, k.from.len())
+        let f = k.forms[0].clone()
+        f.kind = oci(f.kind)
+        if from != to.repo && borrow_blob(mut r, f.digest, from)? { return Placed { how: "Mounted from ${from}", form: f } }
+    }
+    let f = make_blob(key, file)?
+    if !has_blob(mut r, f.digest)? { put_blob(mut r, f.digest, file)? }
+    let _ = (try C.unlink(z(file))).ok()
+    // Next time, a look at the registry is enough.
+    let known = false
+    for o in k.forms { if o.digest == f.digest { known = true } }
+    if !known { k.forms.push(f.clone()); keep_forms(key, k)? }
+    Placed { how: "Pushed", form: f }
+}
+
+/// The config that a registry or an archive gets. An image that was pulled and still has the same layers keeps its own, and with it its ID.
+pub fn config_of(i: Image, insides: Vec<str>) -> str needs { C } {
+    if slurp(config_path(i.id)) is .Some(own) {
+        let same = try {
+            let c = std.json.Cursor.new(own)
+            !c.str_or("architecture", "")?.is_empty() && strs(c.field("rootfs")?, "diff_ids")? == insides
+        } catch { std.json.Bad { .. } => false }
+        if same { return own.clone() }
+    }
+    new_config(i, insides, said_of(i.id, "author"), past_of(i.id, i.created, i.layers.len()))
+}
+
+pub fn new_config(i: Image, insides: Vec<str>, author: str, past: Vec<Past>) -> str {
+    "{\"created\":${q(i.created)},\"author\":${q(author)},${plat_json(i.plat)},\"config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":${list(insides)}},\"history\":${std.json.encode<Vec<Past>>(past)}}"
+}

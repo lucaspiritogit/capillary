@@ -1,0 +1,288 @@
+/// System call filters: turns a seccomp profile in Docker's JSON form into a program for the kernel.
+/// Without a profile of its own, a container gets Docker's default one, which is in `profile.blood`.
+namespace capillary
+
+/// A finished program, one instruction in each number, and the flags to load it with.
+@derive(std.Json)
+pub struct Filter { code: Vec<u64>, flags: i64 }
+
+/// The finished filter of a container with the default profile and rights. Making it takes longer than all else about filters.
+const READY: str = "${ROOT}/filter"
+
+/// The program's length and address, as the kernel wants them.
+@repr(C) struct Program { len: u64, at: u64 }
+
+/// Compares one argument of a system call. For `MASKED_EQ`, `a` is the mask and `b` the wanted result.
+@derive(Copy) struct Test { arg: u64, op: u8, a: u64, b: u64 }
+
+/// What happens to the system calls with these places in `CALLS`, if every test is true.
+struct Rule { calls: Vec<u64>, act: u32, tests: Vec<Test> }
+
+const OPS: [str; 7] = ["NE", "LT", "LE", "EQ", "GE", "GT", "MASKED_EQ"]
+
+const ALLOW: u32 = 0x7fff0000
+const ERRNO: u32 = 0x00050000
+const KILL: u32 = 0x80000000
+/// The answer for calls that are newer than the profile. Programs then use an older one. After any other error they give up.
+const TOO_NEW: u32 = 0x00050026
+
+// Instructions: load a word of the call's data, `and`, `return`, and jumps.
+const LOAD: u64 = 0x20
+const AND: u64 = 0x54
+const RETURN: u64 = 0x06
+const GOTO: u64 = 0x05
+const IF_EQ: u64 = 0x15
+const IF_GT: u64 = 0x25
+const IF_GE: u64 = 0x35
+
+/// `yes` and `no` say how many instructions a jump skips.
+fn ins(op: u64, k: u32, yes: u64, no: u64) -> u64 { op | (yes << 16) | (no << 24) | (k.to_u64() << 32) }
+
+fn action(c: std.json.Cursor, name: str, errno: str) -> u32 fails { Fault, std.json.Bad } {
+    let what = c.field(name)?.as_str()?
+    let n = (c.u64_or(errno, 1)? & 0xffff).to_u32()
+    if what == "SCMP_ACT_ALLOW" { ALLOW } else if what == "SCMP_ACT_ERRNO" { ERRNO | n } else if what == "SCMP_ACT_KILL" || what == "SCMP_ACT_KILL_THREAD" { 0
+    } else if what == "SCMP_ACT_KILL_PROCESS" { KILL } else if what == "SCMP_ACT_TRAP" { 0x00030000 } else if what == "SCMP_ACT_LOG" { 0x7ffc0000 } else if what == "SCMP_ACT_TRACE" { 0x7ff00000 | n
+    } else { fail fault(501, "capillary does not support the seccomp action ${what} yet") }
+}
+
+/// The place of a system call in `CALLS`.
+fn call_of(name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = CALLS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match CALLS[mid].cmp(name) { .Less => lo = mid + 1, .Greater => hi = mid, .Equal => return .Some(mid) }
+    }
+    .None
+}
+
+/// True if the kernel is at least the version `want`, such as `4.8`.
+fn kernel_has(want: str) -> bool needs { C } {
+    let mine = (slurp("/proc/sys/kernel/osrelease") ?? "0.0").split(".")
+    let f = want.split(".")
+    let num = [std.num.parse_u64(n) ?? 0 for n in [mine[0].clone(), if mine.len() > 1 { digits(mine[1]) } else { "0" }, f[0].clone(), if f.len() > 1 { digits(f[1]) } else { "0" }]]
+    num[0] > num[2] || (num[0] == num[2] && num[1] >= num[3])
+}
+
+fn digits(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && std.text.is_ascii_digit(s.byte(n)) { n = n + 1 }
+    sub(s, 0, n)
+}
+
+/// True if a rule's `includes` or `excludes` holds. For the first, all of its capabilities are needed, for the other, one is enough.
+fn holds(c: std.json.Cursor, caps: u64, include: bool) -> bool needs { C } fails { Fault, std.json.Bad } {
+    refuse(c, " arches caps minKernel ")?
+    let arches = strs(c, "arches")?
+    let want = caps_in(strs(c, "caps")?)?
+    let kernel = c.str_or("minKernel", "")?
+    if include { (arches.is_empty() || arches.contains(arch())) && caps & want == want && (kernel.is_empty() || kernel_has(kernel))
+    } else { arches.contains(arch()) || caps & want != 0 || (!kernel.is_empty() && kernel_has(kernel)) }
+}
+
+/// Reads one entry of `syscalls`. Those that do not apply to this container leave no rule.
+fn rule(c: std.json.Cursor, caps: u64, usual: u32, mut out: Vec<Rule>) needs { C } fails { Fault, std.json.Bad } {
+    refuse(c, " name names action errnoRet args comment includes excludes ")?
+    if c.opt_field("includes")? is .Some(i) { if !(i.kind()? is .Null) { if !holds(i, caps, true)? { return } } }
+    if c.opt_field("excludes")? is .Some(x) { if !(x.kind()? is .Null) { if holds(x, caps, false)? { return } } }
+    let act = action(c, "action", "errnoRet")?
+    let names = strs(c, "names")?
+    if !c.str_or("name", "")?.is_empty() { names.push(c.str_or("name", "")?) }
+    let calls: Vec<u64> = []
+    for n in names {
+        match call_of(n) {
+            .Some(at) => calls.push(at),
+            // Without a rule for it, such a call gets the usual answer, so only that one may be left out here.
+            .None => if usual == ALLOW && act != ALLOW { fail fault(400, "unknown system call in the seccomp profile: ${n}") },
+        }
+    }
+    let tests: Vec<Test> = []
+    let twice = false
+    if c.opt_field("args")? is .Some(found) { if !(found.kind()? is .Null) {
+        let list = found
+        loop {
+            let .Some(a) = list.next_elem()? else { break }
+            refuse(a, " index value valueTwo op ")?
+            let name = a.field("op")?.as_str()?
+            let op: u8 = 255
+            for i in 0..OPS.len() { if name == "SCMP_CMP_${OPS[i]}" { op = i.to_u8() } }
+            let arg = a.u64_or("index", 0)?
+            if op == 255 || arg > 5 { fail fault(400, "invalid argument test in the seccomp profile: ${name} of argument ${arg}") }
+            for t in tests { if t.arg == arg { twice = true } }
+            tests.push(Test { arg, op, a: a.u64_or("value", 0)?, b: a.u64_or("valueTwo", 0)? })
+        }
+    } }
+    // As in Docker, several tests of the same argument mean any of them, and otherwise all must be true.
+    if twice { for t in tests { out.push(Rule { calls: calls.clone(), act, tests: [t] }) } } else { out.push(Rule { calls, act, tests }) }
+}
+
+/// Makes the usual filter ready for the containers to come. Done at every start, because it depends on the engine and the kernel.
+pub fn prepare_filter() needs { C, std.sys.Fs } fails { Fault } { spit(READY, std.json.encode(filter_for("", CAPS)?))? }
+
+/// The filter for a program. Has to be called outside of the container. Without the ready one, it only takes longer.
+pub fn filter_of(x: Exec) -> Option<Filter> needs { C } fails { Fault } {
+    if x.seccomp == "unconfined" { return .None }
+    if x.seccomp.is_empty() && x.caps == CAPS { if (try std.json.decode<Filter>(slurp(READY) ?? "")) is .Ok(f) { return .Some(f) } }
+    .Some(filter_for(x.seccomp, x.caps)?)
+}
+
+/// Makes the filter for a container with these capabilities. An empty profile is Docker's default.
+pub fn filter_for(profile: str, caps: u64) -> Filter needs { C } fails { Fault } {
+    try { translate(if profile.is_empty() { PROFILE } else { profile.clone() }, caps)? } catch {
+        std.json.Bad { .. } => fail fault(400, "could not read the seccomp profile"),
+        _ => ?,
+    }
+}
+
+fn translate(profile: str, caps: u64) -> Filter needs { C } fails { Fault, std.json.Bad } {
+    let c = std.json.Cursor.new(profile)
+    refuse(c, " defaultAction defaultErrnoRet architectures archMap syscalls flags ")?
+    let usual = action(c, "defaultAction", "defaultErrnoRet")?
+    let arm = arch() == "arm64"
+    // The 32-bit programs of this processor get the same rules, if the profile lists their architecture.
+    let small = if arm { "SCMP_ARCH_ARM" } else { "SCMP_ARCH_X86" }
+    let both = strs(c, "architectures")?.contains(small)
+    if c.opt_field("archMap")? is .Some(found) { if !(found.kind()? is .Null) {
+        if !strs(c, "architectures")?.is_empty() { fail fault(400, "the seccomp profile has both architectures and archMap") }
+        let list = found
+        loop {
+            let .Some(m) = list.next_elem()? else { break }
+            if m.str_or("architecture", "")? == (if arm { "SCMP_ARCH_AARCH64" } else { "SCMP_ARCH_X86_64" }) { both = strs(m, "subArchitectures")?.contains(small) }
+        }
+    } }
+    let rules: Vec<Rule> = []
+    if c.opt_field("syscalls")? is .Some(found) { if !(found.kind()? is .Null) {
+        let list = found
+        loop {
+            let .Some(r) = list.next_elem()? else { break }
+            rule(r, caps, usual, mut rules)?
+        }
+    } }
+    // Without this flag, older kernels slow down every program that has a filter.
+    let flags: i64 = 4
+    for f in strs(c, "flags")? {
+        if f == "SECCOMP_FILTER_FLAG_LOG" { flags = flags | 2 } else if f != "SECCOMP_FILTER_FLAG_SPEC_ALLOW" && f != "SECCOMP_FILTER_FLAG_TSYNC" { fail fault(501, "capillary does not support the seccomp flag ${f} yet") }
+    }
+    let code: Vec<u64> = [ins(LOAD, 4, 0, 0)]
+    for second in [false, true] {
+        if second && !both { continue }
+        let part = section(rules, usual, second)?
+        code.push(ins(IF_EQ, if arm { if second { 0x40000028 } else { 0xc00000b7 } } else if second { 0x40000003 } else { 0xc000003e }, 1, 0))
+        code.push(ins(GOTO, part.len().to_u32(), 0, 0))
+        code.append_copy(part)
+    }
+    // A call in any other way than those above. Its number would mean something else.
+    code.push(ins(RETURN, KILL, 0, 0))
+    if code.len() > 4096 { fail fault(400, "the seccomp profile is too long") }
+    Filter { code, flags }
+}
+
+/// The number of a system call on this processor, or in its 32-bit programs. Negative if there is none.
+fn number_of(call: u64, second: bool) -> i32 {
+    if arch() == "arm64" { if second { ARM[call] } else { ARM64[call] } } else if second { X86[call] } else { X86_64[call] }
+}
+
+/// 32-bit ARM has a few calls from here on. Those get the last 16 places of the tables below.
+const FAR: u64 = 0xf0000
+const NEAR: u64 = 1024
+const PLACES: u64 = 1040
+
+/// The first number and the instructions of a run of system calls that are treated the same way.
+struct Span { from: u32, act: u32, code: Vec<u64> }
+
+/// The part of the program for one architecture: a tree of comparisons, so that few of them are needed.
+fn section(rules: Vec<Rule>, usual: u32, second: bool) -> Vec<u64> fails { Fault } {
+    let newer = if usual == ALLOW || usual == 0x7ffc0000 || usual & 0xffff0000 == 0x7ff00000 { usual } else { TOO_NEW }
+    // What a call gets without tests, and its rules with tests.
+    let plain: Vec<Option<u32>> = [.None for _ in 0..PLACES]
+    let tested: Vec<Vec<u64>> = [[] for _ in 0..PLACES]
+    let known: u64 = 0
+    for r in 0..rules.len() {
+        for call in rules[r].calls {
+            let nr = number_of(call, second)
+            if nr < 0 { continue }
+            let at = nr.to_u64()
+            if at >= FAR { at = at - FAR + NEAR } else if at + 1 > known { known = at + 1 }
+            if rules[r].tests.len() > 0 { tested[at].push(r); continue }
+            if plain[at] is .Some(old) { if old != rules[r].act { fail fault(400, "the seccomp profile has two different rules for ${CALLS[call]}") } }
+            plain[at] = .Some(rules[r].act)
+        }
+    }
+    let spans: Vec<Span> = []
+    for at in 0..PLACES {
+        let act = plain[at] ?? (if at >= known && at < NEAR { newer } else { usual })
+        let from = (if at < NEAR { at } else { at - NEAR + FAR }).to_u32()
+        let code: Vec<u64> = []
+        for r in tested[at] { code.append_copy(tests(rules[r], second)) }
+        if code.len() > 0 { code.push(ins(RETURN, act, 0, 0)); spans.push(Span { from, act: 1, code }); continue }
+        // No action has the number 1.
+        if spans.len() > 0 { if spans[spans.len() - 1].act == act { continue } }
+        code.push(ins(RETURN, act, 0, 0))
+        spans.push(Span { from, act, code })
+    }
+    // On x86-64, numbers from 0x40000000 on are the calls of x32 programs, which need tables of their own.
+    let end = if arch() == "arm64" || second { newer } else { TOO_NEW }
+    spans.push(Span { from: FAR.to_u32() + 16, act: newer, code: [ins(RETURN, newer, 0, 0)] })
+    spans.push(Span { from: 0x40000000, act: end, code: [ins(RETURN, end, 0, 0)] })
+    let out: Vec<u64> = [ins(LOAD, 0, 0, 0)]
+    out.append_copy(tree(spans, 0, spans.len()))
+    out
+}
+
+fn tree(spans: Vec<Span>, lo: u64, hi: u64) -> Vec<u64> {
+    if hi - lo == 1 { return spans[lo].code.clone() }
+    let mid = (lo + hi) / 2
+    let left = tree(spans, lo, mid)
+    let out: Vec<u64> = []
+    // A comparison can only skip 255 instructions.
+    if left.len() < 256 { out.push(ins(IF_GE, spans[mid].from, left.len(), 0)) } else {
+        out.push(ins(IF_GE, spans[mid].from, 0, 1))
+        out.push(ins(GOTO, left.len().to_u32(), 0, 0))
+    }
+    out.append_copy(left)
+    out.append_copy(tree(spans, mid, hi))
+    out
+}
+
+/// The instructions of a rule with tests. What follows them is for calls that fail one. The calls of 32-bit programs (`half`)
+/// only use the lower half of an argument, but a 64-bit program can make them too, and leave anything in the upper one.
+fn tests(r: Rule, half: bool) -> Vec<u64> {
+    // From the last test to the first, because each one has to know how much follows it.
+    let out: Vec<u64> = [ins(RETURN, r.act, 0, 0)]
+    let n = r.tests.len()
+    while n > 0 {
+        n = n - 1
+        let t = r.tests[n]
+        let masked = t.op == 6
+        let want = if masked { t.b } else { t.a }
+        let (hi, lo) = ((want >> 32).to_u32(), (want & 0xffffffff).to_u32())
+        let code: Vec<u64> = []
+        if !half { code.push(ins(LOAD, (20 + 8 * t.arg).to_u32(), 0, 0)) }
+        if masked && !half { code.push(ins(AND, (t.a >> 32).to_u32(), 0, 0)) }
+        // Not equal, less and less or equal are the opposites of equal, greater or equal and greater.
+        let not = t.op < 3
+        let order = t.op == 1 || t.op == 2 || t.op == 4 || t.op == 5
+        // What is left after each instruction: to the end of this test, and to the end of the rule.
+        let rest: u64 = if masked { 3 } else { 2 }
+        let over = rest + out.len()
+        let (yes, no) = if not { (over, rest) } else { (rest, over) }
+        if order && !half { code.push(ins(IF_GT, hi, yes + 1, 0)) }
+        if !half { code.push(ins(IF_EQ, hi, 0, no)) }
+        code.push(ins(LOAD, (16 + 8 * t.arg).to_u32(), 0, 0))
+        if masked { code.push(ins(AND, (t.a & 0xffffffff).to_u32(), 0, 0)) }
+        code.push(ins(if !order { IF_EQ } else if t.op == 1 || t.op == 4 { IF_GE } else { IF_GT }, lo, if not { out.len() } else { 0 }, if not { 0 } else { out.len() }))
+        code.append_copy(out)
+        out = code
+    }
+    out
+}
+
+/// Has the kernel check every later system call of this process and its children. Cannot be undone.
+/// Needs CAP_SYS_ADMIN or `no_new_privs`.
+pub fn load_filter(f: Filter) needs { C } fails { Fault } {
+    let p = Program { len: f.code.len(), at: C.address(f.code, f.code, 0) }
+    if (try C.seccomp(if arch() == "arm64" { 277 } else { 317 }, 1, f.flags, p)) is .Err(e) {
+        fail fault(500, if e.code == 38 || e.code == 22 { "this kernel cannot filter system calls. Without the filter, a container only starts with --security-opt seccomp=unconfined" } else { "load the system call filter: errno ${e.code}" })
+    }
+}

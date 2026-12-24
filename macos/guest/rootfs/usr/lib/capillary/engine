@@ -3,4 +3,5 @@
 # Containers inherit these limits. They are the usual ones on a Debian server.
 ulimit -Hn 524288
 ulimit -Sn 1024
+: >/run/tcp-only # Tells the engine which ports the app can open.
 exec capillary >/run/engine.log 2>&1

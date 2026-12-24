@@ -36,34 +36,105 @@ cap-docker rm -f web
 
 ### On macOS
 
-There are two ways to use Capillary on a Mac:
+Containers need Linux, so Capillary runs its engine in a small Linux virtual machine. It starts in about half a second. You need no other Docker engine, only the `docker` command if you want to use it.
 
-- **In front of Docker,** described here. It works with the `docker` command, but needs Docker on the Mac.
-- **The [Mac app](#mac-app),** which runs Capillary's own engine in a small virtual machine and needs no Docker. It has not been tried on a Mac yet.
+You need a Mac with Apple silicon, macOS 15 or newer, and the Xcode command line tools 16.3 or newer. There is no download yet. There are two ways to build it:
 
-In front of Docker, Capillary is not its own engine. It is a thin daemon: it passes what the Docker CLI sends to `dockerd`, and shows the containers in a window. Containers need Linux, so `dockerd` itself still runs in a Linux virtual machine.
+- **As a command:** `./install.sh` asks for your password, to copy it into `/usr/local`. Then run `capillary`, without `sudo`, and leave it running. It opens the window. Closing the window leaves the containers running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it, and Ctrl-C stops everything.
+- **As an app:** with Blood installed, `vm/package.sh` writes `vm/out/Capillary.dmg`. Drag Capillary to Applications. The app starts the engine, and closing its window or quitting it stops the engine and the containers. It asks first if any are running.
 
-You need macOS 15 or newer on Apple Silicon, the Xcode command line tools 16.3 or newer, and Docker. Any `dockerd` with a unix socket will do, and it must be running.
+Then use `cap-docker` as above, or the Docker context that Capillary creates when it starts:
 
 ```sh
-./install.sh        # asks for your password, to copy into /usr/local/bin
-capillary           # no sudo. Opens the window. Leave this running
+docker --context capillary run --rm alpine echo hello
+docker context use capillary    # makes it the default. Capillary never does this by itself
 ```
 
-Then use `cap-docker` as above. Capillary looks for Docker at `/var/run/docker.sock`. For another place, set `DOCKER_HOST=unix:///path/to/docker.sock` when you start it.
+With the context, `docker build` uses BuildKit if you have the buildx plugin. `DOCKER_BUILDKIT=0` selects Capillary's own, smaller builder. See [Build an image](#build-an-image).
 
-- Everything your Docker supports works, including BuildKit, Compose, networks and `docker cp`. Isolation is Docker's too.
-- Containers, images and volumes belong to Docker. Plain `docker` shows the same ones, and they stay when you stop Capillary.
-- The window is a native app, not a web page, so there is no port or token. Closing it leaves Capillary running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it.
-- The socket is in `~/.capillary`, which only you can open.
+- **The window** is a native app, not a web page. It shows containers by Compose project, images, volumes and networks. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
+- **Published ports** open on `127.0.0.1`, also those below 1024 and those for UDP. Unlike in Docker, other computers cannot reach them with `-p 8080:80`. To let them, name the address: `-p 0.0.0.0:8080:80`. IPv6 addresses are refused. If another program has the port, the container runs without it, and the window and the terminal say so.
+- **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
+- **Your data** is in `~/.capillary/vm`. The disk takes up only what is in use, up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last four seconds or so of changes can be lost, except what a program has written with `fsync`, or left in a volume when it ended. A container that `docker create` or `run` has reported is still there, unless it has `--rm`.
+- **Memory and sleep:** what containers no longer use goes back to macOS, and the virtual machine sleeps when there is nothing to do. See [Memory, processors and sleep on a Mac](#memory-processors-and-sleep-on-a-mac).
 
-Apart from the [Mac app](#mac-app), the rest of this page describes the Linux engine.
+The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
+
+### Memory, processors and sleep on a Mac
+
+> **Not tried on a Mac yet.** All of this was tested on Linux: the virtual machine in an emulator, and the Mac's program with a stand-in for macOS. See [To try on a Mac](#to-try-on-a-mac).
+
+| Option | What it sets | Without it |
+| --- | --- | --- |
+| `--memory 6g` | The most memory the virtual machine can use, from 1 GB up to all that the Mac has | A quarter of the Mac's memory, but at least 2 and at most 8 GB |
+| `--cpus 4` | Its processors | All of them, but at most 8 |
+| `--disk 128g` | The most that images, containers and volumes can take up, from 8 GB. The disk can only grow | 64 GB, or what the disk already has |
+| `--sleep 300` | After how many seconds without work it sleeps, from 5 to 86400, or `off` | 60 |
+
+Give them to `capillary`, or write them into `~/.capillary/options`, which the app reads too. A line there that begins with `#` is a note. Options after `capillary` come after those in the file, so they win. A change counts from the next start.
+
+- **Memory goes back.** The virtual machine takes memory when containers need it. When they end, or let go of files they read a while ago, macOS gets the memory back within seconds to a minute or two. About 256 MB stays free for whatever starts next.
+- **No container is ended for this.** While macOS has some of the memory, containers have a brake: one that suddenly needs a lot is slowed down for a moment, until the memory is back, and not killed. A new container starts once all of the memory is there, so programs that ask how much there is, such as Java, see the full size. Beyond `--memory`, Linux ends programs as on any computer.
+- **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Then it uses no processor time and keeps less memory. The next `docker` command wakes it up, which takes a fraction of a second. The open window does not keep it awake, and says when it is asleep.
+- **What keeps it awake:** a running container, and any open connection to the engine, such as a build, a pull or `docker events`. Some editors and tools hold one all the time. `cat ~/.capillary/vm/state` says `awake` or `asleep`.
+- **After the Mac itself slept,** the clock in the virtual machine is set again within a few seconds.
 
 ### Networking
 
-Each container gets its own address on a private network, internet access, and the ports you publish with `-p`. As in Docker, `-p 8080:80` can be reached from other computers too. Use `-p 127.0.0.1:8080:80` to keep it on this one.
+Each container gets its own address on a private network, internet access, and the ports you publish with `-p`:
 
-Containers can reach each other by IP address, but not by name yet. Only TCP ports over IPv4 can be published.
+| Option | What it opens |
+|---|---|
+| `-p 8080:80` | TCP port 8080 of this computer, on all its IPv4 and IPv6 addresses. As in Docker, other computers can reach it too |
+| `-p 127.0.0.1:8080:80`, `-p '[::1]:8080:80'` | The same, but only for this computer |
+| `-p 5353:53/udp` | A UDP port |
+| `-p 8000-8010:8000-8010` | Eleven ports |
+| `-p 8000-8010:80` | The first of these ports that is free |
+| `-P` | A free port for each one that the image names with `EXPOSE`, also UDP and ranges |
+
+- **The container sees who connects:** the kernel passes the packets on, so the client's address stays. There are two exceptions. Connections from this computer come from the network's gateway address, as in Docker. So do IPv6 clients of a container that has only an IPv4 address, because the engine has to translate for them.
+- **A port that is taken** gives an error, and the container does not start.
+- **Your firewall may not apply.** As in Docker, published ports are open to other computers even if `ufw` or `firewalld` blocks them. Use `127.0.0.1` for what should stay on this computer.
+- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed.
+- **Next to Docker,** both engines keep their containers apart. A container of one reaches the published ports of the other, and nothing else there.
+
+On a network that you make, containers find each other by name:
+
+```sh
+cap-docker network create shop
+cap-docker run -d --name db --network shop redis:alpine
+cap-docker run --rm --network shop redis:alpine redis-cli -h db ping
+```
+
+- **Names:** the container's name, its short ID and any `--network-alias` work, also as `db.shop`. Several containers can share an alias. On the default network there are only IP addresses, as in Docker.
+- **Isolation:** networks cannot reach each other. With `--internal`, a network has no way out either, and outside names do not resolve on it. As in Docker, its containers can still reach this computer at the network's gateway address, and ports of a container that is only on internal networks are not published. The CLI prints a warning then. If you connect it to another network later, restart it to open them.
+- **Several networks:** give `--network` more than once, or use `network connect` and `network disconnect`, also while the container runs. `--network container:NAME` shares the network of another container.
+- **IPv6:** `network create --ipv6` gives containers an IPv6 address too, from a private range or from an IPv6 `--subnet` that you name. Names then have both addresses. If this computer has no IPv6, this is refused.
+- **The host's network:** `--network host` uses it directly. Compose files can name it as an external network.
+- **Addresses:** networks get a /24 from `10.214.0.0/16`, or from `192.168.0.0/16` if this computer already has routes there, unless you give a `--subnet`. `--ip`, `--add-host` with `host-gateway`, and `--dns` work too. On a Mac, `host-gateway` is the Mac. It reaches programs there that listen on all addresses, not only on `127.0.0.1`.
+
+SCTP ports are refused, and so are network drivers such as `macvlan` and `overlay`. The default network is IPv4 only, as in Docker. A container on a network of your own cannot run a DNS server on port 53 of all its addresses, because the engine answers names at `127.0.0.11:53` there.
+
+### Compose
+
+The normal Compose plugin works, also on macOS. It was tested with version 5.6.0:
+
+```sh
+cap-docker compose up -d --wait
+cap-docker compose logs -f
+cap-docker compose down        # volumes stay, unless you add -v
+```
+
+- **Commands:** `up` with and without `-d`, `ps`, `logs`, `exec`, `run`, `build`, `stop`, `start`, `restart`, `pause`, `kill`, `cp` and `down`, also with `--scale`, `--profile` and several projects at once. A second `up` only replaces the services that changed.
+- **Services:** `build`, `depends_on` with all its conditions, health checks, restart policies, `logging` with a size limit, `env_file`, `configs` and `secrets` from files, networks, volumes, `tmpfs`, `init`, `ulimits`, `shm_size`, `sysctls`, `cap_add`, `cap_drop`, `extra_hosts`, `post_start`, and limits for processors, memory and processes.
+- **Refused by name:** what is on [the list below](#what-is-missing). What only a Dockerfile needs, BuildKit can do.
+- **Dropped by Compose:** with Capillary's own builder, Compose ignores `shm_size`, `ulimits`, `platforms`, `cache_from` and `dockerfile_inline` below `build`. Capillary never sees them, so it cannot refuse them. With `dockerfile_inline`, Compose builds the `Dockerfile` in the folder instead. With `secrets` there, it stops and says that BuildKit is needed. If your file has one of these, use BuildKit:
+
+```sh
+DOCKER_BUILDKIT=1 cap-docker compose up -d --build
+```
+
+**With plain `docker compose`** and the buildx plugin, Compose builds with BuildKit unless `DOCKER_BUILDKIT=0` is set. `cap-docker` sets it. It has no effect in the project's `.env` file. Without buildx, Compose prints a warning and uses Capillary's builder.
 
 ### Build an image
 
@@ -72,9 +143,165 @@ cap-docker build -t my-app .
 cap-docker run --rm my-app
 ```
 
-Capillary has its own builder. `DOCKER_BUILDKIT=0`, which `cap-docker` sets, tells the Docker CLI to use it. The CLI prints a deprecation note each time, which you can ignore. Unchanged steps are reused. `cap-docker builder prune -a` clears the ones no image uses.
+There are two builders:
 
-It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.dockerignore`. It refuses heredocs, `RUN --mount`, and `ADD` with a URL or an archive. It ignores `VOLUME`, `HEALTHCHECK` and `STOPSIGNAL`, and says so.
+- **Capillary's own** is the default of `cap-docker`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The Docker CLI prints a deprecation note each time, which you can ignore.
+- **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, `ONBUILD`, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
+
+```sh
+DOCKER_BUILDKIT=1 cap-docker build -t my-app .
+cap-docker build -t my-app --secret id=token,src=token.txt .   # an option that only BuildKit has is enough
+```
+
+The first such build downloads BuildKit (114 MB) and starts it as the container `buildx_buildkit_capillary`. Nothing of it is there before. Idle it takes about 80 MB of memory, so the engine stops it after five minutes without a build. The next build starts it again, which takes about a second, and finds its cache in a volume. BuildKit's container is privileged, as with Docker. To remove it with its cache, run `cap-docker buildx rm cap-docker`.
+
+With both builders, unchanged steps are reused. `cap-docker builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `cap-docker buildx prune -a` does it for BuildKit.
+
+**With plain `docker build`** and the buildx plugin, BuildKit runs in the same way, but it keeps the image to itself unless you add `--load`. To avoid that, make a builder with the name of your Docker context, before you make the context. On a Mac, Capillary does this when it creates its context:
+
+```sh
+docker buildx create --name capillary --node capillary --driver docker-container --driver-opt default-load=true unix:///run/capillary.sock
+docker context create capillary --docker host=unix:///run/capillary.sock
+```
+
+If there is a context of that name already, use `docker build --load`, or remove the context first.
+
+### Private images and push
+
+```sh
+cap-docker login registry.example.com
+cap-docker pull registry.example.com/team/app
+cap-docker tag my-app registry.example.com/team/my-app
+cap-docker push registry.example.com/team/my-app
+```
+
+Registries with a user name and password work, and those that hand out tokens, such as Docker Hub and ghcr.io. Builds and Compose use the same logins.
+
+- **Your password** is kept by the Docker CLI, as always, in `~/.docker/config.json` or in your system's password store. It sends the password along with each request. Capillary never writes it to disk, to a log or to a command line, and does not pass it on when a registry sends a download to another server.
+- **What `push` sends:** layers of a pulled image arrive with the same content, so the image keeps its ID. They are compressed again, so their digests in the registry can differ from where you pulled them. Layers that the registry has are skipped.
+- **Images pulled by an older version** of Capillary must be pulled again before you can push them, or an image built from them.
+- **Registries without TLS:** plain `http` is only used for `localhost` and `127.0.0.1`. For another one, start Capillary with `capillary --insecure-registry registry.lan:5000`, once for each. This also accepts a certificate that cannot be checked. Anyone on the network between can then read your password and change your images.
+
+A download that breaks off goes on where it stopped, and is tried again a few times. Layers can be compressed with gzip or zstd.
+
+On a Mac, `localhost` is the virtual machine. So `localhost:5000` is a registry that runs in Capillary, and not one that runs on the Mac.
+
+### Keep a container running
+
+```sh
+cap-docker run -d --name web --restart unless-stopped --health-cmd 'wget -qO- localhost' nginx:alpine
+cap-docker ps       # Up 40 seconds (healthy)
+cap-docker events   # what happens, as it happens
+```
+
+Restart policies work as in Docker: a program that keeps failing is started again after 100 ms, then after twice as long each time, up to a minute. They also start containers again when Capillary itself starts. `docker update` changes the policy, and the limits for memory, processors and processes, also while the container runs.
+
+A health check comes from the image or from the `--health-` options. One that takes too long is ended. The engine keeps the latest few thousand events, which `docker events --since` shows.
+
+`docker pause` needs cgroup v2.
+
+### Save, load and import images
+
+To take an image from an existing Docker, or bring one there:
+
+```sh
+docker save my-app | cap-docker load
+cap-docker save my-app | docker load
+```
+
+`save` writes the layout of the OCI together with the file list of older versions, so Docker, Podman and buildx can read it. `load` reads both forms, also compressed with gzip or zstd. `import` makes an image from an archive of files or from its `https` address, with `--change` and `--message`.
+
+- **Little memory:** archives are unpacked while they arrive. Loading an image of 1 GB takes about 3 MB of memory.
+- **`load` trusts nothing.** It checks every digest, and that each layer has the contents its image names. An image gets its name only when all of it is there. Files or links that lead out of the archive are refused.
+- **The same image** keeps the digests of its layers and its settings. Docker's newer image store names an image by the digest of its manifest and Capillary by that of its config, as older versions of Docker do, so the ID that the two show can differ. An image built here gets its lasting ID when it is loaded somewhere.
+- **Images pulled by an older version** of Capillary must be pulled again first, as for `push`.
+
+### Images for another processor
+
+`--platform` works for `pull`, `create`, `run`, `build` and `import`, and as `platform:` in a Compose file:
+
+```sh
+cap-docker run --rm --platform linux/arm64 alpine uname -m
+```
+
+An image for another processor is kept next to your computer's own. Neither replaces the other, and without `--platform` you get your own. `rmi`, `tag` and `save` take all platforms of a name, and `push` uploads them as one image for several. If an image does not exist for your processor, `pull` says so and names those that it has.
+
+To run such an image, Linux needs an emulator that is registered for containers, with the flag `F`. Capillary uses the one that is there and never installs one by itself. If there is none, the error says how to get it:
+
+- **Until the next restart:** `cap-docker run --privileged --rm tonistiigi/binfmt --install arm64`
+- **For good, on Debian or Ubuntu:** `sudo apt install qemu-user-static`
+
+Emulated programs are several times slower. Without any emulator, x86-64 computers run `linux/386`, and ARM64 ones run `linux/arm/v7` if their processor still can. In a Dockerfile, `FROM --platform=$BUILDPLATFORM` and arguments such as `TARGETARCH` work, so a build for another processor can do the hard work without an emulator.
+
+**On a Mac,** Capillary uses Apple's Rosetta for images for Intel processors. Install it once with `softwareupdate --install-rosetta`, then quit Capillary and start it again. This part has [not been tried on a Mac yet](#to-try-on-a-mac).
+
+### Look into a container, and make an image of it
+
+```sh
+cap-docker top web
+cap-docker diff web                       # what it changed in its files
+cap-docker commit -m "with my settings" web my-web
+cap-docker history my-web
+cap-docker export web >web.tar
+cap-docker ps -as                         # with the size of what each one wrote
+cap-docker system prune -a --filter until=24h
+```
+
+These work as in Docker, with its filters: `docker ps -f before=web -f exited=1 -f 'name=^web-[0-9]+$'`, or `docker images 'my-*:1.*'`. A filter that does not exist is refused, because scripts often remove what they get back. `prune` refuses to remove images and build layers while a build or a download runs.
+
+- `commit` leaves out device files, as `pull` does.
+- `top` uses this computer's own `ps`, so it takes the same options. In the VM on a Mac there is none, so there it only gives the usual list.
+
+### Logs
+
+```sh
+cap-docker logs -t --since 10m web
+cap-docker run -d --log-opt max-size=10m --log-opt max-file=3 nginx:alpine
+```
+
+`docker logs` works as in Docker, with `-f`, `-t`, `--since`, `--until`, `--tail` and `--details`.
+
+- **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`.
+- **Drivers:** `json-file`, `local` and `none`. The first two store the same thing here, in a format of Capillary's own, which `docker logs` reads. `none` shows output to whoever is attached and never writes it to disk. Other drivers and options are refused by name.
+- **Nothing is lost for `docker run` and `attach`.** If such a client reads slowly, its container waits, as in Docker. `docker logs -f` does not hold up a container. It skips ahead if it falls behind by more than the limit.
+- **On a full disk,** containers go on, and what they print is not kept.
+
+Logs from an older version of Capillary, which had no times, are converted when the engine starts. Their lines get the time of the last one. If one is larger than 100 MB, the newest part stays.
+
+### Volumes and files
+
+```sh
+cap-docker run -d --name db -e MYSQL_ROOT_PASSWORD=secret -v dbdata:/var/lib/mysql mysql:8.4
+cap-docker volume ls
+cap-docker cp db:/etc/my.cnf .
+```
+
+Volumes work as in Docker. A new, empty volume starts with what the image has in that folder. Folders that an image declares with `VOLUME` get an unnamed volume, which `rm -v` and `run --rm` delete with the container. Images pulled before the engine had this must be pulled again for it. Volumes always use the local disk: other drivers and driver options are refused.
+
+`docker cp` works in both directions, also with a stopped container.
+
+### Security
+
+A container is confined as in Docker's default:
+
+- **System calls:** Docker's own filter, for 64-bit and 32-bit programs. It follows the container's capabilities, so `--cap-add SYS_ADMIN` allows `mount`, for example. `--security-opt seccomp=profile.json` uses a profile of your own.
+- **Rights:** the same 14 capabilities, `--cap-add` and `--cap-drop`. `sudo`, `su` and `ping` work. `--security-opt no-new-privileges` stops programs from gaining rights.
+- **AppArmor:** where the computer has it, Docker's profile, or an equal one that the engine loads by itself. `--security-opt apparmor=NAME` picks another.
+- **Files of the kernel:** the same ones are hidden or read-only.
+- **Devices:** the kernel lets each container open only the usual devices, such as `/dev/null`, and those named with `--device` or `--device-cgroup-rule`. This also holds for device files that a program makes itself or finds in a volume, whatever other rights it has.
+
+- **Limits:** as many open files, processes and as large core files as in Docker's own service. `--ulimit`, `--pids-limit` and `--memory` set others.
+- **A new container starts clean:** connections of an earlier container with the same address are forgotten before it can get them.
+
+Seccomp and AppArmor can each be turned off with `unconfined`. `--privileged` turns all of this off, and gives the container every device of this computer. Docker itself runs in such a container (`docker run --privileged docker:dind`), with containers and BuildKit builds of its own.
+
+**Root in a container is root on this computer.** As in Docker's default, there is no user namespace. The rules above are what holds it back, so a mistake in them or in the kernel can give a container the whole computer. Run programs as another user where you can, with `--user` or `USER`.
+
+Where the kernel cannot enforce rules for devices, which needs BPF for cgroup v2, all that a container can write to is mounted so that device files do not work. Options that need the rules, such as `--device` and `--cap-add SYS_ADMIN`, are then refused.
+
+Only root can open the engine's socket. Whoever can use it controls the computer. That is also true for a container that gets it with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
+
+This version was reviewed for ways out of a container, for hostile images, registries and web pages, and for other users and computers. No way from a default container to the host was found. That was a review by the same kind of tool that wrote most of the code, not by an independent expert.
 
 ### ARM64 Linux
 
@@ -84,11 +311,11 @@ It supports several stages, `ARG`, `COPY --from`, `--chown`, `--chmod` and `.doc
 
 On x86-64 Debian or Ubuntu this cross-compiles. The result needs glibc 2.34 or newer and a processor of the Raspberry Pi 5 or Graviton2 generation or later.
 
-It has passed the full end-to-end tests on Debian 13 in an emulated ARM64 machine (QEMU). It has not been run on real ARM64 hardware yet.
+An earlier version has passed the full end-to-end tests on Debian 13 in an emulated ARM64 machine (QEMU). The system call filter was checked there too, except for 32-bit programs. It has not been run on real ARM64 hardware yet.
 
-### Mac app
+### Mac app, older version
 
-Capillary for Mac is one window with the [dashboard](#dashboard). The engine needs Linux, so the app runs it in a small virtual machine.
+This app in `macos/` came before the one [above](#on-macos), and shows the web dashboard. It stays until the new one replaces it. It is one window with the [dashboard](#dashboard). The engine needs Linux, so the app runs it in a small virtual machine.
 
 > **Not tried on a Mac yet.** The virtual machine passes its tests in an emulator, but the app and the DMG were written on Linux and have not been built or opened on a Mac.
 
@@ -122,7 +349,7 @@ macOS remembers this for that copy of the app. To avoid it for others, [sign and
 
 **Limits.** The `docker` command on the Mac is not connected to Capillary, so use the dashboard. "Share this computer's network" shares the virtual machine's network, so ports opened that way are not reachable from the Mac. Publish them instead.
 
-**Published ports.** `8080:80` opens port 8080 on the Mac, but only for the Mac itself. This differs from Docker, where other computers can reach it too. If a port cannot be opened, for example because another program uses it or because it is below 1024, the window says which one and why.
+**Published ports.** `8080:80` opens port 8080 on the Mac, but only for the Mac itself. This differs from Docker, where other computers can reach it too. Only TCP over IPv4 works, and the rest is refused. If a port cannot be opened, for example because another program uses it or because it is below 1024, the window says which one and why.
 
 **Your data.** Images and containers are in `~/Library/Application Support/Capillary`, and logs in `~/Library/Logs/Capillary`. Installing a newer version keeps them.
 
@@ -140,10 +367,13 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 
 `sudo capillary` prints a link such as `http://127.0.0.1:7117/#token=...`. Open it to run and look after containers in the browser:
 
-- **Containers:** CPU and memory with a line for the last 2 minutes, search, sorting, and buttons to start, stop, restart and remove.
-- **Details:** click a container for its settings, larger charts and its live log. The log has colours, search and download. Environment values stay hidden until you ask for them.
+- **Containers:** CPU and memory with a line for the last 2 minutes, health, search, sorting, and buttons to start, stop, pause, restart and remove.
+- **Compose projects:** their containers stand together below the project's name, with buttons for the whole project. Starting and stopping keeps the order of `depends_on` and waits for health checks, as Compose does. Removing a project keeps its volumes, unless you tick them.
+- **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
 - **Images:** pull with progress for each layer, see which containers use an image, and clean up untagged ones.
-- **Run a container:** a form for ports, variables, volumes and limits. It also shows the same run as a `cap-docker` command to copy.
+- **Volumes and networks:** see which containers use them, create, remove, and clean up unused ones. Before a volume goes, the page says that its data is lost. When it cleans up, it only takes volumes with a name if you pick them.
+- **Run a container:** a form for networks, TCP and UDP ports, variables, volumes, limits and the restart policy. It also shows the same run as a `cap-docker` command to copy.
+- **Private images:** sign in to a registry from the form or after a failed pull. The page keeps the password in memory until you close or reload it. It is not saved, and not part of the command that the form shows.
 
 It works on a phone-sized window, in light and dark, and with the keyboard alone. Press `?` for the shortcuts. The lines start when you open the page, because the engine keeps no history.
 
@@ -153,22 +383,50 @@ It can run next to Docker. It has its own socket, and keeps its files in `/var/l
 
 ## How it compares
 
-Measured on one Linux machine on 23 December 2026 with `alpine true` and networking off. Docker was 29.10.1.
+Measured on 24 December 2026 on one x86-64 Linux machine with 4.9 GB of memory, with networking and all protections on. Docker was version 29.9.1. It ran in the same place, with its own empty data folder, one engine after the other. Times include about 25 ms for the `docker` command itself. They are medians of 20 runs, or 5 for builds and pulls.
 
 | | Capillary | Docker Engine |
 |---|---|---|
-| Engine memory, idle | 1.6 MB | 151 MB |
-| Engine memory, 10 containers | 1.6 MB | 204 MB |
-| `docker run --rm`, median of 20 | 44 ms | 175 ms |
+| Engine memory, just started | 3.1 MB | 121 MB |
+| Engine memory, 10 containers | 4.0 MB | 226 MB |
+| Engine memory, 10 containers with a published port | 4.0 MB | 281 MB |
+| `docker run --rm alpine true` | 51 ms | 667 ms |
+| The same with a published port | 66 ms | 844 ms |
+| The same without networking | 39 ms | 490 ms |
+| `docker exec` | 30 ms | 71 ms |
+| Build of 4 steps with 20 MB of files, own builder | 1.0 s | 6.1 s |
+| The same with BuildKit | 2.6 s | 5.2 s |
+| Pull of `python:3.12-slim` from a registry on this computer | 0.9 s | 2.3 s |
+| From this computer to a published port, `iperf3` | 21.3 Gbit/s | 20.8 Gbit/s |
+| From another network namespace | 18.7 Gbit/s | 19.4 Gbit/s |
 
-With networking on, Capillary takes 51 ms. Docker does more in that time, including system call filtering. These numbers will rise as features are added. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
+The memory is that of all processes of the engine (PSS), without the containers' own. For Docker, those are `dockerd`, `containerd` and a helper or two for each container. Docker's times vary more than this from one system to the next: an earlier measurement with version 29.10.1 gave 175 ms for a run without networking, so expect other ratios on yours. BuildKit is not part of these numbers. It runs in a container of its own, and only while something is built with it.
+
+On a Mac with an M-series processor, `docker run --rm` took about 27 ms with networking in an earlier version, and about 53 ms with a volume. The dashboard adds 0.6 MB while it is open, and 1 MB with a log on screen.
+
+### What has been run
+
+[`tests/RESULTS.md`](tests/RESULTS.md) lists 66 popular images and 18 projects from [docker/awesome-compose](https://github.com/docker/awesome-compose) with their results. Each image had to do its work: databases answered a query, web servers a request, and languages ran a program. The Compose files were not changed. `tests/images.sh` and `tests/projects.sh` repeat this.
+
+These tools were tried with the engine's socket too:
+
+- **[Testcontainers](https://testcontainers.com) for Node 12:** Postgres, Redis, networks, copying files, building an image, and its own cleanup.
+- **The [devcontainer](https://github.com/devcontainers/cli) command:** a dev container with a Dockerfile, a feature and a command after creation, with `DOCKER_BUILDKIT=0 devcontainer up --buildkit never`. With BuildKit it fails, for the reason [below](#known-problems).
+
+Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`. On Linux they need `sudo`, because only root can open that socket.
 
 ## How it works
 
-- **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections and for finished containers.
+- **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections, for finished containers, and for the next restart or health check that is due.
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
-- **No helper per container.** The daemon adopts each container directly, and containers write straight to their log files. Only containers with a terminal (`-t`) or published ports (`-p`) need one extra process, which takes about 0.7 MB.
-- **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks.
+- **No helper per container.** The daemon adopts each container directly. Published ports need none either.
+- **The kernel forwards published ports.** The engine writes a firewall rule for each. The daemon also holds a socket for each, so that no other program can take the port. What the rules cannot pass on arrives at that socket: connections to `::1`, and IPv6 clients of a container without IPv6. For those, the daemon starts a small process that copies the data and ends ten seconds after the last one.
+- **A group for each container,** at `/sys/fs/cgroup/capillary/ID`. It has the limits and the rules for devices. A program starts right inside of its group, because moving it there later would take up to 30 ms.
+- **One process for all logs.** It reads the output of every container, also from terminals, and adds the time to it. It runs only while there are containers. The daemon holds a copy of every pipe, and of what is just being written. So if this process dies, the next one goes on where it stopped, and no container notices. Only a terminal can lose the few bytes read in that very moment.
+- **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
+- **No waiting for the disk where nothing has to last.** Containers with `--rm` and the steps of a build are deleted after a crash of the computer anyway. So `fsync` does nothing in their files, and their end does not write out the disk. Containers with a volume or a mounted folder are left out of this, because what they write there stays. Linux before 5.10 cannot do this, so there they are slower.
+- **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks. That happens in a process of its own, locked into the new layer's folder and limited to 1 GB of memory.
+- **Layers are not kept twice.** `push` needs the exact archive that a layer came from. The engine only keeps what the unpacked files don't tell, such as their order and the headers, compressed in `recipes`. For five common images with 525 MB of files, that took 0.7 MB.
 
 | File | What it does |
 |---|---|
@@ -176,45 +434,156 @@ With networking on, Capillary takes 51 ms. Docker does more in that time, includ
 | `api.blood` | The Docker API calls |
 | `http.blood` | A small HTTP server |
 | `build.blood` | Building images from a Dockerfile |
+| `caches.blood` | `RUN --mount` in it, and the caches that stay |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
-| `run.blood` | Namespaces, overlayfs, limits, starting and stopping |
-| `net.blood` | Container networking and published ports |
+| `settings.blood` | Limits, capabilities and other options of a container, and refusing the rest |
+| `run.blood` | Namespaces, overlayfs, devices, starting and stopping |
+| `cgroups.blood` | Control groups: limits, rules for devices, and what a container uses |
+| `seccomp.blood` | The system call filter |
+| `profile.blood`, `seccomp/` | Docker's rules for it. `seccomp/update.py` writes `profile.blood` |
+| `apparmor.blood` | The AppArmor profile |
+| `life.blood` | Restart policies, `stop`, `wait`, `pause`, `rename` and `update` |
+| `health.blood` | Health checks |
+| `logs.blood` | Logs, `docker logs` and `attach` |
+| `events.blood` | `docker events` |
+| `volumes.blood` | Volumes |
+| `copy.blood` | `docker cp` |
+| `changes.blood` | `docker diff`, `export`, `commit` and `history` |
+| `prune.blood` | Filters, and the `prune` commands |
+| `inspect.blood` | `docker inspect`, `info` and `top` |
+| `usage.blood` | `docker stats` and `docker system df` |
+| `networks.blood` | Networks, and which containers are on them |
+| `net.blood` | Bridges and firewall rules |
+| `ports.blood` | Published ports: reading `-p`, holding the ports, and what the firewall rules cannot pass on |
+| `address.blood` | IPv4 and IPv6 addresses |
+| `dns.blood` | Container names |
 | `registry.blood` | Downloading and unpacking images |
+| `remote.blood` | Talking to a registry: logins, tokens, and trying again |
+| `push.blood` | `docker push` |
+| `layers.blood` | Turning a layer's folder back into an archive |
+| `archive.blood` | `docker save`, `load` and `import` |
+| `platform.blood` | Images for another processor, and finding an emulator |
 | `store.blood` | The files on disk |
 | `sys.blood` | System calls |
-| `mac.blood` | The daemon on macOS |
-| `mac/` | Its window, a separate Blood package |
-| `macos/guest` | The small Linux virtual machine for the Mac app |
-| `macos/app` | The Mac app, in Swift |
+| `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
+| `vm/decide.blood` | Its options, and when it sleeps and wakes up |
+| `vm/guest` | The Linux system in that virtual machine |
+| `vm/guest/memory.blood` | How much memory goes back to macOS |
+| `vm/package.sh` | Builds the Mac app and its DMG |
+| `mac/` | The window on macOS, a separate Blood package |
+| `macos/guest` | The small Linux virtual machine for the older Mac app |
+| `macos/app` | The older Mac app, in Swift |
 | `macos/package.sh` | Builds the app and `Capillary.dmg`, on a Mac |
-| `vm/` | Work in progress: another small Linux VM for macOS, started by a Blood program, that runs Capillary's own engine. Neither `install.sh` nor the Mac app uses it yet. `vm/guest/` builds its Linux image |
 
 ## What is missing
 
-- **Custom networks, container names in DNS, and UDP or IPv6 ports.**
-- **Compose, restart policies, CPU limits, health checks and registry logins.**
-- **A system call filter (seccomp) and user namespaces.** Containers get separate namespaces, fewer privileges and hidden kernel files, but isolation is weaker than Docker's.
-- **In the Mac app:** Intel processors, the `docker` command, and ports that other computers can reach.
+- **SCTP ports, and network drivers other than `bridge`, `host` and `none`.**
+- **Logging drivers other than `json-file`, `local` and `none`,** and the logging options `compress`, `tag`, `labels`, `env` and `mode=non-blocking`.
+- **`docker search`,** and `rm --link`.
+- **`--platform` for `save`, `load`, `push` and `image inspect`.** The Docker CLI wants a newer version of the API for those. They work on all platforms of an image.
+- **These options of `docker run`:** `--gpus`, `--cgroup-parent`, `--userns` other than `host`, `--runtime` other than `runc`, `--storage-opt`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--oom-kill-disable`, `--link-local-ip`, `--isolation`, `--umask`, `--volume-driver` other than `local`, and `--link` on the default network. `--memory-swappiness` only works with cgroup v1, and `--blkio-weight-device` depends on the disk's scheduler.
+- **Mounts of an image** (`--mount type=image`), which came with a later version of Docker's API, and options of volume drivers.
+- **In Capillary's own builder:** options for limits, extra hosts, security or a cache from another image, `RUN --mount` with a secret or SSH key, `ONBUILD`, `ADD` from Git, and another `# syntax`. [BuildKit](#build-an-image) does all of these.
+- **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
+- **User namespaces, running without root, and SELinux.** See [Security](#security).
+- **On macOS:** Macs with an Intel processor, and ports on IPv6 addresses.
 - **A Windows app.**
 
-Options it does not support are refused with an error, not ignored.
+Options it does not support are refused with an error, not ignored. `tests/options.sh` tries every option that `docker run --help` lists.
 
-Known problems:
+### Compared with Docker's API
 
+Capillary speaks version 1.44 of the [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.44/). These calls are missing:
+
+| Calls | Used by |
+|---|---|
+| `GET /images/search` | `docker search` |
+| `GET /containers/{id}/attach/ws` | Web pages. The dashboard has a way of its own |
+| `GET /distribution/{name}/json` | Swarm, and some tools that look at an image before they pull it |
+| `POST /session`, `POST /grpc` | A BuildKit inside of the engine. buildx sees that there is none, and starts one in a container |
+| `PUT /volumes/{name}` | Cluster volumes |
+| `/plugins` | `docker plugin` |
+| `/swarm`, `/nodes`, `/services`, `/tasks`, `/secrets`, `/configs` | Swarm |
+
+In the calls that are there, these settings are refused by name:
+
+| Call | Settings |
+|---|---|
+| `POST /containers/create` | The options above, `NetworkDisabled`, `KernelMemoryTCP`, lists of your own for `MaskedPaths` and `ReadonlyPaths`, `BindOptions` other than `CreateMountpoint`, `Mounts` of the types `npipe` and `cluster`, `GwPriority` and `DriverOpts` of a network |
+| `POST /containers/{id}/update` | Everything but the restart policy and the limits for memory, processors and processes |
+| `POST /commit` | A config in the body. `changes` works |
+| `POST /build` | `remote`, `extrahosts`, `cachefrom`, `memory`, `memswap`, `cpushares`, `cpusetcpus`, `cpuperiod`, `cpuquota`, `shmsize`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
+| `POST /build/prune` | `keep-storage`, and filters other than `until` and labels |
+| `POST /volumes/create` | `Driver` other than `local`, `DriverOpts`, `ClusterVolumeSpec` |
+| `POST /networks/create` | See [Networking](#networking) |
+| `PUT /containers/{id}/archive` | `copyUIDGID` for a container with its own user |
+
+### Known problems
+
+- **BuildKit does not see images that are only in Capillary.** It runs in a container of its own, so a `FROM my-base` that you built or loaded fails there with `pull access denied`. Capillary's own builder uses them: `DOCKER_BUILDKIT=0`, which `cap-docker` sets. With Docker, both work.
+- `docker images` and `image inspect` show the size of the download, and not that of the unpacked files. `docker system df` shows real sizes.
+- If another program clears the whole firewall, published ports and the separation of networks are gone until Capillary is started again.
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
-- Published connections reach the container from the engine's address, so it does not see the client's.
-- `sudo` and other set-user-ID programs don't gain privileges inside a container.
-- A program that runs `echo x > /dev/stdout` clears its earlier log.
-- Restarting the daemon stops running containers.
-- Process limits have been tested with cgroup v1 only. WSL2 and most current systems use v2. Memory limits have been tested with both.
+- A container that is only on `--internal` networks cannot reach the published ports of other containers.
+- On a Mac, a container does not see the address of a client, but the one of its network's gateway.
+- Restarting the daemon stops running containers, which get up to 10 seconds to finish. Those with a restart policy start again.
+- Device files in an image are left out, and `pull` says so. So are the few file attributes that only mean something to another system, such as SELinux labels.
+- With cgroup v1, only limits for processes and the rules for devices have been tested in this version. `docker stats` shows no block I/O there. Nothing has been tested in WSL2 yet since each container has a group.
 
 ## Tests
 
-With the daemon running:
-
 ```sh
-sudo ./tests/e2e.sh     # Linux
-./tests/mac.sh          # macOS
+sudo ./tests/e2e.sh      # Linux, with the daemon running
+sudo ./tests/options.sh  # Linux, with the daemon running. Every option of docker run, compared with Docker if that runs too
+sudo ./tests/security.sh # Linux, with the daemon running. One check or more for each protection
+sudo ./tests/registry.sh # Linux, with the daemon running. Logins, push, and downloads that go wrong
+sudo ./tests/archive.sh  # Linux, with the daemon running. save, load, import, hostile archives, and images for another processor
+sudo ./tests/network.sh  # Linux, with the daemon running. Published ports, IPv6 and firewall rules. Restarts the daemon
+sudo ./tests/build.sh    # Linux, with the daemon running. Both builders, compared with each other, and BuildKit's idle stop
+sudo ./tests/logs.sh     # Linux, with the daemon running. Logs, their limits, and the process that writes them
+sudo -E ./tests/dashboard.sh # Linux, with the daemon running. The dashboard in a real browser: CHROME=/path/to/chrome names it
+sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which stops all containers
+./tests/mac.sh           # macOS, after vm/package.sh app. Starts its own virtual machine
+sudo ./tests/images.sh   # Linux, with the daemon running. 66 popular images, about 12 GB of downloads. Goes on after a stop
+sudo ./tests/projects.sh # Linux, with the daemon running. 18 real Compose projects, about 5 GB. Goes on after a stop
+sudo ./tests/guest.sh    # Linux, after vm/guest/build.sh. The Mac's virtual machine in QEMU: its memory, sleep, clock and disk
+sudo ./tests/fakemac.sh  # Linux, after vm/guest/build.sh. The Mac's program, with a stand-in for macOS
 ```
 
-On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
+`e2e.sh` and `mac.sh` include Compose, with a Postgres, Redis and web app stack, if its plugin is installed, on Linux for root. Otherwise they say that they skip it. On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
+
+`registry.sh` uses a `registry:2` container and a small registry in Python that misbehaves on purpose. With `REAL=1` it also starts a second, private Docker engine, if `dockerd` is installed, and runs the pushed images there. It needs the ports 5017 to 5019.
+
+`archive.sh` loads an image of 1 GB and measures the engine's memory meanwhile. If an emulator is registered, it runs an image for the other processor, and otherwise it checks what the error says. With `REAL=1`, images also go from a second, private Docker engine to Capillary and back.
+
+`network.sh` plays another computer with a second network namespace. It compares all firewall rules before and after, so no other program should change them meanwhile.
+
+`dashboard.sh` needs Compose, Node 22 or newer, and a Chromium. It clicks through every view next to a Compose project, and compares what the run form starts with what its command starts. It also looks for errors in the console, for parts that stick out at five window widths, and for controls without a name for screen readers. `SHOTS=DIR` saves pictures.
+
+`build.sh` needs the buildx and Compose plugins. It builds each file in `tests/build` with both builders, and compares every file in the images. If BuildKit was not there before, it downloads it and removes it at the end.
+
+`logs.sh` compares `docker logs` with what Docker shows. With `REAL=1` it asks a second, private Docker engine too.
+
+`e2e.sh` runs four of its parts at a time and takes about a minute. `sudo ./tests/e2e.sh life build` runs only the parts you name, and `JOBS=1` runs one after another. Checks that look at the whole engine are in the part `last`, which runs alone at the end.
+
+`guest.sh` and `fakemac.sh` need `qemu-system-aarch64` and vhost-vsock, and take about a minute and a half each. On Linux, `vm/guest/build.sh` fails at its last step, which needs macOS, but what these tests use is there by then. `fakemac.sh` ports the program in `vm/` to Linux, and `fakemac/fake.c` answers in the place of Apple's Virtualization framework. It stops with an error if the program asks for something that macOS would refuse, such as pausing twice. It cannot show whether macOS really does what it is asked. `blood test` in `vm`, `vm/guest` and `mac` checks the decisions: when to sleep and wake up, and how much memory goes back.
+
+### To try on a Mac
+
+Nobody has run these parts on a Mac yet. The Linux guest was booted in QEMU, with an emulator in the place of Rosetta. After `vm/package.sh app`, `tests/mac.sh` checks step 1, step 9, and step 2 or 3, depending on whether the Mac has Rosetta.
+
+1. **It still starts.** `cap-docker version` answers within a few seconds. If not, look into `~/.capillary/vm/console.log`.
+2. **With Rosetta:** `cap-docker run --rm --platform linux/amd64 alpine uname -m` prints `x86_64`.
+3. **Without Rosetta,** the same command fails with an error that names `softwareupdate --install-rosetta`.
+4. **After installing it,** quit Capillary and start it again. The command from step 2 works.
+5. **A larger program:** `cap-docker run --rm --platform linux/amd64 python:3.12-slim python -c 'import ssl, sqlite3; print(42)'` prints 42.
+6. **A build:** `cap-docker build --platform linux/amd64 .` works with a `RUN` step.
+7. **BuildKit:** `DOCKER_BUILDKIT=1 cap-docker build -t t .` works, and `cap-docker run --rm t` runs the image. This has never run in the Mac's virtual machine.
+8. **An image of an existing Docker:** `docker save IMAGE | cap-docker load`, then run it.
+9. **Memory and sleep:** `tests/mac.sh` checks that the memory of a container goes back, that the virtual machine sleeps, that it wakes up within half a second with the right clock and working ports, and that wrong sizes are refused. It prints the numbers.
+10. **The Mac's own sleep:** `NAP=1 tests/mac.sh` also sends the Mac to sleep once. Wake it up after a minute or more. The clock and a published port must then be right.
+11. **The window** says that the engine is asleep about a minute after the last container stopped. Running a container from there wakes it up. A Compose project has a line of its own, with **Stop all** and **Start all**.
+12. **The engine's socket in a container:** `cap-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock docker:cli ps` lists that container.
+13. **Real projects:** `cap-docker compose up -d --build` works in `nginx-golang-postgres` and `react-express-mongodb` of [docker/awesome-compose](https://github.com/docker/awesome-compose), and their pages open in Safari.
+14. **Closed to others:** with two virtual machines or another computer on the Mac's network, a container without published ports cannot be reached, and a port published on `127.0.0.1` neither.
+15. **The app over a night:** the next morning, `cap-docker run --rm alpine date` answers at once with the right time, and Activity Monitor shows no processor time for the virtual machine while it sleeps.

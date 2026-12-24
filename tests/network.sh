@@ -1,0 +1,225 @@
+#!/bin/bash
+# Checks published ports and networks over IPv4 and IPv6, with a second network namespace as another computer.
+# Needs root, the Docker CLI, python3, iproute2 and a running capillary daemon, which it restarts: that stops all of its containers.
+# In a network namespace of its own, PRIVATE=1 also tries both ways in which a bridge can treat its own traffic.
+cd "$(dirname "$0")/.." || exit 1
+export DOCKER_HOST=unix:///run/capillary.sock DOCKER_BUILDKIT=0
+IMG=${IMG:-mirror.gcr.io/library/python:3.12-slim}
+docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
+SLOW=${SLOW:-1}
+pass=0; fail=0
+t() { timeout -k 1 $((20*SLOW)) docker "$@"; }
+check() { # name, wanted, got
+  if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
+until_() { local v; for _ in $(seq $((50*SLOW))); do v=$(eval "$1"); [ "$v" == "$2" ] && break; sleep .1; done; echo "$v"; }
+d=$(mktemp -d); O=capnet # the namespace that is the other computer
+tidy() { kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
+trap tidy EXIT
+six=; [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" == 0 ] && six=1
+
+# Answers over TCP and UDP on each port it gets, with the client's address and the port.
+cat >"$d/who.py" <<'P'
+import select, socket, sys
+all = {}
+for p in map(int, sys.argv[1:]):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET6, kind); s.setsockopt(41, 26, 0); s.setsockopt(1, 2, 1); s.bind(("::", p)); all[s] = p
+        if kind == socket.SOCK_STREAM: s.listen(50)
+while True:
+    for s in select.select(list(all), [], [])[0]:
+        say = lambda a: ("%s %d" % (a[0].replace("::ffff:", ""), all[s])).encode()
+        if s.type == socket.SOCK_STREAM: c, a = s.accept(); c.sendall(say(a)); c.close()
+        else: _, a = s.recvfrom(99); s.sendto(say(a), a)
+P
+# Asks PROTOCOL/ADDRESS/PORT and prints each answer, or - if there is none.
+cat >"$d/ask.py" <<'P'
+import socket, sys
+for what in sys.argv[1:]:
+    proto, ip, port = what.split("/")
+    try:
+        s = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM)
+        s.settimeout(1.5); s.connect((ip, int(port))); s.send(b"x") if proto == "udp" else None; print(s.recv(99).decode() or "-")
+    except OSError: print("-")
+P
+here() { python3 -I "$d/ask.py" "$@" | xargs; }
+away() { ip netns exec $O python3 -I "$d/ask.py" "$@" | xargs; }
+in_() { local c=$1; shift; nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$c")" -n python3 -I "$d/ask.py" "$@" | xargs; }
+who() { local n=$1 p=$2; shift 2; t run -d --name "$n" -v "$d:/t:ro" "$@" "$IMG" python3 -I /t/who.py $p; } # name, ports, options
+addr() { docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").${3:-IPAddress}}}" "$1"; }
+listens() { until_ "in_ $1 tcp/127.0.0.1/$2" "127.0.0.1 $2" >/dev/null; }
+
+pid=$(pgrep -xo capillary); mapfile -d '' -t args <"/proc/$pid/cmdline"; cp "/proc/$pid/exe" "$d/capillary"
+stop() { kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done; }
+start() { (umask 077; exec setsid "$d/capillary" "${args[@]:1}" >"$d/engine.log" 2>&1 </dev/null) & pid=$!; disown
+  for _ in $(seq $((100*SLOW))); do t version >/dev/null 2>&1 && break; sleep .05; done; }
+# The firewall without counters and empty tables, the settings the engine changes, and its bridges
+rules() { for x in iptables ip6tables; do $x-save 2>/dev/null | sed -n -e 's/ \[[0-9:]*\]$//' -e '/^-A/p' -e '/^:/p' | grep -v '^:[A-Z]* ACCEPT$'; done
+  cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null; ls /sys/class/net | grep '^cap[0n]' ; }
+
+docker image inspect "$IMG" >/dev/null 2>&1 || timeout 200 docker pull -q "$IMG" >/dev/null
+docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-b capt-in capt-4 capt-s >/dev/null 2>&1
+stop TERM; rules >"$d/before"; start
+
+ip netns add $O; ip link add capo0 type veth peer name capo1 netns $O; ip addr add 198.18.7.1/24 dev capo0; ip link set capo0 up
+ip -n $O addr add 198.18.7.2/24 dev capo1; ip -n $O link set capo1 up; ip -n $O link set lo up
+H4=198.18.7.1; H6=2001:db8:7::1
+[ $six ] && { ip addr add $H6/64 dev capo0 nodad; ip -n $O addr add 2001:db8:7::2/64 dev capo1 nodad; }
+
+if [ $six ]; then v6=--ipv6; else v6=; echo "skipped: IPv6, which this computer has turned off"; fi
+docker network create $v6 capt-a >/dev/null; docker network create $v6 capt-b >/dev/null
+docker network create --internal $v6 capt-in >/dev/null; docker network create capt-4 >/dev/null
+was=$(pgrep -xc capillary)
+who capt-1 "80 81 90 91 92" --network capt-a -p 18100:80 -p 18100:80/udp -p 127.0.0.1:18101:81 -p 127.0.0.1:18101:81/udp -p 18110-18112:90-92 -p 18110-18112:90-92/udp -p $H4:18103:80 >/dev/null &
+who capt-2 80 --network capt-b -p 18120-18121:80 >/dev/null &
+who capt-3 80 --network capt-b -p 18120-18121:80 >/dev/null &
+who capt-4 80 --network capt-4 -p 18130:80 -p 18130:80/udp >/dev/null &
+who capt-5 80 --network capt-in >/dev/null &
+who capt-6 80 --network capt-a >/dev/null &
+wait; for c in 1 2 3 4 5 6; do listens capt-$c 80 & done; wait
+
+# ---- Who the container sees
+check "client address"           "198.18.7.2 80 198.18.7.2 80" "$(away tcp/$H4/18100 udp/$H4/18100)"
+[ $six ] && check "client address, IPv6" "2001:db8:7::2 80 2001:db8:7::2 80" "$(away tcp/$H6/18100 udp/$H6/18100)"
+g=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' capt-a)
+check "from localhost"           "$g 80 $g 80 $g 81 $g 81" "$(here tcp/127.0.0.1/18100 udp/127.0.0.1/18100 tcp/127.0.0.1/18101 udp/127.0.0.1/18101)"
+check "one address only"         "$H4 80 -" "$(here tcp/$H4/18103 tcp/127.0.0.1/18103)"
+check "range to range"           "90 91 92 90 91 92" "$(away {tcp,udp}/$H4/1811{0,1,2} | xargs -n2 | cut -d' ' -f2 | xargs)"
+two=$(docker port capt-2 80 | sed -n 's/^0.0.0.0://p'); three=$(docker port capt-3 80 | sed -n 's/^0.0.0.0://p')
+check "one of a range"           "18120 18121 80 80" "$(printf '%s\n' "$two" "$three" | sort | xargs) $(away tcp/$H4/18120 tcp/$H4/18121 | xargs -n2 | cut -d' ' -f2 | xargs)"
+check "a range that is full"     "125 1" "$(o=$(t run --rm -p 18120-18121:80 "$IMG" true 2>&1); echo $? $(echo "$o" | grep -c 'all of these ports are already allocated'))"
+check "no process for a port"    "0" "$(($(until_ 'pgrep -xc capillary' $((was+2))) - was - 2))" # those for logs and names
+
+# ---- What needs a relay, because the kernel cannot translate it
+if [ $six ]; then
+  check "from ::1"               "80 80" "$(here tcp/::1/18100 udp/::1/18100 | xargs -n2 | cut -d' ' -f2 | xargs)"
+  check "IPv6 to a container without" "80 80 80" "$(away tcp/$H6/18130 udp/$H6/18130 tcp/$H6/18130 | xargs -n2 | cut -d' ' -f2 | xargs)"
+  who capt-r 80 --network capt-4 -p 18160:80 >/dev/null; listens capt-r 80
+  here tcp/::1/18160 >/dev/null; relayed=$(date +%s); relay=$(pgrep -xn capillary)
+fi
+
+# ---- What must stay closed
+echo 1 >/proc/sys/net/ipv4/conf/capo0/route_localnet # The worst case, which Kubernetes sets for all.
+ip netns exec $O sh -c "echo 1 >/proc/sys/net/ipv4/conf/all/route_localnet; ip route del local 127.0.0.0/8; ip route del local 127.0.0.1; ip route add 127.0.0.0/8 via $H4" 2>/dev/null
+python3 -I "$d/who.py" 18199 & until_ 'here tcp/127.0.0.1/18199' '127.0.0.1 18199' >/dev/null
+check "localhost only"           "- - 127.0.0.1" "$(away tcp/$H4/18101 udp/$H4/18101) $(ip netns exec $O ip route get 127.0.0.1 | grep -o '^127.0.0.1')"
+check "localhost only, from a neighbour that asks for 127.0.0.1" "198.18.7.2 18199 - -" "$(away tcp/127.0.0.1/18199 tcp/127.0.0.1/18101 udp/127.0.0.1/18101)"
+p=$(docker inspect -f '{{.State.Pid}}' capt-6)
+nsenter -t "$p" -n sh -c "ip route add 127.0.0.0/8 via $g; ip route del local 127.0.0.0/8; ip route del local 127.0.0.1" 2>/dev/null
+check "a container cannot reach localhost" "- -" "$(in_ capt-6 tcp/127.0.0.1/18199 tcp/127.0.0.1/18101)"
+nsenter -t "$p" -n ip route del 127.0.0.0/8 via "$g"
+on() { cat "/proc/sys/net/ipv4/conf/$(ls /sys/class/net | grep "$(docker network inspect -f '{{.Id}}' "$1" | cut -c1-10)")/route_localnet"; }
+docker network create capt-s >/dev/null; who capt-n 80 --network capt-s >/dev/null; without=$(on capt-s); t rm -f capt-n >/dev/null
+# A neighbour that never ends its connection. What the kernel still knows of it would pass the firewall, also when another container
+# with ports that are not published has the address.
+who capt-o 80 --network capt-s -p 18170:80 >/dev/null; listens capt-o 80; old=$(addr capt-o capt-s)
+check "only networks with published ports lead to localhost" "0 1" "$without $(on capt-s)"
+ip netns exec $O iptables -A OUTPUT -p tcp --sport 45678 --tcp-flags RST RST -j DROP
+ip netns exec $O python3 -I -c 'import socket, struct, sys
+s = socket.socket(); s.bind(("", 45678)); s.connect((sys.argv[1], 18170)); s.recv(99); s.setsockopt(1, 13, struct.pack("ii", 1, 0)); s.close()' $H4
+flows() { grep -c 'sport=45678 ' /proc/net/nf_conntrack; }
+if [ -r /proc/net/nf_conntrack ]; then
+  known=$(flows); t rm -f capt-o >/dev/null; who capt-n 80 --network capt-s >/dev/null
+  check "the next container with an address gets no old connections" "1, then 0 at the same address" "$known, then $(flows) at $([ "$old" == "$(addr capt-n capt-s)" ] && echo the same) address"
+else echo "skipped: old connections, because this kernel does not list them"; fi
+t rm -f capt-o capt-n >/dev/null 2>&1; docker network rm capt-s >/dev/null
+one=$(addr capt-1 capt-a); b2=$(addr capt-2 capt-b); in5=$(addr capt-5 capt-in)
+ip -n $O route add 10.0.0.0/8 via $H4; ip -n $O route add 192.168.0.0/16 via $H4
+check "not published, from outside" "- - -" "$(away tcp/$one/80 udp/$one/80 tcp/$in5/80)"
+check "networks are apart"       "- - - $one 80" "$(in_ capt-1 tcp/$b2/80 udp/$b2/80 tcp/$in5/80 tcp/$one/80)"
+check "internal has no way out through a port" "- -" "$(in_ capt-5 tcp/$H4/18100 tcp/198.18.7.2/80)"
+if [ $six ]; then
+  one6=$(addr capt-1 capt-a GlobalIPv6Address); b6=$(addr capt-2 capt-b GlobalIPv6Address); in6=$(addr capt-5 capt-in GlobalIPv6Address)
+  ip -n $O -6 route add fd00::/8 via $H6
+  check "not published, IPv6"    "- - -" "$(away tcp/$one6/80 udp/$one6/80 tcp/$in6/80)"
+  check "networks are apart, IPv6" "- - - $one6 80" "$(in_ capt-1 tcp/$b6/80 udp/$b6/80 tcp/$in6/80 tcp/$one6/80)"
+  check "internal has no way out, IPv6" "- 0" "$(in_ capt-5 tcp/$H6/18100) $(nsenter -t "$(docker inspect -f '{{.State.Pid}}' capt-5)" -n ip -6 route | grep -c default)"
+  check "no IPv6 where there is none" "0" "$(nsenter -t "$(docker inspect -f '{{.State.Pid}}' capt-4)" -n ip -6 addr show dev eth0 | grep -c inet6)"
+fi
+
+# ---- Between containers, through this computer's address
+through() {
+  check "another network's port$1" "80 80 80" "$(in_ capt-2 tcp/$H4/18100 udp/$H4/18100 tcp/$H4/18130 | xargs -n2 | cut -d' ' -f2 | xargs)"
+  check "a neighbour's port$1"   "80 80" "$(in_ capt-6 tcp/$H4/18100 udp/$H4/18100 | xargs -n2 | cut -d' ' -f2 | xargs)"
+  check "its own port$1"         "80 80" "$(in_ capt-1 tcp/$H4/18100 udp/$H4/18100 | xargs -n2 | cut -d' ' -f2 | xargs)"
+  [ $six ] && check "the same with IPv6$1" "80 80 80" "$(for c in 2 6 1; do in_ capt-$c tcp/$H6/18100; done | cut -d' ' -f2 | xargs)"; }
+b=/proc/sys/net/bridge/bridge-nf-call
+if [ "$PRIVATE" ] && [ -e $b-iptables ]; then
+  for v in 0 1; do echo $v >$b-iptables; echo $v >$b-ip6tables; through ", bridge-nf-call $v"; done
+else through ""; fi
+
+# ---- Names and addresses
+if [ $six ]; then
+  hosts() { t exec "$1" python3 -I -c 'import socket,sys; print(*sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET6)}))' "$2"; }
+  check "AAAA"                   "$(addr capt-6 capt-a GlobalIPv6Address)" "$(hosts capt-1 capt-6)"
+  check "IPv6 address to name"   "capt-6.capt-a" "$(t exec capt-1 python3 -I -c 'import socket,sys; print(socket.gethostbyaddr(sys.argv[1])[0])' "$(addr capt-6 capt-a GlobalIPv6Address)")"
+  docker network create --ipv6 --subnet 2001:db8:99::/64 --gateway 2001:db8:99::fe --subnet 10.98.0.0/24 capt-c >/dev/null
+  t run -d --name capt-7 --network capt-c --ip6 2001:DB8:99:0::0077 "$IMG" sleep 99 >/dev/null
+  check "subnet and --ip6"       "2001:db8:99::77 2001:db8:99::fe true 2001:db8:99::77/64" "$(addr capt-7 capt-c GlobalIPv6Address) $(addr capt-7 capt-c IPv6Gateway) $(docker network inspect -f '{{.EnableIPv6}} {{range .Containers}}{{.IPv6Address}}{{end}}' capt-c)"
+  for o in "--ipv6 --subnet 2001:db8:99:0:1::/80" "--ipv6 --subnet 2001:db8::1/64" "--subnet 2001:db8:98::/64" "--ipv6 --subnet 2001:db8:98::/64 --gateway 2001:db8:97::1"; do docker network create $o capt-x >/dev/null 2>&1; check "refused: $o" 1 $?; done
+  check "--ip6 without IPv6"     "125" "$(t run --rm --network capt-4 --ip6 fd00::7 "$IMG" true >/dev/null 2>&1; echo $?)"
+  docker network connect capt-c capt-4; check "connect to IPv6 later" "2001:db8:99::3" "$(addr capt-4 capt-c GlobalIPv6Address)"
+  docker network disconnect capt-4 capt-4; listens capt-4 80
+  check "ports follow to the network that is left" "198.18.7.2 80 2001:db8:7::2 80" "$(away tcp/$H4/18130 tcp/$H6/18130)"
+fi
+
+# ---- Ports that others have
+check "taken by a container"     "125 1" "$(o=$(t run --rm -p 18100:80/udp "$IMG" true 2>&1); echo $? $(echo "$o" | grep -c '18100/udp: port is already allocated'))"
+check "taken by another program" "125 1 125 1" "$(for p in tcp udp; do o=$(t run --rm -p 127.0.0.1:18199:80/$p "$IMG" true 2>&1); echo $? $(echo "$o" | grep -c "18199/$p: port is already allocated"); done | xargs)"
+check "refused: sctp"            "125 1" "$(o=$(t run --rm -p 18198:80/sctp "$IMG" true 2>&1); echo $? $(echo "$o" | grep -c 'only publish TCP and UDP'))"
+check "an address that is not here" "125 1" "$(o=$(t run --rm -p 198.18.99.1:18198:80 "$IMG" true 2>&1); echo $? $(echo "$o" | grep -c 'does not have that address'))"
+
+# ---- EXPOSE and -P
+printf 'FROM %s\nEXPOSE 7000-7001/udp 7002\nEXPOSE 7002/TCP\n' "$IMG" >"$d/Dockerfile"; t build -q -t capt-image "$d" >/dev/null 2>&1
+check "EXPOSE"                   "7000/udp 7001/udp 7002/tcp" "$(docker image inspect -f '{{range $k, $v := .Config.ExposedPorts}}{{$k}} {{end}}' capt-image | xargs)"
+t run -d -P --expose 7003/udp --name capt-8 capt-image sleep 99 >/dev/null
+check "-P"                       "7000/udp 7001/udp 7002/tcp 7003/udp" "$(docker port capt-8 | cut -d' ' -f1 | sort -u | xargs)"
+[ $six ] && check "the same port in both" "4" "$(docker port capt-8 | sed 's/.*://' | sort | uniq -c | awk '$1 == 2' | wc -l)"
+
+# ---- After the end
+flow() { python3 -I - "$1" <<'P'
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 18555)); s.settimeout(.05); end = time.time() + float(sys.argv[1]); last = ""
+while time.time() < end:
+    s.sendto(b"x", ("198.18.7.1", 18140))
+    try: got = s.recv(99).decode()
+    except OSError: got = "-"
+    if got != last: print(got, flush=True); last = got
+    time.sleep(.02)
+P
+}
+export -f flow; ip netns exec $O bash -c "flow $((7*SLOW))" >"$d/flow" & f=$!
+sleep .5; who capt-9 80 --network capt-a -p 18140:80/udp >/dev/null; sleep 1.5; t rm -f capt-9 >/dev/null
+# Its address goes to another one, which must not get the traffic. The next container has another address.
+t run -d --name capt-9 --network capt-a "$IMG" sleep 99 >/dev/null; who capt-10 81 --network capt-a -p 18140:81/udp >/dev/null
+# What arrives before the kernel has the rule goes through a relay, which the container sees as the client.
+wait $f; check "a UDP client that never pauses" "- 198.18.7.2 80 - 198.18.7.2 81" "$(grep -vx "$g 8[01]" "$d/flow" | xargs)"
+t rm -f capt-1 >/dev/null
+check "a port is free at once"   "free free" "$(python3 -I -c '
+import socket
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM): s = socket.socket(socket.AF_INET, kind); s.bind(("0.0.0.0", 18100)); print("free")' | xargs)"
+check "its rules are gone"       "0" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c -- '--dport 181[01]')"
+if [ $six ]; then
+  left=$((relayed + 12*SLOW - $(date +%s))); [ $left -gt 0 ] && sleep $left
+  check "a relay ends when nobody uses it" "gone 80" "$([ -d "/proc/$relay" ] || echo gone) $(here tcp/::1/18160 | cut -d' ' -f2)"
+fi
+n=$(docker network inspect -f '{{.Id}}' capt-b | cut -c1-10); t rm -f capt-2 capt-3 >/dev/null; docker network rm capt-b >/dev/null
+check "a removed network leaves nothing" "0 0" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c "$n") $(ls /sys/class/net | grep -c "$n")"
+
+# ---- Compose
+if docker compose version >/dev/null 2>&1; then
+  printf 'services:\n  a: {image: "%s", command: sleep 99, networks: [out]}\nnetworks: {out: {name: host, external: true}}\n' "$IMG" >"$d/compose.yaml"
+  dc() { t compose -p captc --project-directory "$d" "$@" 2>&1; }
+  dc up -d >/dev/null; check "Compose with the host's network" "$(readlink /proc/self/ns/net)" "$(dc exec -T a readlink /proc/self/ns/net)"; dc down -t 0 >/dev/null
+fi
+check "only one host network"    "1 1" "$(o=$(docker network create -d host capt-x 2>&1); echo $? $(echo "$o" | grep -c 'only one instance'))"
+docker network create --label capt=1 capt-p1 >/dev/null; docker network create capt-p2 >/dev/null
+check "network prune"            "capt-p1 capt-p2" "$(for o in label=capt "until=1h" "label!=capt=1"; do docker network prune -f --filter "$o" | grep -o 'capt-p[12]\|capt-in'; done | sort | xargs)"
+
+# ---- After the engine
+stop KILL; check "a crash leaves rules" "yes" "$([ "$( (iptables-save) | grep -c CAPILLARY)" -gt 0 ] && echo yes)"
+start; check "the next start removes them" "" "$(rules | diff "$d/before" - )"
+t run -d --name capt-11 -p 18150:80 "$IMG" sleep 99 >/dev/null; docker network create $v6 capt-z >/dev/null; stop TERM
+check "a stop leaves nothing"    "" "$(rules | diff "$d/before" -)"
+start; check "containers ended with it" "exited" "$(docker inspect -f '{{.State.Status}}' capt-11)"
+docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-4 capt-c capt-z >/dev/null 2>&1; docker rmi capt-image >/dev/null 2>&1
+echo "$pass passed, $fail failed"; [ $fail == 0 ]

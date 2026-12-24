@@ -1,0 +1,211 @@
+/// Volumes: folders the engine keeps for containers. The files are in `volumes/NAME`, and when the
+/// volume was made and its labels in `volume-info/NAME.json`.
+namespace capillary
+
+@derive(std.Json) struct VolumeInfo { created: i64, labels: str }
+
+pub fn vdir(name: str) -> str { "${ROOT}/volumes/${name}" }
+
+fn info_path(name: str) -> str { "${ROOT}/volume-info/${name}.json" }
+
+/// The volume a mount uses, or an empty text for a host folder.
+pub fn volume_of(b: Bind) -> str {
+    let root = vdir("")
+    if b.src.starts_with(root) { sub(b.src, root.len(), b.src.len()) } else { "" }
+}
+
+pub fn volume_name(name: str) -> str fails { Fault } {
+    let ok = !name.is_empty() && !name.starts_with(".") && name.len() < 250
+    for b in std.bytes.of_str(name) { ok = ok && (std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46) }
+    if !ok { fail fault(400, "invalid volume name: ${name}") }
+    name.clone()
+}
+
+/// Closing the result, also when this process ends, gives the lock back.
+pub fn lock_volumes() -> i32 needs { C } fails { Fault } {
+    let lock = must(try C.open(z("${ROOT}/volumes.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open volume lock")?
+    let _ = must(try C.flock(lock, 2), "volume lock")?
+    lock
+}
+
+/// Makes a volume unless it is already there.
+pub fn make_volume(name: str, labels: str) needs { C, std.sys.Fs } fails { Fault } {
+    if exists(vdir(name)) { return }
+    spit(info_path(name), std.json.encode<VolumeInfo>(VolumeInfo { created: C.time(0), labels: labels.clone() }))?
+    mkdirs(vdir(name))
+    emit("volume", "create", name, [("driver", "local")])
+}
+
+fn drop_volume(name: str) needs { C, std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove_tree(vdir(name))).ok()
+    let _ = (try C.unlink(z(info_path(name)))).ok()
+    emit("volume", "destroy", name, [("driver", "local")])
+}
+
+/// The names of the containers that use a volume, running or not.
+fn users(name: str) -> Vec<str> needs { C, std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in all_specs() { for b in s.binds { if b.src == vdir(name) { out.push(s.name.clone()); break } } }
+    out
+}
+
+/// Deletes a container's files and, with `volumes`, the ones made only for it.
+pub fn discard(s: Spec, volumes: bool) needs { C, std.sys.Fs } {
+    // Whoever waits for this waits until the folder is gone, so a file that came in the meantime must not keep it.
+    for _ in 0..100u32 { let _ = (try std.sys.Fs.remove_tree(cdir(s.id))).ok(); if !exists(cdir(s.id)) { break }; let _ = C.usleep(5000) }
+    if s.log == "none" { let _ = (try std.sys.Fs.remove_tree(log_dir(s))).ok() }
+    drop_execs(s.id)
+    for p in ["start", "check"] { let _ = (try C.unlink(z("${ROOT}/due/${p}-${s.id}"))).ok() }
+    if !volumes { return }
+    for b in s.binds { if b.anon && users(volume_of(b)).is_empty() { drop_volume(volume_of(b)) } }
+}
+
+/// Gives every empty volume of a new container what the image has at that path, as Docker does.
+/// `skip` lists paths that asked for `nocopy`.
+pub fn fill_volumes(s: Spec, skip: Vec<str>) needs { C, std.sys.Fs } fails { Fault } {
+    let todo: Vec<Bind> = []
+    for b in s.binds {
+        if volume_of(b).is_empty() || skip.contains(b.dst) { continue }
+        if ((try std.sys.Fs.list(b.src)).ok() ?? []).is_empty() { todo.push(b.clone()) }
+    }
+    if todo.is_empty() { return }
+    for d in ["upper", "work", "merged"] { mkdirs("${cdir(s.id)}/${d}") }
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        let why = try { fill(s, todo)?; "" } catch { Fault { msg, .. } => msg }
+        let _ = (try write_all(p.w, why)).ok()
+        C.exit_now(if why.is_empty() { 0 } else { 1 })
+    }
+    let _ = C.close(p.w)
+    let why = read_fd(p.r).to_str() ?? ""
+    let _ = C.close(p.r)
+    if finish(pid) != 0 { fail fault(500, "could not fill a volume: ${why}") }
+}
+
+/// Runs in a process whose file system is the container's, so links in the image cannot lead
+/// to the host's files.
+fn fill(s: Spec, todo: Vec<Bind>) needs { C, std.sys.Fs } fails { Fault } {
+    let _ = C.umask(0)
+    let _ = must(try C.unshare(0x00020000), "unshare")?
+    mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
+    let held = hold(todo)?
+    enter_root(s, false, true)?
+    for n in 0..todo.len() {
+        let from = "${todo[n].dst}/."
+        // Nothing to copy unless the image has a folder there.
+        let .Ok(st) = (try std.sys.Fs.lstat(from)) else { continue }
+        let _ = must(try C.fchdir(held[n].to_i32()), "enter volume")?
+        let c = Copier { hash: std.crypto.Sha256.new(), uid: 0, gid: 0, mode: 0, keep: true }
+        tree_copy(mut c, from, ".")?
+        let (uid, gid) = owner_of(from)?
+        let _ = must(try C.lchown(z("."), uid, gid), "chown volume")?
+        let _ = must(try C.chmod(z("."), st.mode.to_u32() & 4095), "chmod volume")?
+    }
+}
+
+/// Image paths in the form `docker inspect` uses.
+fn paths(list: Vec<str>) -> str {
+    let out = ["${q(p)}:{}" for p in list]
+    "{${std.text.join(out, ",")}}"
+}
+
+fn mounts(s: Spec) -> str {
+    let out: Vec<str> = []
+    for b in s.binds {
+        let name = volume_of(b)
+        let kind = if b.src == "tmpfs" { "\"Type\":\"tmpfs\"" } else if name.is_empty() { "\"Type\":\"bind\"" } else { "\"Type\":\"volume\",\"Name\":${q(name)},\"Driver\":\"local\"" }
+        out.push("{${kind},\"Source\":${q(if b.src == "tmpfs" { "" } else { b.src.clone() })},\"Destination\":${q(b.dst)},\"Mode\":${q(if b.ro { "ro" } else { "" })},\"RW\":${!b.ro},\"Propagation\":\"\"}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Volumes from before there was an info file have no date and no labels.
+fn info_of(name: str) -> VolumeInfo needs { C } {
+    std.json.decode<VolumeInfo>(slurp(info_path(name)) ?? "") ?? VolumeInfo { created: 0, labels: "{}" }
+}
+
+fn describe(name: str) -> str needs { C } {
+    let i = info_of(name)
+    "{\"Name\":${q(name)},\"Driver\":\"local\",\"Mountpoint\":${q(vdir(name))},\"CreatedAt\":${q(if i.created == 0 { "" } else { rfc3339(i.created) })},\"Labels\":${i.labels},\"Scope\":\"local\",\"Options\":{}}"
+}
+
+fn all_volumes() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list("${ROOT}/volumes")).ok() ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// Volumes made without a name are called by a full-length ID.
+pub fn nameless(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for b in std.bytes.of_str(name) { if !std.text.is_ascii_hexdigit(b) { return false } }
+    true
+}
+
+pub fn volume_call(conn: i32, r: Req, name: str) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    let json = "application/json"
+    if r.method == "GET" && name.is_empty() {
+        let want = filters(r)?
+        let out: Vec<str> = []
+        for v in all_volumes() {
+            let ok = true
+            for f in want {
+                let hit = f.0 == "label"
+                for w in f.1 {
+                    if f.0 == "name" { if name_matches(v, w) { hit = true }
+                    } else if f.0 == "dangling" { if (w == "true" || w == "1") == users(v).is_empty() { hit = true }
+                    } else if f.0 == "driver" { if w == "local" { hit = true }
+                    } else if f.0 == "label" { if !labelled(info_of(v).labels, w) { hit = false }
+                    } else { fail fault(501, "capillary does not support the volume filter ${f.0} yet") }
+                }
+                ok = ok && hit
+            }
+            if ok { out.push(describe(v)) }
+        }
+        send(conn, 200, json, "{\"Volumes\":[${std.text.join(out, ",")}],\"Warnings\":[]}")?
+        return
+    }
+    let lock = lock_volumes()?
+    defer { let _ = C.close(lock) }
+    if r.method == "POST" && name == "create" {
+        let c = std.json.Cursor.new(r.body.view_of())
+        let driver = c.str_or("Driver", "")?
+        if !driver.is_empty() && driver != "local" { fail fault(501, "capillary only supports the local volume driver") }
+        if keys(c, "DriverOpts")?.len() > 0 { fail fault(501, "capillary does not support volume options yet") }
+        let want = c.str_or("Name", "")?
+        let made = if want.is_empty() { new_id()? } else { volume_name(want)? }
+        let labels = match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }
+        make_volume(made, if labels == "null" { "{}" } else { labels })?
+        send(conn, 201, json, describe(made))?
+    } else if r.method == "POST" && name == "prune" {
+        let all = false
+        let want: Vec<(str, Vec<str>)> = []
+        for f in filters(r)? {
+            if f.0 == "all" { all = f.1.contains("true") || f.1.contains("1") } else if f.0 == "until" { fail fault(400, "invalid filter 'until'") } else { want.push(f.clone()) }
+        }
+        let _ = spared(want, 0, "{}")?
+        let gone: Vec<str> = []
+        let freed: u64 = 0
+        for v in all_volumes() {
+            if !(all || nameless(v)) || users(v).len() > 0 || !spared(want, 0, info_of(v).labels)? { continue }
+            freed = freed + tree_size(vdir(v))
+            drop_volume(v)
+            gone.push(v.clone())
+        }
+        pruned("volume", freed)
+        send(conn, 200, json, "{\"VolumesDeleted\":${list(gone)},\"SpaceReclaimed\":${freed}}")?
+    } else if r.method == "GET" || r.method == "DELETE" {
+        if !exists(vdir(volume_name(name)?)) {
+            if r.method == "DELETE" && flag(r, "force") { send(conn, 204, json, "")?; return }
+            fail fault(404, "no such volume: ${name}")
+        }
+        if r.method == "GET" { send(conn, 200, json, describe(name))?; return }
+        let by = users(name)
+        if by.len() > 0 { fail fault(409, "volume ${name} is in use by ${std.text.join(by, ", ")}") }
+        drop_volume(name)
+        send(conn, 204, json, "")?
+    } else { fail fault(501, "capillary does not support this volume call yet") }
+}

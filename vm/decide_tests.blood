@@ -1,0 +1,105 @@
+namespace vm
+
+fn read(line: str) -> Options fails { Refused } { read_options(words_of(line), 16384, 10)? }
+fn refused(line: str) -> str { match (try read(line)) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "options have checks and defaults that fit the Mac" {
+    let o = read("")?
+    assert o.memory == 4096 && o.cpus == 8 && o.disk == 0 && o.sleep == 60 && o.dashboard && !o.app
+    assert read_options([], 8192, 4)?.memory == 2048 && read_options([], 131072, 24)?.memory == 8192 && read_options([], 8192, 4)?.cpus == 4
+    let all = read("--memory 6g --cpus 3 --disk 128g --sleep off --dashboard off --insecure-registry a.lan:5000 --insecure-registry b --memory 3000m")?
+    assert all.memory == 3000 && all.cpus == 3 && all.disk == 131072 && all.sleep == 0 && !all.dashboard && all.insecure == ["a.lan:5000", "b"]
+    assert read("--app")?.app
+    assert refused("--memory 17g").contains("between 1g and 16g") && refused("--memory 512m").contains("between") && refused("--memory 4").contains("such as 4g")
+    assert refused("--memory").contains("such as") && refused("--memory 99999999999999999999g").contains("such as")
+    assert refused("--cpus 0").contains("between 1 and 10") && refused("--cpus 11") != "" && refused("--cpus two") != ""
+    assert refused("--disk 1g") != "" && refused("--disk 9000g") != "" && refused("--sleep 1") != "" && refused("--sleep never") != ""
+    assert refused("--dashboard 8000").starts_with("usage") && refused("--wat 1").starts_with("usage") && refused("--insecure-registry a;b") != ""
+}
+
+test "the file with options" { assert words_of("# mine\n--memory  8g\n\n\t--sleep off \n") == ["--memory", "8g", "--sleep", "off"] && words_of("").is_empty() }
+
+test "a disk only grows" {
+    assert disk_size(0, 0) == .Some(65536) && disk_size(0, 8192) == .Some(8192)
+    assert disk_size(65536, 0) == .Some(65536) && disk_size(65536, 131072) == .Some(131072) && disk_size(65536, 8192) is .None
+}
+
+test "reports, and what follows from them" {
+    let .Some(r) = read_report("now 1 0 7 1200 160 3                                         \n") else { assert false; return }
+    assert r.running == 1 && r.changes == 7 && r.back == 1200 && r.used == 160 && r.stall == 3
+    for bad in ["", "set", "now 1 2", "now 1 0 7 x 160 3", "rest 1"] { assert read_report(bad) is .None }
+    assert target(4096, 0) == 4096 && target(4096, 3000) == 1096 && target(4096, 4096) == 256 && target(4096, 99999) == 256
+}
+
+test "work of any kind keeps it awake" {
+    let none = Report { running: 0, due: 0, changes: 5, back: 0, used: 0, stall: 0 }
+    assert is_idle(60, 60, none, false)
+    assert !is_idle(60, 59, none, false) && !is_idle(60, 600, none, true) && !is_idle(0, 600, none, false)
+    assert !is_idle(60, 600, Report { running: 1, ..none }, false) && !is_idle(60, 600, Report { due: 1, ..none }, false)
+}
+
+test "it sleeps and wakes in this order" {
+    let s = step(.Awake, false, .Tick { idle: true })
+    assert s.mood == .Settling && s.ready
+    s = step(s.mood, false, .Rested { yes: true })
+    assert s.mood == .Pausing && s.pause
+    s = step(s.mood, false, .Paused { ok: true })
+    assert s.mood == .Asleep && shut(s.mood) == 4
+    s = step(s.mood, false, .Client)
+    assert s.mood == .Waking && s.resume && shut(s.mood) == 7
+    s = step(s.mood, false, .Resumed)
+    assert s.mood == .Waking && s.greet
+    s = step(s.mood, false, .ClockSet)
+    assert s.mood == .Awake && shut(s.mood) == 0
+    // Somebody came while it got ready.
+    assert step(.Settling, false, .Client).mood == .Awake && step(.Settling, false, .Client).greet && !step(.Awake, false, .Rested { yes: true }).pause
+}
+
+/// Everything that can happen, in any order. The VM here answers as macOS does: only to what it was asked.
+/// The guest answers in the order in which it was asked.
+test "no order of events leaves somebody waiting" {
+    let seed: u64 = 11
+    for run in 0..3000u64 {
+        let mood: Mood = .Awake
+        let paused = false
+        let asked_pause = false
+        let asked_resume = false
+        let asked_ready = false
+        let greeted = false
+        let stopping = false
+        let off = false
+        for turn in 0..60u64 {
+            seed = (seed * 48271) % 2147483647
+            let pick = seed / 7 % 8
+            let e: Event = if pick == 0 { .Tick { idle: seed % 3 == 0 } } else if pick < 3 { .Client } else if pick == 3 && asked_ready && !greeted { .Rested { yes: seed % 4 != 0 } } else if pick == 4 && asked_pause { .Paused { ok: seed % 5 != 0 } } else if pick == 5 && asked_resume { .Resumed } else if pick == 6 && greeted { .ClockSet } else if pick == 7 && turn > 40 && !stopping { .Stop } else { continue }
+            // A source that is suspended does not fire.
+            if e is .Client && shut(mood) & 1 == 1 { continue }
+            if e is .Rested { .. } { asked_ready = false }
+            if e is .Paused { ok } { asked_pause = false; paused = ok }
+            if e is .Resumed { asked_resume = false; paused = false }
+            if e is .ClockSet { greeted = false }
+            if e is .Stop { stopping = true }
+            let s = step(mood, stopping, e)
+            // The system refuses to pause what is paused, or to resume what runs, and a paused guest hears nothing.
+            if s.pause { assert !paused && !asked_pause && !asked_resume; asked_pause = true }
+            if s.resume { assert paused && !asked_pause && !asked_resume; asked_resume = true }
+            if s.ready { asked_ready = true }
+            if s.greet { assert !paused; greeted = true }
+            if s.off { assert !paused && stopping; off = true }
+            mood = s.mood
+            // Clients only go through to a guest that runs.
+            if shut(mood) & 1 == 0 && mood != .Asleep { assert !paused }
+            // It is always clear what happens next.
+            assert mood != .Pausing || asked_pause
+            assert mood != .Waking || asked_resume || greeted || off
+            assert mood != .Asleep || (paused && !stopping)
+        }
+        // Once somebody has asked for the end, it comes.
+        if stopping {
+            if asked_pause { let s = step(mood, true, .Paused { ok: true }); mood = s.mood; asked_resume = s.resume }
+            if asked_resume { off = off || step(mood, true, .Resumed).off }
+            if greeted && mood == .Waking { off = off || step(mood, true, .ClockSet).off }
+            assert off
+        }
+    }
+}

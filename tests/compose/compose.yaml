@@ -1,0 +1,28 @@
+# A web app with Postgres and Redis, as `tests/compose.sh` runs it.
+services:
+  web:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports: ["127.0.0.1:${WEB}:8000"]
+    environment: {GREETING: "${GREETING:-hello}"}
+    secrets: [password]
+    depends_on: {db: {condition: service_healthy}, cache: {condition: service_healthy}}
+    healthcheck: {test: wget -qO- http://127.0.0.1:8000/health, interval: 500ms, retries: 60}
+    stop_grace_period: 3s
+  db:
+    image: mirror.gcr.io/library/postgres:16-alpine
+    restart: unless-stopped
+    shm_size: 128m
+    environment: {POSTGRES_USER: shop, POSTGRES_PASSWORD_FILE: /run/secrets/password}
+    secrets: [password]
+    volumes: ["rows:/var/lib/postgresql/data"]
+    healthcheck: {test: pg_isready -h 127.0.0.1 -U shop, interval: 500ms, retries: 120}
+  cache:
+    image: mirror.gcr.io/library/redis:7-alpine
+    command: redis-server --appendonly yes
+    restart: unless-stopped
+    volumes: ["hits:/data"]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 500ms, retries: 60}
+volumes: {rows: {}, hits: {}}
+secrets: {password: {file: ./password}}

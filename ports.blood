@@ -1,0 +1,526 @@
+/// Published ports. The kernel forwards them with address translation, so a container sees who connects, and no process has to
+/// copy anything. The daemon holds a socket on each port, which keeps it from being given out twice.
+///
+/// Some traffic cannot be translated: from `::1`, because the kernel never routes that address, and from IPv6 to a container that
+/// only has IPv4. It arrives at those sockets. The daemon then starts a relay for that container, which ends when nobody uses it.
+namespace capillary
+
+const SYS_PIDFD_OPEN: i64 = 434
+/// How many connections one relay carries at a time.
+const RELAYED: u64 = 1000
+/// How long a relay keeps the way back for a UDP client that is silent, and how long it stays without any work, in milliseconds.
+const FLOW_MS: i64 = 90000
+const IDLE_MS: i64 = 10000
+
+/// A socket on a published port. `port` is the container's. While `pid` is there, that process looks after the socket: a relay, or,
+/// once the container is `over`, the one that removes its rules. `rest` is a time before which no relay is started.
+pub struct Door { id: str, fd: i32, port: u16, udp: bool, pid: i32 = 0, over: bool = false, rest: i64 = 0 }
+
+/// The ports a container is published on right now, one for each address. The file is there until the daemon has let go of all of them.
+pub fn ports_of(id: str) -> Vec<Port> needs { C } {
+    std.json.decode<Vec<Port>>(slurp("${cdir(id)}/ports.json") ?? "[]") ?? []
+}
+
+// ---- What a user asks for
+
+/// Reads `80`, `80/udp` or `8000-8010/tcp`: the first and last port, and the protocol.
+fn port_range(s: str) -> (u16, u16, str) fails { Fault } {
+    let f = s.split("/")
+    let proto = if f.len() == 2 { lower(f[1]) } else { "tcp" }
+    let ends = f[0].split("-")
+    let first = std.num.parse_u64(ends[0]) ?? 0
+    let last = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? 0 } else { first }
+    if f.len() > 2 || ends.len() > 2 || first == 0 || last < first || last > 65535 { fail fault(400, "invalid port: ${s}") }
+    if proto != "tcp" && proto != "udp" && proto != "sctp" { fail fault(400, "invalid protocol in port ${s}") }
+    (first.to_u16(), last.to_u16(), proto)
+}
+
+/// The ports that `EXPOSE` names, each on its own and with its protocol.
+pub fn exposed(s: str) -> Vec<str> fails { Fault } {
+    let (first, last, proto) = port_range(s)?
+    ["${n}/${proto}" for n in first.to_u32()..last.to_u32() + 1]
+}
+
+fn publishable(s: str) -> (u16, str) needs { C } fails { Fault } {
+    let (first, last, proto) = port_range(s)?
+    if first != last { fail fault(400, "invalid container port: ${s}") }
+    if proto == "sctp" { fail fault(501, "capillary can only publish TCP and UDP ports, not ${s}") }
+    if proto == "udp" && only_tcp() { fail fault(501, "this Mac app can only publish TCP ports, not ${s}. The one that vm/package.sh builds can") }
+    (first, proto)
+}
+
+/// Reads the `-p` options. `all` is `-P`: every port the image declares gets a free host port.
+pub fn published(h: std.json.Cursor, declared: Vec<str>, all: bool) -> Vec<Port> needs { C } fails { Fault, std.json.Bad } {
+    let out: Vec<Port> = []
+    if h.opt_field("PortBindings")? is .Some(found) {
+        let map = found
+        loop {
+            let .Some(f) = map.next_field()? else { break }
+            let (port, proto) = publishable(f.key_str()?)?
+            if f.value.kind()? is .Null { continue }
+            loop {
+                let .Some(b) = f.value.next_elem()? else { break }
+                let ip = b.str_or("HostIp", "")?
+                if parse_ip6(ip) is .Some(a) {
+                    if on_mac() || only_tcp() { fail fault(501, "capillary can only publish ports on IPv4 addresses on a Mac, not on ${ip}") }
+                    ip = show_ip6(a)
+                } else if !ip.is_empty() && parse_ip(ip).is_none() { fail fault(400, "invalid address to publish a port on: ${ip}") }
+                let want = b.str_or("HostPort", "")?
+                let ends = want.split("-")
+                let host = if want.is_empty() { 0 } else { std.num.parse_u64(ends[0]) ?? 65536 }
+                let last = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? 0 } else { host }
+                if ends.len() > 2 || last > 65535 || last < host || (last > host && host == 0) { fail fault(400, "invalid host port: ${want}") }
+                out.push(Port { ip, host: host.to_u16(), port, proto: proto.clone(), last: if last > host { last.to_u16() } else { 0 } })
+            }
+        }
+    }
+    if all {
+        for d in declared {
+            for one in exposed(d)? {
+                let (port, proto) = publishable(one)?
+                let have = false
+                for o in out { if o.port == port && o.proto == proto { have = true } }
+                if !have { out.push(Port { ip: "", host: 0, port, proto }) }
+            }
+        }
+    }
+    out
+}
+
+/// The older Mac app only knows TCP ports on IPv4 addresses. Its guest says so.
+fn only_tcp() -> bool needs { C } { slurp("/run/tcp-only").is_some() }
+
+pub fn on_mac() -> bool needs { C } { slurp("/run/on-mac").is_some() }
+
+// ---- Holding ports
+
+/// Opens the host side of every published port, so a taken port stops the container from starting.
+/// As in Docker, a container that is only on internal networks publishes nothing.
+pub fn open_ports(s: Spec) -> Vec<Door> needs { C, std.sys.Fs } fails { Fault } {
+    let doors: Vec<Door> = []
+    let real: Vec<Port> = []
+    // Those of the last run are about to be closed.
+    wait_ports(s.id)
+    for p in if leads_out(s) { s.publish.clone() } else { [] } {
+        let last = std.num.max<u16>(p.last, p.host)
+        let tries: u32 = 0
+        loop {
+            let code: i32 = 0
+            for host in p.host.to_u32()..last.to_u32() + 1 {
+                match (try reserve(p, host.to_u16())) {
+                    .Ok(got) => {
+                        for g in got { doors.push(Door { id: s.id.clone(), fd: g.0, port: p.port, udp: p.proto == "udp" }); real.push(g.1.clone()) }
+                        code = 0
+                        break
+                    },
+                    .Err(e) => { code = e.code; if code != 98 { break } },
+                }
+            }
+            if code == 0 { break }
+            // A container that just stopped may need a moment to let go of its port.
+            tries = tries + 1
+            if code != 98 || tries > 25 {
+                for d in doors { let _ = C.close(d.fd) }
+                let at = if p.ip.contains(":") { "[${p.ip}]" } else if p.ip.is_empty() { "0.0.0.0" } else { p.ip.clone() }
+                let why = if code == 98 && last > p.host { "all of these ports are already allocated" } else if code == 98 { "port is already allocated" }
+                    else if code == 97 { "this computer has no IPv6" } else if code == 99 { "this computer does not have that address" } else { "errno ${code}" }
+                fail fault(500, "cannot publish ${at}:${p.host}${if last > p.host { "-${last}" } else { "" }}/${p.proto}: ${why}")
+            }
+            let _ = C.usleep(20000)
+        }
+    }
+    if real.len() > 0 { spit("${cdir(s.id)}/ports.json", std.json.encode<Vec<Port>>(real))? }
+    doors
+}
+
+/// Waits until the daemon has let go of the ports of a run that has ended.
+pub fn wait_ports(id: str) needs { C, std.sys.Fs } {
+    for _ in 0..2500u32 { if !exists("${cdir(id)}/ports.json") { return }; let _ = C.usleep(2000) }
+}
+
+/// Takes one host port, or any free one for 0. Without an address, that is on all of IPv4 and, if there is any, all of IPv6.
+fn reserve(p: Port, host: u16) -> Vec<(i32, Port)> needs { C } fails { std.os.Errno } {
+    let out: Vec<(i32, Port)> = []
+    let at = host
+    let every = p.ip.is_empty()
+    let ips: Vec<str> = [if every { "0.0.0.0" } else { p.ip.clone() }]
+    if every && has_ipv6() && !on_mac() && !only_tcp() { ips.push("::") }
+    for ip in ips {
+        match (try listen_on(ip, at, p.proto == "udp")) {
+            .Ok(got) => { at = got.1; out.push((got.0, Port { ip: ip.clone(), host: at, port: p.port, proto: p.proto.clone(), home: every && on_mac() })) },
+            .Err(e) => {
+                if every && ip == "::" && (e.code == 97 || e.code == 99) { continue }
+                for g in out { let _ = C.close(g.0) }
+                fail std.os.Errno { code: e.code }
+            },
+        }
+    }
+    out
+}
+
+/// Listens on the host side of a port. Returns the socket and the port it got.
+fn listen_on(ip: str, port: u16, udp: bool) -> (i32, u16) needs { C } fails { std.os.Errno } {
+    let at = sockaddr(ip, port)
+    let six = at[0] == 10
+    // 2048 is for not waiting: a client can be gone again before it is accepted.
+    let fd = C.socket(at[0].to_i32(), (if udp { 2i32 } else { 1i32 }) | O_CLOEXEC | 2048, 0)?
+    let len = Word { v: at.len().to_i32() }
+    try {
+        if six { let _ = C.sockopt(fd, 41, 26, Word { v: 1 }, 4)? }
+        // For UDP, this would let two programs have the same port.
+        if !udp { let _ = C.sockopt(fd, 1, 2, Word { v: 1 }, 4)? }
+        let _ = C.bind(fd, at)?
+        if !udp { let _ = C.listen(fd, 512)? }
+        let _ = C.getsockname(fd, mut at, mut len)?
+    } catch {
+        std.os.Errno { code } => { let _ = C.close(fd); fail std.os.Errno { code } },
+    }
+    (fd, port_in(at))
+}
+
+/// Gives the sockets to the daemon.
+pub fn hand_ports(id: str, doors: Vec<Door>) needs { C } fails { Fault } {
+    let i: u64 = 0
+    while i < doors.len() {
+        let text = "p${id}"
+        let fds: Vec<i32> = []
+        while i < doors.len() && fds.len() < 4 {
+            text.push(" ${doors[i].port}${if doors[i].udp { "u" } else { "t" }}")
+            fds.push(doors[i].fd)
+            i = i + 1
+        }
+        if !tell_desk(text, fds) { fail fault(500, "the engine does not take the published ports") }
+    }
+}
+
+// ---- The daemon's side
+
+/// Takes what `hand_ports` sent.
+pub fn take_ports(mut d: Desk, text: str, fds: Vec<i32>) {
+    let f = text.split(" ")
+    for i in 0..fds.len() {
+        if i + 1 >= f.len() { break }
+        let n = f[i + 1].len() - 1
+        d.doors.push(Door { id: f[0].clone(), fd: fds[i], port: std.num.parse_u16(sub(f[i + 1], 0, n)) ?? 0, udp: f[i + 1].byte(n) == 117 })
+    }
+}
+
+/// What the daemon watches for each socket. Nothing, while somebody else looks after it.
+pub fn watch_doors(d: Desk, mut set: Vec<PollFd>) needs { C } {
+    let now = now_ms()
+    for o in d.doors { set.push(pollfd(if o.pid != 0 || o.over || o.rest > now { -1 } else { o.fd })) }
+}
+
+/// Starts a relay for each container that has traffic at its sockets. Those are in `set` from `from` on.
+pub fn answer_doors(mut d: Desk, set: Vec<PollFd>, from: u64, me: i32) needs { C, std.sys.Fs } {
+    for i in 0..d.doors.len() {
+        if from + i >= set.len() || set[from + i].revents == 0 || d.doors[i].pid != 0 { continue }
+        let id = d.doors[i].id.clone()
+        let fds = [o.fd for o in d.doors if o.id == id]
+        let kid = C.fork() ?? -1
+        if kid == 0 {
+            end_with(me)
+            close_but(fds)
+            reset_signals()
+            let _ = C.signal(13, 1)
+            relay(id, d.doors)
+            C.exit_now(0)
+        }
+        for k in 0..d.doors.len() { if d.doors[k].id == id { if kid > 0 { d.doors[k].pid = kid } else { d.doors[k].rest = now_ms() + 100 } } }
+    }
+}
+
+/// Called when a container has ended, with the addresses it had. Its ports stay taken until their rules are gone, or the next program on one of them would
+/// not get its connections.
+pub fn close_ports(mut d: Desk, id: str, at: Vec<At>, me: i32) needs { C, std.sys.Fs } {
+    let open = exists("${cdir(id)}/ports.json")
+    if !open && at.is_empty() { return }
+    let ports = ports_of(id)
+    let kid = C.fork() ?? -1
+    if kid == 0 {
+        end_with(me)
+        close_rest(-1, -1, -1)
+        reset_signals()
+        if open { let _ = (try drop_ports(ports)).ok() }
+        // The ports are free without this, so nobody waits for it.
+        if !open || (C.fork() ?? -1) == 0 { let _ = (try forget_used(at)).ok() }
+        C.exit_now(0)
+    }
+    if !open { return }
+    let any = false
+    for i in 0..d.doors.len() { if d.doors[i].id == id { d.doors[i].over = true; d.doors[i].pid = kid; any = true } }
+    // Without one, the container never got as far as handing them over.
+    if !any || kid < 0 { release(mut d, id) }
+}
+
+fn drop_ports(ports: Vec<Port>) needs { C, std.sys.Fs } fails { Fault } {
+    let lock = lock_nets()?
+    defer { let _ = C.close(lock) }
+    write_ports()?
+    forget_flows(ports, [])
+}
+
+fn release(mut d: Desk, id: str) needs { C } {
+    let left: Vec<Door> = []
+    while !d.doors.is_empty() {
+        let .Ok(o) = try d.doors.remove(0) else { break }
+        if o.id == id { let _ = C.close(o.fd) } else { left.push(move o) }
+    }
+    d.doors = left
+    let _ = (try C.unlink(z("${cdir(id)}/ports.json"))).ok()
+}
+
+/// Called when any child of the daemon has ended.
+pub fn door_free(mut d: Desk, pid: i32, broke: bool) needs { C } {
+    let over = ""
+    for i in 0..d.doors.len() {
+        if d.doors[i].pid != pid { continue }
+        d.doors[i].pid = 0
+        // A relay that cannot work must not be started again and again without a pause.
+        if broke { d.doors[i].rest = now_ms() + 200 }
+        if d.doors[i].over { over = d.doors[i].id.clone() }
+    }
+    if !over.is_empty() { release(mut d, over) }
+}
+
+/// After how many milliseconds a socket that rests has to be looked at again, or -1.
+pub fn door_rest(d: Desk) -> i64 needs { C } {
+    let next: i64 = -1
+    let now = now_ms()
+    for o in d.doors { if o.rest > now && (next < 0 || o.rest - now < next) { next = o.rest - now } }
+    next
+}
+
+// ---- The relay
+
+/// A UDP client: the socket it came through, its address, and the relay's own socket to the container for it.
+struct Flow { door: u64, from: Vec<u8>, fd: i32, used: i64 }
+
+/// Carries what arrives at the sockets of one container, until that ends or nothing has come for a while.
+fn relay(id: str, all: Vec<Door>) needs { C, std.sys.Fs } {
+    let doors = [(o.fd, o.port, o.udp) for o in all if o.id == id]
+    let life = (C.pidfd_open(SYS_PIDFD_OPEN, pid_of(id).to_i64(), 0) ?? -1).to_i32()
+    if life < 0 { C.exit_now(1) }
+    let near = [is_loopback(d.0, false) for d in doors]
+    let flows: Vec<Flow> = []
+    let kids: u64 = 0
+    let used = now_ms()
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        let set: Vec<PollFd> = [pollfd(life)]
+        for d in doors { set.push(pollfd(if !d.2 && kids >= RELAYED { -1 } else { d.0 })) }
+        for f in flows { set.push(pollfd(f.fd)) }
+        let _ = (try C.poll_all(mut set, 1000)).ok()
+        if set[0].revents != 0 { return }
+        let now = now_ms()
+        let st = Word { v: 0 }
+        while kids > 0 && (C.waitpid(-1, mut st, 1) ?? 0) > 0 { kids = kids - 1 }
+        for i in 0..flows.len() {
+            if set[1 + doors.len() + i].revents == 0 { continue }
+            // An error only says that the program in the container did not listen.
+            let .Ok(n) = (try C.read(flows[i].fd, mut buf)) else { continue }
+            flows[i].used = now
+            let _ = (try C.sendto(doors[flows[i].door].0, buf[0..n.to_u64()], 64, flows[i].from)).ok()
+        }
+        for i in 0..doors.len() {
+            if set[1 + i].revents == 0 { continue }
+            used = now
+            if doors[i].2 { pass_datagrams(id, i, doors[i].0, doors[i].1, near[i], mut flows, mut buf); continue }
+            let conn = C.accept4(doors[i].0, 0, 0, O_CLOEXEC) ?? -1
+            if conn < 0 { continue }
+            // Where the kernel lets others on the network address 127.0.0.1, as some programs set it, they still get nothing from here.
+            let ok = !is_loopback(conn, false) || is_loopback(conn, true)
+            if ok {
+                let kid = C.fork() ?? -1
+                if kid == 0 {
+                    for d in doors { let _ = C.close(d.0) }
+                    for f in flows { let _ = C.close(f.fd) }
+                    carry_one(id, conn, doors[i].1, life)
+                    C.exit_now(0)
+                }
+                if kid > 0 { kids = kids + 1 }
+            }
+            let _ = C.close(conn)
+        }
+        let i = flows.len()
+        while i > 0 {
+            i = i - 1
+            if now - flows[i].used > FLOW_MS { let _ = C.close(flows[i].fd); let _ = (try flows.remove(i)).ok() }
+        }
+        if kids > 0 || flows.len() > 0 { used = now }
+        if now - used > IDLE_MS { return }
+    }
+}
+
+/// True if this end of a socket, or the other one, is in 127.0.0.0/8.
+fn is_loopback(fd: i32, other: bool) -> bool needs { C } {
+    let at: [u8; 28] = [0; 28]
+    let len = Word { v: 28 }
+    let _ = (if other { try C.getpeername(fd, mut at, mut len) } else { try C.getsockname(fd, mut at, mut len) }).ok()
+    at[0] == 2 && at[4] == 127
+}
+
+/// Passes on the datagrams that wait at one socket, but not more than some, so that the others get their turn.
+fn pass_datagrams(id: str, door: u64, fd: i32, port: u16, near: bool, mut flows: Vec<Flow>, mut buf: [u8]) needs { C, std.sys.Fs } {
+    for _ in 0..64u32 {
+        let from: [u8; 28] = [0; 28]
+        let len = Word { v: 28 }
+        let .Ok(n) = (try C.recvfrom(fd, mut buf, 64, mut from, mut len)) else { return }
+        if near && from[4] != 127 { continue }
+        let who = bytes_of(from[0..len.v.to_u64()])
+        let at = flows.len()
+        for i in 0..flows.len() { if flows[i].door == door && flows[i].from == who { at = i; break } }
+        if at == flows.len() {
+            if at >= RELAYED { continue }
+            let far = reach(id, port, true, who[0] == 10)
+            if far < 0 { continue }
+            flows.push(Flow { door, from: who, fd: far, used: 0 })
+        }
+        flows[at].used = now_ms()
+        let _ = (try C.write(flows[at].fd, buf[0..n.to_u64()])).ok()
+    }
+}
+
+/// Opens a socket to a container's port, over IPv6 if the client uses that and the container has it.
+fn reach(id: str, port: u16, udp: bool, six: bool) -> i32 needs { C, std.sys.Fs } {
+    for ip in [if six { leads_to(id, true) } else { "" }, leads_to(id, false)] {
+        // Without an address, this would reach the host itself.
+        if ip.is_empty() { continue }
+        let at = sockaddr(ip, port)
+        let fd = C.socket(at[0].to_i32(), (if udp { 2i32 } else { 1i32 }) | O_CLOEXEC, 0) ?? -1
+        if (try C.connect(fd, at)).is_ok() { return fd }
+        let _ = C.close(fd)
+    }
+    -1
+}
+
+/// Copies one connection both ways, passing on each side's end of data.
+fn carry_one(id: str, conn: i32, port: u16, life: i32) needs { C, std.sys.Fs } {
+    let who: [u8; 28] = [0; 28]
+    let len = Word { v: 28 }
+    let _ = (try C.getpeername(conn, mut who, mut len)).ok()
+    let far = reach(id, port, false, who[0] == 10)
+    if far < 0 { return }
+    for f in [conn, far] { let _ = (try C.sockopt(f, 6, 1, Word { v: 1 }, 4)).ok() }
+    let buf: [u8; 65536] = [0; 65536]
+    let a = conn
+    let b = far
+    while a >= 0 || b >= 0 {
+        let set = PollSet { a: pollfd(a), b: pollfd(b), c: pollfd(life) }
+        let _ = (try C.poll(mut set, 3, -1)).ok()
+        if set.a.revents != 0 && !pass(conn, far, mut buf) { a = -1 }
+        if set.b.revents != 0 && !pass(far, conn, mut buf) { b = -1 }
+        if set.c.revents != 0 && set.a.revents == 0 && set.b.revents == 0 { return }
+    }
+}
+
+/// Moves what is ready. False once `from` has no more data.
+fn pass(from: i32, to: i32, mut buf: [u8]) -> bool needs { C } {
+    let n = C.read(from, mut buf) ?? 0
+    if n > 0 { if (try write_all(to, buf[0..n.to_u64()])).is_ok() { return true } }
+    let _ = C.shutdown(to, 1)
+    false
+}
+
+// ---- Traffic that was there before
+
+/// Has the kernel forget the connections of whoever had one of these addresses before. What belongs to a known connection passes
+/// the firewall, so an old client could otherwise reach ports of a new container that are not published.
+/// It also forgets where it sent UDP traffic to these ports until now. It remembers that for each client as long as that
+/// keeps sending, so one that never pauses would not reach a container that has just started, or would go on to one that is gone.
+pub fn forget_flows(ports: Vec<Port>, addresses: Vec<str>) needs { C } { forget(find_flows(ports, addresses)) }
+
+/// Messages to the kernel that delete these connections. Finding them takes about 10 ms, because its table is large.
+pub fn find_flows(ports: Vec<Port>, addresses: Vec<str>) -> Vec<Vec<u8>> needs { C } {
+    let found: Vec<Vec<u8>> = []
+    let mine = [p.host for p in ports if p.proto == "udp"]
+    let old: Vec<Vec<u8>> = []
+    for a in addresses { if parse_ip6(a) is .Some(n) { old.push(bytes6(n)) } else if parse_ip(a) is .Some(n) { old.push(bytes4(n)) } }
+    if mine.is_empty() && old.is_empty() { return found }
+    let ask = C.socket(16, 3 | O_CLOEXEC, 12) ?? -1
+    defer { let _ = C.close(ask) }
+    // Without an answer, there is no such list in this kernel.
+    let _ = (try C.sockopt_time(ask, 1, 20, Moment { s: 2, ns: 0 }, 16)).ok()
+    // A netlink message that asks for the whole list: its size, type and flags, and the family, which is any.
+    let all: [u8; 20] = [20, 0, 0, 0, 1, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if (try write_all(ask, all)).is_err() { return found }
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        let n = (C.read(ask, mut buf) ?? 0).to_u64()
+        if n < 16 { return found }
+        let at: u64 = 0
+        while at + 16 <= n {
+            let size = number_at(buf, at, 4)
+            // 2 is an error and 3 the end.
+            if size < 16 || at + size > n || number_at(buf, at + 4, 2) < 16 { return found }
+            if size > 20 { let d = buf[at..at + size]; if touches(d, old) || sent_here(d, mine) { let m = without(d); if !m.is_empty() { found.push(m) } } }
+            at = at + (size + 3) / 4 * 4
+        }
+    }
+}
+
+/// Finds an attribute between two places in a netlink message: where its data begins and ends, or two zeros.
+fn attribute(d: [u8], from: u64, to: u64, kind: u64) -> (u64, u64) {
+    let at = from
+    while at + 4 <= to {
+        let size = number_at(d, at, 2)
+        if size < 4 || at + size > to { break }
+        // The highest two bits are flags.
+        if number_at(d, at + 2, 2) & 0x3fff == kind { return (at + 4, at + size) }
+        at = at + (size + 3) / 4 * 4
+    }
+    (0, 0)
+}
+
+/// True if a connection, or the answers to it, come from or go to one of these addresses.
+fn touches(d: [u8], old: Vec<Vec<u8>>) -> bool {
+    let first: u64 = if d[16] == 10 { 3 } else { 1 }
+    for way in 1..3u64 {
+        let (from, to) = attribute(d, 20, d.len(), way)
+        let ip = attribute(d, from, to, 1)
+        for end in first..first + 2 {
+            let at = attribute(d, ip.0, ip.1, end)
+            for o in old {
+                if at.1 - at.0 != o.len() { continue }
+                let same = true
+                for i in 0..o.len() { if d[at.0 + i] != o[i] { same = false; break } }
+                if same { return true }
+            }
+        }
+    }
+    false
+}
+
+/// True for UDP to one of the ports at an address of this computer.
+fn sent_here(d: [u8], ports: Vec<u16>) -> bool needs { C } {
+    if ports.is_empty() { return false }
+    // The packet as it came in, which has addresses and a protocol with its ports.
+    let (from, to) = attribute(d, 20, d.len(), 1)
+    let ip = attribute(d, from, to, 1)
+    let proto = attribute(d, from, to, 2)
+    let number = attribute(d, proto.0, proto.1, 1)
+    let port = attribute(d, proto.0, proto.1, 3)
+    let dst = attribute(d, ip.0, ip.1, if d[16] == 10 { 4 } else { 2 })
+    if number.0 == 0 || port.0 == 0 || dst.0 == 0 || d[number.0] != 17 || !ports.contains(d[port.0].to_u16() * 256 + d[port.0 + 1].to_u16()) { return false }
+    let here = C.socket(d[16].to_i32(), 2 | O_CLOEXEC, 0) ?? -1
+    let ours = (try C.bind(here, sockaddr(show_bytes(d[dst.0..dst.1]), 0))).is_ok()
+    let _ = C.close(here)
+    ours
+}
+
+/// The message that deletes an entry of the list.
+fn without(d: [u8]) -> Vec<u8> {
+    let (from, to) = attribute(d, 20, d.len(), 1)
+    if from == 0 { return [] }
+    let size = 20 + to - from + 4
+    let out: Vec<u8> = [(size & 255).to_u8(), (size >> 8).to_u8(), 0, 0, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, d[16], 0, 0, 0]
+    for b in d[from - 4..to] { out.push(b) }
+    out
+}
+
+pub fn forget(flows: Vec<Vec<u8>>) needs { C } {
+    if flows.is_empty() { return }
+    let tell = C.socket(16, 3 | O_CLOEXEC, 12) ?? -1
+    for f in flows { let _ = (try write_all(tell, f)).ok() }
+    let _ = C.close(tell)
+}

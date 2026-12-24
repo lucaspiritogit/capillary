@@ -3,16 +3,70 @@ namespace capillary
 
 pub const SYS_OPEN_TREE: i64 = 428
 const SYS_MOVE_MOUNT: i64 = 429
+pub const SYS_MOUNT_SETATTR: i64 = 442
+/// Opens a file only to name it.
+const O_PATH: i32 = 0x200000
+/// The kind of file system that /proc is.
+pub const PROC: u64 = 0x9fa0
 const NS_NET: i32 = 0x40000000
-/// Docker's default capability set without MKNOD, so a container cannot make device files.
-const CAPS: u64 = 0xa00425fb
+/// Docker's default capability set. With MKNOD in it, a container can make device files. The rules of its group say which ones
+/// work. On a computer that cannot have such rules, all that it can write to is mounted with `nodev`, and then none do.
+pub const CAPS: u64 = 0xa80425fb
+pub const ALL_CAPS: u64 = 0x1ffffffffff
 
-/// Starts a created container. Returns once its program is running, or fails with the reason.
-pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+/// Keeps a container from being started twice, and from being started or removed while its files are being copied.
+pub fn lock_container(s: Spec) -> i32 needs { C, std.sys.Fs } fails { Fault } {
+    let lock = try { C.open(z(cdir(s.id)), O_RDONLY | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail fault(404, "No such container: ${s.name}") }
+    let _ = must(try C.flock(lock, 2), "container lock")?
+    // It may have been removed while this waited.
+    if !exists("${cdir(s.id)}/spec.json") { let _ = C.close(lock); fail fault(404, "No such container: ${s.name}") }
+    lock
+}
+
+/// Starts a container for a user. Returns once its program is running, or fails with the reason.
+pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } { launch(s, false)? }
+
+/// `again` is a start by the restart policy, which only happens if nobody stopped the container since.
+pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
+    let born = false
+    if (try launch_once(s, again, mut born)) is .Err(e) {
+        if !born && e.status != 404 && pid_of(s.id) <= 0 { drop_groups(s.id) }
+        // Without a process that ends, nobody else would remove it, and the client waits for that.
+        if !born && s.auto_remove && e.status != 404 {
+            let lock = lock_container(s)?
+            if pid_of(s.id) <= 0 { discard(s, true); emit_container(s, "destroy", []) }
+            let _ = C.close(lock)
+        }
+        fail fault(e.status, e.msg)
+    }
+}
+
+/// On a Mac, this file is there while macOS has some of the VM's memory. Many programs ask at their start how much there is, and
+/// Java takes a quarter of it, for example. `guest` has seen the new container by now and has asked for everything back.
+const AWAY: str = "/run/capillary.away"
+
+fn wait_memory() needs { C, std.sys.Fs } { for _ in 0..1500u32 { if !exists(AWAY) { return }; let _ = C.usleep(2000) } }
+
+/// Sets `born` once there is a process.
+fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fails { Fault } {
     if pid_of(s.id) > 0 { return }
-    let _ = (try C.unlink(z(exit_path(s.id)))).ok()
+    let lock = lock_container(s)?
+    // Unlocked by hand, because the processes started here hold copies of the file.
+    defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
+    if pid_of(s.id) > 0 { return }
+    // The daemon may still be writing down how the last run ended.
+    for _ in 0..1000u32 { if settled(s.id) { break }; let _ = C.usleep(1000) }
+    // If a container that this one shares something with is about to restart too, `run_due` starts this one after it. The lock is
+    // for one that is just starting.
+    if again { for other in donors(s) { if load_spec(other) is .Some(o) {
+        let hold = lock_container(o)?
+        let later = pid_of(other) <= 0 && restarting(other)
+        let _ = C.close(hold)
+        if later { return }
+    } } }
+    must_run(s.plat)?
+    if !begin(s.id, again) { return }
     let dir = cdir(s.id)
-    for f in ["ready", "drained"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
     for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
     let go = Pair { r: 0, w: 0 }
     let up = Pair { r: 0, w: 0 }
@@ -20,27 +74,49 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.pipe2(mut go, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut bad, O_CLOEXEC), "pipe")?
-    let pty: i32 = -1
-    if s.tty {
-        pty = must(try C.openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), "open terminal")?
-        let _ = must(try C.grantpt(pty), "grantpt")?
-        let _ = must(try C.unlockpt(pty), "unlockpt")?
+    let joined: Vec<i32> = []
+    for m in [("network", "net", s.net.clone()), ("processes", "pid", s.pid.clone()), ("IPC", "ipc", s.ipc.clone())] {
+        let other = donor(m.2)
+        if other.is_empty() { continue }
+        if pid_of(other) <= 0 { fail fault(409, "cannot use the ${m.0} of container ${sub(other, 0, 12)}: it is not running") }
+        joined.push(must(try C.open(z("/proc/${pid_of(other)}/ns/${m.1}"), O_RDONLY | O_CLOEXEC, 0), "open the other container's ${m.0}")?)
     }
+    let shm = shared_memory(s)?
+    // Found out here, because the files for it are not there inside the container.
+    let known = s.clone()
+    let what = program(s, [])
+    known.apparmor = what.apparmor.clone()
+    let filter = filter_of(what)?
+    let nodes = nodes_for(s)?
+    let (out, err, pts) = open_output(s)?
+    let (doors, ruled) = make_group(s, nodes)?
+    let v2 = unified()
     // A short-lived helper enters the new namespaces and forks the container's first process.
     // When the helper exits, the daemon adopts that process, so no helper stays in memory.
     let helper = must(try C.fork(), "fork")?
     if helper == 0 {
-        let flags = 0x00020000i32 | 0x20000000i32 | 0x04000000i32 | 0x08000000i32 | 0x02000000i32 | (if s.net == "host" { 0i32 } else { NS_NET })
+        hide_engine()
+        let flags = 0x00020000i32 | (if s.pid.is_empty() { 0x20000000i32 } else { 0i32 }) | (if s.uts.is_empty() { 0x04000000i32 } else { 0i32 }) | (if own_ipc(s) { 0x08000000i32 } else { 0i32 }) | (if own_net(s) { NS_NET } else { 0i32 })
+        for j in joined { if (try C.setns(j, 0)) is .Err(e) { let _ = (try write_all(bad.w, "could not join another container: errno ${e.code}")).ok(); C.exit_now(1) } }
         let r = try C.unshare(flags)
         if r is .Err(e) { let _ = (try write_all(bad.w, "could not create namespaces: errno ${e.code}")).ok(); C.exit_now(1) }
-        let kid = C.fork() ?? -1
+        let kid = fork_into(mut doors) ?? -1
         if kid == 0 {
-            let _ = C.close(go.w)
-            let _ = C.close(up.r)
-            let _ = C.close(up.w)
-            let _ = C.close(bad.r)
-            let why = try { first_process(s, go.r, pty)?; "" } catch { Fault { msg, .. } => msg }
+            // Folders of the host among them would lead out of the container, for example with `-w /proc/self/fd/7`.
+            let keep: Vec<i32> = [go.r, bad.w, out, err, shm.to_i32(), pts.to_i32()]
+            keep.append_copy(doors.fds)
+            close_but(keep)
+            let why = try {
+                join_group(mut doors)?
+                // From inside of the group, so that the container sees it as the topmost one.
+                if s.cgroupns != "host" { let _ = must(try C.unshare(0x02000000), "make a cgroup namespace")? }
+                first_process(known, filter, go.r, out, err, Setting { nodes: nodes.clone(), ruled, v2, shm, pts })?
+                ""
+            } catch { Fault { msg, .. } => msg }
             let _ = (try write_all(bad.w, why)).ok()
+            // Ends only once the reason is on disk, so the daemon knows that the program never ran.
+            let _ = C.close(bad.w)
+            let _ = read_fd(go.r)
             C.exit_now(127)
         }
         let _ = (try write_all(up.w, "${kid}")).ok()
@@ -49,134 +125,185 @@ pub fn start(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
     let _ = C.close(up.w)
     let _ = C.close(bad.w)
     let _ = C.close(go.r)
+    for fd in joined { let _ = C.close(fd) }
+    doors.close()
+    for fd in [shm, pts] { if fd >= 0 { let _ = C.close(fd.to_i32()) } }
     let _ = finish(helper)
+    // The output ends when the container's own copies are closed. A terminal must stay open until the program has it.
+    if !s.tty { for fd in [out, err] { let _ = C.close(fd) } }
     let pid = (std.num.parse_i64(read_fd(up.r).to_str() ?? "0") ?? 0).to_i32()
     let _ = C.close(up.r)
-    let doors: Vec<i32> = []
     let blocked = ""
     if pid > 0 {
-        limit(s, pid)?
+        born = true
         spit("${ROOT}/pids/${pid}", s.id)?
-        spit("${dir}/pid", "${pid}")?
         spit("${dir}/ident", identity(pid))?
-        spit("${dir}/started", "${C.time(0)}")?
+        spit("${dir}/unborn", "1")?
+        spit("${dir}/started", "${now_ns()}")?
+        spit("${dir}/pid", "${pid}")?
+        let _ = (try C.unlink(z("${dir}/restarting"))).ok()
         if bridged(s) {
-            blocked = try { doors = open_ports(s)?; connect(s, pid)?; "" } catch { Fault { msg, .. } => msg }
+            blocked = try {
+                let doors = open_ports(s)?
+                let taken = try hand_ports(s.id, doors)
+                // From here on, only the daemon has them.
+                for d in doors { let _ = C.close(d.fd) }
+                taken?
+                connect(s, endpoints(s), pid, true)?
+                ""
+            } catch { Fault { msg, .. } => msg }
         }
-        if s.tty {
-            if must(try C.fork(), "fork")? == 0 { pump(s, pty) }
-        }
+        wait_memory()
         // Without this byte the waiting process gives up.
         if blocked.is_empty() { let _ = (try write_all(go.w, "1")).ok() }
     }
-    if pty >= 0 { let _ = C.close(pty) }
-    let _ = C.close(go.w)
-    let why = read_fd(bad.r).to_str() ?? ""
+    let why = if blocked.is_empty() { read_fd(bad.r).to_str() ?? "" } else { blocked }
     let _ = C.close(bad.r)
-    if !blocked.is_empty() { why = blocked }
-    if pid > 0 && why.is_empty() && doors.len() > 0 { if must(try C.fork(), "fork")? == 0 { forward(s, doors, pid) } }
-    for d in doors { let _ = C.close(d) }
+    if s.tty { let _ = C.close(out) }
+    if !why.is_empty() { spit("${dir}/failed", "1")? }
+    let _ = C.close(go.w)
     if pid <= 0 || !why.is_empty() { fail fault(400, if why.is_empty() { "could not start the container" } else { why }) }
     spit("${dir}/ready", "1")?
-}
-
-/// Applies memory and process limits through whichever cgroup version the host uses.
-fn limit(s: Spec, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
-    if s.memory == 0 && s.pids == 0 { return }
-    let v2 = exists("/sys/fs/cgroup/cgroup.controllers")
-    if v2 { let _ = (try put("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids")).ok() }
-    let mem = if v2 { "/sys/fs/cgroup/capillary-${s.id}" } else { "/sys/fs/cgroup/memory/capillary-${s.id}" }
-    let pids = if v2 { mem.clone() } else { "/sys/fs/cgroup/pids/capillary-${s.id}" }
-    if s.memory > 0 {
-        mkdirs(mem)
-        put(if v2 { "${mem}/memory.max" } else { "${mem}/memory.limit_in_bytes" }, "${s.memory}")?
-        // As in Docker, a container may swap as much again. Without this, cgroup v2 lets it swap without limit.
-        if v2 && exists("${mem}/memory.swap.max") { put("${mem}/memory.swap.max", "${s.memory}")? }
-        put("${mem}/cgroup.procs", "${pid}")?
-    }
-    if s.pids > 0 {
-        mkdirs(pids)
-        put("${pids}/pids.max", "${s.pids}")?
-        put("${pids}/cgroup.procs", "${pid}")?
-    }
-}
-
-fn put(path: str, text: str) needs { C } fails { Fault } {
-    let fd = must(try C.open(z(path), O_WRONLY | O_CLOEXEC, 0), "open ${path}")?
-    must(try write_all(fd, text), "write ${path}")?
-    let _ = C.close(fd)
-}
-
-pub fn drop_groups(id: str) needs { C } {
-    for d in ["/sys/fs/cgroup", "/sys/fs/cgroup/memory", "/sys/fs/cgroup/pids"] {
-        let _ = (try C.rmdir(z("${d}/capillary-${id}"))).ok()
-    }
+    emit_start(s)
+    plan_rest(s)
+    begin_checks(s)?
 }
 
 pub fn mnt(src: str, dst: str, kind: str, flags: u64, data: str) needs { C } fails { Fault } {
     let _ = must(try C.mount(z(src), z(dst), z(kind), flags, z(data)), "mount ${dst}")?
 }
 
+/// What a container gets apart from its settings: its device files, whether there are rules for devices, whether this computer has
+/// cgroup v2, and a held folder for shared memory and one for /dev/pts, or -1.
+struct Setting { nodes: Vec<Node>, ruled: bool, v2: bool, shm: i64, pts: i64 }
+
 /// Becomes the container: builds its view of the system, drops privileges, runs its program.
-fn first_process(s: Spec, go: i32, pty: i32) needs { C, std.sys.Fs } fails { Fault } {
+fn first_process(s: Spec, filter: Option<Filter>, go: i32, out: i32, err: i32, at: Setting) needs { C, std.sys.Fs } fails { Fault } {
     let buf: [u8; 1] = [0; 1]
     if (C.read(go, mut buf) ?? 0) != 1 { fail fault(500, "the engine stopped during startup") }
     reset_signals()
     let _ = C.umask(18)
     let _ = must(try C.setsid(), "setsid")?
-    streams(s, pty)?
-    file("${cdir(s.id)}/resolv.conf", resolvers(s))?
-    file("${cdir(s.id)}/hostname", "${s.hostname}\n")?
-    file("${cdir(s.id)}/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n${if bridged(s) { ip_of(s.id) } else { "127.0.0.1" }}\t${s.hostname}\n")?
+    streams(s, out, err)?
+    // Containers that share a network also share these files.
+    let names = cdir(net_owner(s))
+    if net_owner(s) == s.id {
+        file("${names}/resolv.conf", resolv_conf(s))?
+        file("${names}/hostname", "${s.hostname}\n")?
+        file("${names}/hosts", hosts_file(s))?
+    }
     mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
 
-    // Take hold of host folders before leaving the host's file system.
-    let held: Vec<i64> = []
-    for b in s.binds {
-        held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
-    }
+    let held = hold(s.binds)?
 
     // Name lookup files are attached from outside, so they never become part of the image.
     let extra: Vec<i64> = []
     for f in ["resolv.conf", "hostname", "hosts"] {
-        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${cdir(s.id)}/${f}"), 524289), "open ${f}")?)
+        extra.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("${names}/${f}"), 524289), "open ${f}")?)
     }
 
+    // The view of the whole computer. A new mount of it would change the options of the one that is there.
+    let groups = if s.cgroupns == "host" { must(try C.open_tree(SYS_OPEN_TREE, -100, z("/sys/fs/cgroup"), 557057), "open the control groups")? } else { -1 }
+    let free = at.ruled || s.privileged
+
+    // What a program leaves in a volume or a host folder does outlast a crash, so its end writes that out. A cache of a build does not
+    // matter that much, and the files of a step reach the disk later.
+    let outside = [b.src.clone() for b in s.binds if b.src != "tmpfs"]
+    enter_root(s, s.image_id.is_empty() || (s.auto_remove && outside.is_empty()), !free)?
+    for d in ["/proc", "/sys", "/dev", "/etc"] { mkdirs(d) }
+    mnt("proc", "/proc", "proc", 14, "")?
+    mnt("sysfs", "/sys", "sysfs", if s.privileged { 14 } else { 15 }, "")?
+    show_groups(at.v2, groups, s.privileged)?
+    mnt("tmpfs", "/dev", "tmpfs", 2, "mode=755,size=65536k")?
+    devices(s, free, at.shm, at.pts)?
+    // Held before anything of the user or the image can cover it.
+    let null = must(try C.open(z("/dev/null"), O_PATH | O_CLOEXEC, 0), "open null")?
+    let own: Vec<i64> = []
+    for b in s.binds { if b.dst == "/dev" && !free { for n in NODES { own.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z("/dev/${n.0}"), 524289), "hold /dev/${n.0}")?) }; break } }
+    if own_net(s) {
+        loopback()?
+        // As in Docker, every user can open ports below 1024 and send a ping.
+        put("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")?
+        put("/proc/sys/net/ipv4/ping_group_range", "0 2147483647")?
+    }
+    for v in s.sysctls { let cut = v.find("=") ?? v.len(); put("/proc/sys/${sub(v, 0, cut).replace(".", "/")}", sub(v, cut + 1, v.len()))? }
+    place(extra[0], Bind { src: "", dst: "/etc/resolv.conf", ro: false }, false)?
+    place(extra[1], Bind { src: "", dst: "/etc/hostname", ro: false }, false)?
+    place(extra[2], Bind { src: "", dst: "/etc/hosts", ro: false }, false)?
+    let n: u64 = 0
+    for b in s.binds {
+        place(held[n], b, free)?
+        n = n + 1
+    }
+    // With the host's own /dev, only the usual devices work.
+    for i in 0..own.len() {
+        if exists("/dev/${NODES[i].0}") { place(own[i], Bind { src: "", dst: "/dev/${NODES[i].0}", ro: false }, false)? } else { let _ = C.close(own[i].to_i32()) }
+    }
+    // As in Docker, the host's own /dev already has all there is.
+    if !has_mount(s, "/dev") { for d in at.nodes { add_node(d)? } }
+    if !s.privileged && !s.unmasked { mask(null)? }
+    let _ = C.close(null)
+    if s.readonly { mnt("", "/", "", 4129 | (if free { 0 } else { 4 }), "")? }
+    if s.uts.is_empty() { let _ = must(try C.sethostname(s.hostname), "set host name")? }
+    if !s.domainname.is_empty() { let _ = must(try C.setdomainname(s.domainname), "set domain name")? }
+    let x = program(s, s.argv)
+    if s.tty && !has(x.env, "TERM=") { x.env.push("TERM=xterm") }
+    become(x, filter, s.init)?
+}
+
+/// Takes hold of host folders before leaving the host's file system.
+pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
+    let held: Vec<i64> = []
+    for b in binds {
+        if b.src == "tmpfs" { held.push(-1); continue }
+        if !b.sub.is_empty() { held.push(hold_inside(b)?); continue }
+        held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
+    }
+    held
+}
+
+/// The same for a folder or file inside of a volume. A container can have put a link there, which must not lead out of it.
+fn hold_inside(b: Bind) -> i64 needs { C } fails { Fault } {
+    let root = must(try C.open(z(b.src), O_PATH | O_CLOEXEC, 0), "open folder ${b.src}")?
+    defer { let _ = C.close(root) }
+    // O_PATH and O_CLOEXEC, then what to refuse: magic links, and ways out of the folder.
+    let how: [u64; 3] = [0x280000, 0, 10]
+    let fd = match (try C.openat2(437, root.to_i64(), z(b.sub), how, 24)) {
+        .Ok(n) => n,
+        .Err(e) => fail fault(400, "cannot access path ${b.src}/${b.sub}: ${if e.code == 2 { "no such file or directory" } else { "errno ${e.code}" }}"),
+    }
+    defer { let _ = C.close(fd.to_i32()) }
+    must(try C.open_tree(SYS_OPEN_TREE, fd, z(""), 561153), "open ${b.sub} in the volume")?
+}
+
+/// Makes the container's files the root of this process, which must have its own mount namespace.
+/// With `nodev`, device files in them do not work. With `brief`, for files that no crash of the computer has to spare,
+/// nothing waits for the disk: neither the program nor its end, which otherwise writes out the whole disk.
+pub fn enter_root(s: Spec, brief: bool, nodev: bool) needs { C, std.sys.Fs } fails { Fault } {
     let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
     let dir = cdir(s.id)
-    mnt("overlay", "${dir}/merged", "overlay", 4, "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work")?
-    let _ = must(try C.chdir(z("${dir}/merged")), "chdir root")?
+    let parts = "lowerdir=${lower_of(s.layers)},upperdir=${dir}/upper,workdir=${dir}/work"
+    // An earlier run leaves this mark, with which the kernel would refuse the files.
+    let _ = (try std.sys.Fs.remove_tree("${dir}/work/work/incompat")).ok()
+    let flags: u64 = if nodev { 4 } else { 0 }
+    // Linux before 5.10 cannot do this.
+    if !brief || (try C.mount(z("overlay"), z("${dir}/merged"), z("overlay"), flags, z("${parts},volatile"))).is_err() {
+        mnt("overlay", "${dir}/merged", "overlay", flags, parts)?
+    }
+    change_root("${dir}/merged")?
+}
+
+/// Makes a mounted folder the root of this process, and lets go of all else.
+pub fn change_root(dir: str) needs { C } fails { Fault } {
+    let _ = must(try C.chdir(z(dir)), "chdir root")?
     let _ = must(try C.pivot_root(z("."), z(".")), "pivot_root")?
     let _ = must(try C.umount2(z("."), 2), "detach host files")?
     let _ = must(try C.chdir(z("/")), "chdir /")?
-
-    for d in ["/proc", "/sys", "/dev", "/etc"] { mkdirs(d) }
-    mnt("proc", "/proc", "proc", 14, "")?
-    mnt("sysfs", "/sys", "sysfs", 15, "")?
-    mnt("tmpfs", "/dev", "tmpfs", 2, "mode=755,size=65536k")?
-    devices(pty)?
-    if s.net != "host" { loopback()? }
-    place(extra[0], Bind { src: "", dst: "/etc/resolv.conf", ro: false })?
-    place(extra[1], Bind { src: "", dst: "/etc/hostname", ro: false })?
-    place(extra[2], Bind { src: "", dst: "/etc/hosts", ro: false })?
-    let n: u64 = 0
-    for b in s.binds {
-        place(held[n], b)?
-        n = n + 1
-    }
-    if !s.privileged { mask()? }
-    if s.readonly { mnt("", "/", "", 4129, "")? }
-    let _ = must(try C.sethostname(s.hostname), "set host name")?
-    become(s.user, s.privileged, s.cwd, s.argv, s.env)?
 }
 
-/// Points stdin, stdout and stderr at the terminal, or straight at the log files.
-fn streams(s: Spec, pty: i32) needs { C } fails { Fault } {
-    if pty >= 0 {
-        let tty = open_slave(pty)?
-        use_terminal(tty)?
-        return
-    }
+/// Points stdin, stdout and stderr at the terminal, or at the pipes that the collector reads.
+fn streams(s: Spec, out: i32, err: i32) needs { C } fails { Fault } {
+    if s.tty { return use_terminal(out)? }
     let dir = cdir(s.id)
     let input = if s.open_stdin {
         // Without an attached client the pipe is opened both ways, so it never reports end of input.
@@ -185,20 +312,52 @@ fn streams(s: Spec, pty: i32) needs { C } fails { Fault } {
         let _ = must(try C.fcntl(fd, 4, 0), "stdin mode")?
         fd
     } else { must(try C.open(z("/dev/null"), O_RDONLY | O_CLOEXEC, 0), "open null")? }
-    let out = must(try C.open(z("${dir}/stdout.log"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384), "open log")?
-    let err = must(try C.open(z("${dir}/stderr.log"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384), "open log")?
-    // Programs that switch user still need to reopen /dev/stdout. The folder itself is private.
-    for f in ["stdout.log", "stderr.log"] { let _ = (try C.chmod(z("${dir}/${f}"), 438)).ok() }
     let _ = must(try C.dup2(input, 0), "stdin")?
     let _ = must(try C.dup2(out, 1), "stdout")?
     let _ = must(try C.dup2(err, 2), "stderr")?
 }
 
+/// The program's side of a terminal, whose other side this is.
 pub fn open_slave(pty: i32) -> i32 needs { C } fails { Fault } {
-    let buf: [u8; 64] = [0; 64]
-    let _ = C.ptsname(pty, mut buf)
-    let end = std.bytes.find_byte(buf, 0, 64, 0)
-    must(try C.open(z(std.text.from_utf8_lossy(buf[0..end])), O_RDWR | O_CLOEXEC | O_NOCTTY, 0), "open terminal")?
+    let _ = must(try C.unlockpt(pty), "unlockpt")?
+    must(try C.ioctl(pty, 0x5441, (O_RDWR | O_CLOEXEC | O_NOCTTY).to_u64()), "open terminal")?
+}
+
+/// Makes the file system for the /dev/pts of a new container, and the first terminal in it. Only a terminal from there has a name
+/// inside, which programs such as `tty`, `tmux` and `gpg` ask for. Returns both sides of it, and the file system, which is not
+/// mounted anywhere yet.
+pub fn make_terminal() -> (i32, i32, i64) needs { C } fails { Fault } {
+    let fs = must(try C.fsopen(430, z("devpts"), 1), "make /dev/pts")?
+    defer { let _ = C.close(fs.to_i32()) }
+    for o in [("mode", "0620"), ("ptmxmode", "0666"), ("gid", "5")] { let _ = must(try C.fsconfig(431, fs, 1, z(o.0), z(o.1), 0), "set up /dev/pts")? }
+    let _ = must(try C.fsconfig_do(431, fs, 6, 0, 0, 0), "make /dev/pts")?
+    let pts = must(try C.fsmount(432, fs, 1, 10), "make /dev/pts")?
+    let how: [u64; 3] = [(O_RDWR | O_CLOEXEC | O_NOCTTY).to_u64(), 0, 0]
+    let pty = must(try C.openat2(437, pts, z("ptmx"), how, 24), "open terminal")?.to_i32()
+    (pty, open_slave(pty)?, pts)
+}
+
+/// A new terminal of a running container.
+pub fn terminal_in(target: i32) -> i32 needs { C } fails { Fault } {
+    let home = must(try C.open(z("/proc/self/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?
+    defer { let _ = C.close(home) }
+    let there = must(try C.open(z("/proc/${target}/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?
+    defer { let _ = C.close(there) }
+    let _ = must(try C.setns(there, 0x00020000), "enter the container")?
+    let found = C.open(z("/dev/pts/ptmx"), O_PATH | O_CLOEXEC, 0) ?? -1
+    if (try C.setns(home, 0x00020000)).is_err() { C.exit_now(1) }
+    if found >= 0 {
+        defer { let _ = C.close(found) }
+        // The container can have put anything there. Only looking at it does no harm.
+        if is_ptmx(found) { return must(try C.open(z("/proc/self/fd/${found}"), O_RDWR | O_NOCTTY | O_CLOEXEC, 0), "open terminal")? }
+    }
+    must(try C.openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), "open terminal")?
+}
+
+fn is_ptmx(fd: i32) -> bool needs { C } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    // 0x1000 is for the file itself that is open.
+    (try C.statx(fd, z(""), 0x1000, 1, mut st)).is_ok() && st.mode & 61440 == 8192 && st.rest[12] == 5 | (2u64 << 32)
 }
 
 pub fn use_terminal(tty: i32) needs { C } fails { Fault } {
@@ -206,17 +365,113 @@ pub fn use_terminal(tty: i32) needs { C } fails { Fault } {
     for fd in 0..3i32 { let _ = must(try C.dup2(tty, fd), "terminal")? }
 }
 
-fn devices(pty: i32) needs { C } fails { Fault } {
-    let nodes: Vec<(str, u64)> = [("null", 259), ("zero", 261), ("full", 263), ("random", 264), ("urandom", 265), ("tty", 1280)]
+/// The devices that every container has.
+const NODES: [(str, u64); 6] = [("null", 259), ("zero", 261), ("full", 263), ("random", 264), ("urandom", 265), ("tty", 1280)]
+
+fn devices(s: Spec, free: bool, shm: i64, pts: i64) needs { C, std.sys.Fs } fails { Fault } {
     let old = C.umask(0)
-    for n in nodes { let _ = must(try C.mknod(z("/dev/${n.0}"), 8630, n.1), "make /dev/${n.0}")? }
+    for n in NODES {
+        let _ = must(try C.mknod(z("/dev/${n.0}"), 8630, n.1), "make /dev/${n.0}")?
+        // A mount of its own, because device files in the rest of /dev stop working below.
+        if !free { mnt("/dev/${n.0}", "/dev/${n.0}", "", MS_BIND, "")? }
+    }
     let _ = C.umask(old)
-    let links: Vec<(str, str)> = [("/proc/self/fd", "fd"), ("/proc/self/fd/0", "stdin"), ("/proc/self/fd/1", "stdout"), ("/proc/self/fd/2", "stderr"), ("pts/ptmx", "ptmx")]
+    if !free { mnt("", "/dev", "", 4134, "")? }
+    let links: Vec<(str, str)> = [("/proc/self/fd", "fd"), ("/proc/self/fd/0", "stdin"), ("/proc/self/fd/1", "stdout"), ("/proc/self/fd/2", "stderr"), ("/proc/kcore", "core"), ("pts/ptmx", "ptmx")]
     for l in links { let _ = must(try C.symlink(z(l.0), z("/dev/${l.1}")), "link /dev/${l.1}")? }
     mkdirs("/dev/pts")
+    mkdirs("/dev/mqueue")
+    if pts < 0 { mnt("devpts", "/dev/pts", "devpts", 10, "newinstance,ptmxmode=0666,mode=0620,gid=5")? } else {
+        let _ = must(try C.move_mount(SYS_MOVE_MOUNT, pts, z(""), -100, z("/dev/pts"), 4), "mount /dev/pts")?
+        let _ = C.close(pts.to_i32())
+        file("/dev/console", "")?
+        mnt("/dev/pts/0", "/dev/console", "", MS_BIND, "")?
+    }
+    // Not every kernel has these.
+    if (try C.mount(z("mqueue"), z("/dev/mqueue"), z("mqueue"), 14, z(""))).is_err() { let _ = (try C.rmdir(z("/dev/mqueue"))).ok() }
+    if s.ipc == "none" { return }
     mkdirs("/dev/shm")
-    mnt("devpts", "/dev/pts", "devpts", 10, "newinstance,ptmxmode=0666,mode=0620,gid=5")?
-    mnt("shm", "/dev/shm", "tmpfs", 14, "mode=1777,size=65536k")?
+    if shm < 0 { mnt("shm", "/dev/shm", "tmpfs", 14, "mode=1777,size=${if s.shm > 0 { s.shm } else { 67108864 }}")?; return }
+    let _ = must(try C.move_mount(SYS_MOVE_MOUNT, shm, z(""), -100, z("/dev/shm"), 4), "share /dev/shm")?
+    let _ = C.close(shm.to_i32())
+}
+
+/// The ID in a setting such as `container:ID`, or an empty text.
+pub fn donor(mode: str) -> str { if mode.starts_with("container:") { sub(mode, 10, mode.len()) } else { "" } }
+
+/// The containers that must run before this one, because it shares something with them.
+pub fn donors(s: Spec) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in [s.net.clone(), s.pid.clone(), s.ipc.clone()] { let id = donor(m); if !id.is_empty() && !out.contains(id) { out.push(id) } }
+    out
+}
+
+fn own_ipc(s: Spec) -> bool { s.ipc != "host" && donor(s.ipc).is_empty() }
+
+/// Takes hold of /dev/shm of this computer or of another container, or returns -1 for one of its own.
+fn shared_memory(s: Spec) -> i64 needs { C } fails { Fault } {
+    if own_ipc(s) { return -1 }
+    let other = donor(s.ipc)
+    let home = must(try C.open(z("/proc/self/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?
+    defer { let _ = C.close(home) }
+    if !other.is_empty() {
+        let there = must(try C.open(z("/proc/${pid_of(other)}/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open the other container")?
+        defer { let _ = C.close(there) }
+        let _ = must(try C.setns(there, 0x00020000), "enter the other container")?
+    }
+    let tree = try C.open_tree(SYS_OPEN_TREE, -100, z("/dev/shm"), 524289)
+    if !other.is_empty() { if (try C.setns(home, 0x00020000)).is_err() { C.exit_now(1) } }
+    let held = must(tree, "open /dev/shm")?
+    let _ = (try C.mount_setattr(SYS_MOUNT_SETATTR, held, z(""), 0x1000, MountAttr { set: 14, clear: 0 }, 32)).ok()
+    held
+}
+
+fn has_mount(s: Spec, path: str) -> bool {
+    for b in s.binds { if b.dst == path { return true } }
+    false
+}
+
+/// The device files of a container besides the usual ones: those that it asked for, and with `--privileged` all that there are.
+/// Read at every start, because a device can get another number.
+fn nodes_for(s: Spec) -> Vec<Node> needs { C, std.sys.Fs } fails { Fault } {
+    let out: Vec<Node> = []
+    if s.privileged { find_nodes("/dev", "/dev", "rwm", mut out) }
+    for d in s.devices {
+        let from = std.sys.Fs.resolve(d.host) ?? ""
+        if from.is_empty() || !exists(from) { fail fault(400, "error gathering device information while adding custom device \"${d.host}\": no such file or directory") }
+        let had = out.len()
+        if node_at(from, d.at, d.may) is .Some(n) { out.push(n) } else { find_nodes(from, d.at, d.may, mut out) }
+        if out.len() == had { fail fault(400, "error gathering device information while adding custom device \"${d.host}\": not a device node") }
+    }
+    out
+}
+
+/// Every device file below a folder, apart from those that a container has of its own.
+fn find_nodes(dir: str, to: str, may: str, mut out: Vec<Node>) needs { C, std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let from = "${dir}/${e.name}"
+        if e.kind is .Dir { if !" pts shm fd mqueue .lxc .lxd-mounts .udev ".contains(" ${e.name} ") { find_nodes(from, "${to}/${e.name}", may, mut out) }
+        } else if from != "/dev/console" { if node_at(from, "${to}/${e.name}", may) is .Some(n) { out.push(n) } }
+    }
+}
+
+fn node_at(from: str, to: str, may: str) -> Option<Node> needs { C } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    if (try C.statx(-100, z(from), 256, 27, mut st)).is_err() { return .None }
+    let kind = st.mode & 61440
+    if kind != 8192 && kind != 24576 { return .None }
+    .Some(Node { path: to.clone(), kind: if kind == 8192 { "c" } else { "b" }, major: st.rest[12] & 0xffffffff, minor: st.rest[12] >> 32, mode: st.mode.to_u32(), uid: st.uid, gid: st.gid, may: may.clone() })
+}
+
+fn add_node(n: Node) needs { C } fails { Fault } {
+    mkdirs(std.path.parent(n.path) ?? "/")
+    let number = (n.minor & 255) | ((n.major & 0xfff) << 8) | ((n.minor & 0xffffff00) << 12) | ((n.major & 0xfffff000) << 32)
+    let old = C.umask(0)
+    let r = try C.mknod(z(n.path), n.mode, number)
+    let _ = C.umask(old)
+    // What the container has already, such as /dev/null, stays.
+    if r is .Err(e) { if e.code == 17 { return }; fail fault(500, "make ${n.path}: errno ${e.code}") }
+    if n.uid != 0 || n.gid != 0 { let _ = must(try C.lchown(z(n.path), n.uid, n.gid), "chown ${n.path}")? }
 }
 
 fn loopback() needs { C } fails { Fault } {
@@ -228,6 +483,9 @@ fn loopback() needs { C } fails { Fault } {
     let _ = C.close(fd)
 }
 
+/// The container whose network this one uses, usually itself.
+fn net_owner(s: Spec) -> str { let other = donor(s.net); if other.is_empty() { s.id.clone() } else { other } }
+
 fn file(path: str, text: str) needs { C } fails { Fault } {
     let _ = (try C.unlink(z(path))).ok()
     let fd = must(try C.open(z(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420), "write ${path}")?
@@ -235,8 +493,15 @@ fn file(path: str, text: str) needs { C } fails { Fault } {
     let _ = C.close(fd)
 }
 
-/// Attaches a held host folder or file at its place inside the container.
-fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
+/// Attaches a held host folder or file at its place inside the container. Device files in it only work with `devices`.
+pub fn place(tree: i64, b: Bind, devices: bool) needs { C, std.sys.Fs } fails { Fault } {
+    if b.src == "tmpfs" {
+        mkdirs(b.dst)
+        let _ = C.close(target(b.dst)?)
+        let (flags, data) = tmpfs(b.opts)?
+        mnt("tmpfs", b.dst, "tmpfs", flags, data)?
+        return
+    }
     let fd = tree.to_i32()
     let is_dir = exists_in(fd)
     if is_dir { mkdirs(b.dst) } else {
@@ -249,34 +514,76 @@ fn place(tree: i64, b: Bind) needs { C, std.sys.Fs } fails { Fault } {
             let _ = C.close(f)
         }
     }
-    let _ = must(try C.move_mount(SYS_MOVE_MOUNT, tree, z(""), -100, z(b.dst), 4), "attach ${b.dst}")?
-    if b.ro { mnt("", b.dst, "", 4129, "")? }
+    let flags: u64 = (if b.ro { 1 } else { 0 }) | (if devices || usual_device(fd) { 0 } else { 4 })
+    // Also for what is mounted below it. 0x9000 means the held folder itself, and all of it.
+    let done = flags == 0 || (try C.mount_setattr(SYS_MOUNT_SETATTR, tree, z(""), 0x9000, MountAttr { set: flags, clear: 0 }, 32)).is_ok()
+    let at = target(b.dst)?
+    // 4 attaches the held folder itself, and 64 does so at the held target.
+    let _ = must(try C.move_mount(SYS_MOVE_MOUNT, tree, z(""), at.to_i64(), z(""), 68), "attach ${b.dst}")?
+    let _ = C.close(at)
     let _ = C.close(fd)
+    if !done { restrict(b.dst, flags)? }
 }
 
-/// True if the held descriptor is a directory.
+/// Takes hold of the place for a mount. An image or another container can have put a link there, so this is where it leads.
+fn target(path: str) -> i32 needs { C } fails { Fault } {
+    let fd = must(try C.open(z(path), O_PATH | O_CLOEXEC, 0), "open ${path}")?
+    // Something else in the place of these files could keep the protections of a container from working.
+    if is_on(fd, PROC) { fail fault(400, "cannot mount at ${path}, because it is inside /proc") }
+    fd
+}
+
+/// The same as `mount_setattr` for Linux before 5.12: sets the flags of a mount and of all below it, one by one.
+fn restrict(dst: str, flags: u64) needs { C, std.sys.Fs } fails { Fault } {
+    let root = std.sys.Fs.resolve(dst) ?? dst.clone()
+    for l in (slurp("/proc/self/mountinfo") ?? "").lines() {
+        let f = l.split(" ")
+        if f.len() < 6 { continue }
+        let at = f[4].replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+        if at != root && !at.starts_with("${root}/") { continue }
+        let more = flags
+        for o in f[5].split(",") { more = more | (if o == "ro" { 1u64 } else if o == "nosuid" { 2 } else if o == "nodev" { 4 } else if o == "noexec" { 8 } else { 0 }) }
+        // A mount that another one covers is not found (2 and 22). Nobody can reach it either.
+        if (try C.mount(z(""), z(at), z(""), 4128 | more, z(""))) is .Err(e) { if at == root || (e.code != 2 && e.code != 22) { fail fault(500, "protect ${at}: errno ${e.code}") } }
+    }
+}
+
+/// True for a file such as /dev/null, which people mount over others, and which every container may use.
+fn usual_device(fd: i32) -> bool needs { C } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    if (try C.statx(fd, z(""), 0x1000, 1, mut st)).is_err() || st.mode & 61440 != 8192 { return false }
+    let (major, minor) = (st.rest[12] & 0xffffffff, st.rest[12] >> 32)
+    major == 1 && (minor == 3 || minor == 5 || minor > 6 && minor < 10) || major == 5 && minor < 3 || major > 135 && major < 144
+}
+
+/// True if the held descriptor is a directory. Leaves this process in `/`.
 fn exists_in(fd: i32) -> bool needs { C } {
-    match (try C.open(z("/proc/self/fd/${fd}/."), O_RDONLY | O_CLOEXEC, 0)) {
-        .Ok(d) => { let _ = C.close(d); true },
-        .Err(_) => false,
+    let yes = (try C.fchdir(fd)).is_ok()
+    let _ = (try C.chdir(z("/"))).ok()
+    yes
+}
+
+/// Hides what Docker hides of /proc and /sys, and protects the settings there from changes. `null` is the kernel's /dev/null.
+fn mask(null: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let hide: Vec<str> = ["/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats", "/sys/devices/virtual/powercap", "/sys/firmware"]
+    if exists("/sys/devices/system/cpu/cpu0/thermal_throttle") {
+        for e in (try std.sys.Fs.list("/sys/devices/system/cpu")).ok() ?? [] { hide.push("/sys/devices/system/cpu/${e.name}/thermal_throttle") }
+    }
+    // Not every kernel has all of these.
+    for p in hide {
+        let .Some(k) = kind_of(p, true) else { continue }
+        if k is .Dir { mnt("tmpfs", p, "tmpfs", 15, "size=4k,nr_inodes=1")? } else { mnt("/proc/self/fd/${null}", p, "", MS_BIND, "")? }
+    }
+    for p in ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"] {
+        if !exists(p) { continue }
+        mnt(p, p, "", MS_BIND | MS_REC, "")?
+        mnt("", p, "", 4143, "")?
     }
 }
 
-/// Hides the parts of /proc that could affect the host.
-fn mask() needs { C } fails { Fault } {
-    // Not every kernel has all of these. A missing one is fine; any other failure is not.
-    for p in ["/proc/kcore", "/proc/keys", "/proc/timer_list", "/proc/sysrq-trigger"] {
-        if (try C.mount(z("/dev/null"), z(p), z(""), MS_BIND, z(""))) is .Err(e) {
-            if e.code != 2 { fail fault(500, "hide ${p}: errno ${e.code}") }
-        }
-    }
-    for p in ["/proc/sys", "/proc/irq", "/proc/bus", "/proc/fs"] {
-        match (try C.mount(z(p), z(p), z(""), MS_BIND | MS_REC, z(""))) {
-            .Ok(_) => mnt("", p, "", 4143, "")?,
-            .Err(e) => if e.code != 2 { fail fault(500, "protect ${p}: errno ${e.code}") },
-        }
-    }
-}
+/// Keeps this process and those it starts closed to others until they become a program: they still hold files of the host, and
+/// /proc/PID/exe is the engine.
+pub fn hide_engine() needs { C } { let _ = (try C.prctl(4, 0, 0, 0, 0)).ok() }
 
 /// Looks up `name` in a passwd or group file and returns the wanted number.
 pub fn lookup(path: str, name: str, column: u64) -> Option<u32> needs { C } {
@@ -295,20 +602,30 @@ pub fn number(s: str) -> Option<u32> {
     if n <= 2147483647 { .Some(n.to_u32()) } else { .None }
 }
 
-/// Switches to the container's user with reduced privileges and runs the program.
-pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<str>) needs { C } fails { Fault } {
-    let parts = user.split(":")
-    let name = if user.is_empty() { "0" } else { parts[0].clone() }
+/// A program to run in a container, with the container's own settings. As in Docker, a privileged container only has the filter
+/// and the AppArmor profile that it asks for.
+pub fn program(s: Spec, argv: Vec<str>) -> Exec needs { C } {
+    let env = s.env.clone()
+    if !has(env, "HOSTNAME=") { env.push("HOSTNAME=${s.hostname}") }
+    Exec { id: "", container: s.id.clone(), argv: argv.clone(), env, cwd: s.cwd.clone(), user: s.user.clone(), groups: s.group_add.clone(), oom: s.oom, tty: false, stdin: false, privileged: s.privileged, caps: if s.privileged { ALL_CAPS } else { s.caps }, limits: s.limits.clone(), no_new_privs: s.no_new_privs, seccomp: if s.privileged && s.seccomp.is_empty() { "unconfined" } else { s.seccomp.clone() }, apparmor: if s.privileged && s.apparmor.is_empty() { "unconfined" } else { confinement(s.apparmor) } }
+}
+
+/// Switches to the container's user with reduced privileges and runs the program. With `init`, this process
+/// stays and the program becomes its child.
+pub fn become(x: Exec, filter: Option<Filter>, init: bool) needs { C } fails { Fault } {
+    let parts = x.user.split(":")
+    let name = if x.user.is_empty() { "0" } else { parts[0].clone() }
     let uid = match lookup("/etc/passwd", name, 2) {
         .Some(n) => n,
-        .None => match number(name) { .Some(n) => n, .None => fail fault(400, "unable to find user ${name}") },
+        .None => match number(name) { .Some(n) => n, .None => fail fault(400, "unable to find user ${name}: no matching entries in passwd file") },
     }
     let gid = if parts.len() > 1 {
         match lookup("/etc/group", parts[1], 2) {
             .Some(n) => n,
-            .None => match number(parts[1]) { .Some(n) => n, .None => fail fault(400, "unable to find group ${parts[1]}") },
+            .None => match number(parts[1]) { .Some(n) => n, .None => fail fault(400, "unable to find group ${parts[1]}: no matching entries in group file") },
         }
     } else { lookup("/etc/passwd", name, 3) ?? 0 }
+    let groups = groups_of(name, gid, parts.len() > 1, x.groups)?
     let home = "/"
     if slurp("/etc/passwd") is .Some(text) {
         for l in text.lines() {
@@ -316,23 +633,42 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
             if f.len() > 5 && f[2] == "${uid}" { home = f[5].clone(); break }
         }
     }
-    let where = if cwd.is_empty() { "/" } else { cwd.clone() }
+    let where = if x.cwd.is_empty() { "/" } else { x.cwd.clone() }
     mkdirs(where)
     let _ = must(try C.chdir(z(where)), "enter ${where}")?
-    if !privileged {
+    // So that it can open /dev/stdout again.
+    if uid != 0 { for fd in 0..3i32 { own_stream(fd, uid, gid) } }
+    // Also for 0, because whoever started the engine may have given it another one.
+    put("/proc/self/oom_score_adj", "${x.oom}")?
+    let all: u64 = 0xffffffffffffffff
+    // Docker's: how large a core file may get, how many processes a user may have, and how many files may be open. Without this,
+    // those of whoever started the engine would apply. The group of the container limits its processes.
+    for l in [(4i32, all, all), (6i32, all, all), (7i32, 1024u64, 524288u64)] { let _ = (try C.setrlimit(l.0, Rlimit { soft: l.1, hard: l.2 })).ok() }
+    for l in x.limits { let _ = must(try C.setrlimit(l.what, Rlimit { soft: if l.soft < 0 { all } else { l.soft.to_u64() }, hard: if l.hard < 0 { all } else { l.hard.to_u64() } }), "set limit ${LIMITS[l.what.to_u64()]}")? }
+    if !x.privileged {
         for cap in 0..64u64 {
-            if (CAPS >> cap) & 1 == 0 { let _ = (try C.prctl(24, cap, 0, 0, 0)).ok() }
+            if (x.caps >> cap) & 1 == 0 { let _ = (try C.prctl(24, cap, 0, 0, 0)).ok() }
         }
     }
-    let _ = must(try C.setgroups(0, 0), "set groups")?
+    // With a new, empty session keyring, the program does not get the keys of whoever started the engine.
+    let _ = (try C.keyctl(if arch() == "arm64" { 219 } else { 250 }, 1, 0)).ok()
+    confine(x.apparmor)?
+    // Loading the filter takes a right that the program does not get, unless it can never gain any. In that case it comes last, as in
+    // Docker, so that a strict one need not allow the calls below.
+    if !x.no_new_privs { if filter is .Some(f) { load_filter(f)? } }
+    let _ = must(try C.setgroups(groups.len(), groups), "set groups")?
     let _ = must(try C.setgid(gid), "set group")?
-    if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !privileged {
-        let c = CAPS.to_u32()
-        let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: c, perm0: c, inh0: 0, eff1: 0, perm1: 0, inh1: 0 }), "drop capabilities")?
+    if uid != 0 { let _ = must(try C.setuid(uid), "set user")? } else if !x.privileged {
+        drop_rights(x.caps)?
     }
-    if !privileged { let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
-    if argv.is_empty() { fail fault(400, "no command specified") }
-    let full = env.clone()
+    if x.no_new_privs {
+        let _ = must(try C.prctl(38, 1, 0, 0, 0), "no_new_privs")?
+        if filter is .Some(f) { load_filter(f)? }
+    }
+    if x.argv.is_empty() { fail fault(400, "no command specified") }
+    if init { stay_first()? }
+    let argv = x.argv.clone()
+    let full = x.env.clone()
     if !has(full, "HOME=") { full.push("HOME=${home}") }
     let prog = argv[0].clone()
     let e: i32 = 2
@@ -344,7 +680,75 @@ pub fn become(user: str, privileged: bool, cwd: str, argv: Vec<str>, env: Vec<st
             if r != 2 && r != 20 { e = r; break }
         }
     }
-    fail fault(400, if e == 2 { "exec: \"${prog}\": executable file not found in $$PATH" } else if e == 13 { "exec: \"${prog}\": permission denied" } else { "exec: \"${prog}\": errno ${e}" })
+    fail fault(400, if e == 2 { "exec: \"${prog}\": executable file not found in $$PATH" } else if e == 13 { "exec: \"${prog}\": permission denied" } else if e == 8 { "exec: \"${prog}\": exec format error" } else { "exec: \"${prog}\": errno ${e}" })
+}
+
+/// The groups of a user, as in Docker: its own one, those whose line in /etc/group names it unless a group was asked for, and `more`.
+fn groups_of(name: str, gid: u32, given: bool, more: Vec<str>) -> Vec<u32> needs { C } fails { Fault } {
+    let out: Vec<u32> = [gid]
+    let who = ""
+    for l in (slurp("/etc/passwd") ?? "").lines() { let f = l.split(":"); if f.len() > 3 && (f[0] == name || f[2] == name) { who = f[0].clone(); break } }
+    if !given && !who.is_empty() {
+        for l in (slurp("/etc/group") ?? "").lines() {
+            let f = l.split(":")
+            if f.len() > 3 { if f[3].trim().split(",").contains(who) { if number(f[2]) is .Some(n) { out.push(n) } } }
+        }
+    }
+    for g in more {
+        match lookup("/etc/group", g, 2) {
+            .Some(n) => out.push(n),
+            .None => match number(g) { .Some(n) => out.push(n), .None => fail fault(400, "unable to find group ${g}: no matching entries in group file") },
+        }
+    }
+    out
+}
+
+/// Gives a pipe or terminal to the container's user. Other files, such as /dev/null, stay as they are.
+fn own_stream(fd: i32, uid: u32, gid: u32) needs { C } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    if (try C.statx(fd, z(""), 0x1000, 1, mut st)).is_err() { return }
+    let pipe = st.mode & 61440 == 4096
+    let terminal = st.mode & 61440 == 8192 && st.rest[12] & 0xffffffff > 135 && st.rest[12] & 0xffffffff < 144
+    if pipe || terminal { let _ = (try C.fchown(fd, uid, if terminal { st.gid } else { gid })).ok() }
+}
+
+/// Continues in a child and leaves this process as the container's first one, which passes on signals and
+/// collects every process that ends.
+fn stay_first() needs { C } fails { Fault } {
+    let every = Sigs { words: [0xffffffffffffffff; 16] }
+    let _ = must(try C.sigprocmask(2, every, 0), "block signals")?
+    // With the processes of the host or of another container, this is not the first process, which would get these by itself.
+    let _ = C.prctl(36, 1, 0, 0, 0) ?? 0
+    let kid = must(try C.fork(), "fork")?
+    if kid == 0 {
+        // With a terminal, Ctrl-C then only reaches the program. The signal is for taking the terminal from behind.
+        let _ = C.signal(22, 1)
+        let _ = (try C.setpgid(0, 0)).ok()
+        let _ = (try C.ioctl_word(0, 0x5410, Word { v: C.getpid() })).ok()
+        reset_signals()
+        return
+    }
+    close_rest(-1, -1, -1)
+    let bell = C.signalfd(-1, every, O_CLOEXEC) ?? -1
+    let info: [u8; 128] = [0; 128]
+    while (C.read(bell, mut info) ?? 0) > 0 {
+        if info[0] != 17 { let _ = (try C.kill(kid, info[0].to_i32())).ok(); continue }
+        loop {
+            let st = Word { v: 0 }
+            let gone = C.waitpid(-1, mut st, 1) ?? 0
+            if gone <= 0 { break }
+            let sig = st.v & 127
+            if gone == kid { C.exit_now(if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }) }
+        }
+    }
+    C.exit_now(1)
+}
+
+/// Leaves this process, which is root, only these capabilities.
+pub fn drop_rights(caps: u64) needs { C } fails { Fault } {
+    let lo = (caps & 0xffffffff).to_u32()
+    let hi = (caps >> 32).to_u32()
+    let _ = must(try C.capset(CapHead { version: 0x20080522, pid: 0 }, CapData { eff0: lo, perm0: lo, inh0: 0, eff1: hi, perm1: hi, inh1: 0 }), "drop capabilities")?
 }
 
 pub fn has(list: Vec<str>, prefix: str) -> bool {
@@ -352,88 +756,53 @@ pub fn has(list: Vec<str>, prefix: str) -> bool {
     false
 }
 
-/// Carries a terminal container's output to its log and its input from the pipe. Only
-/// containers started with `-t` need this extra process.
-fn pump(s: Spec, pty: i32) needs { C, std.sys.Fs } {
-    close_rest(pty, -1, -1)
-    let _ = (try C.setsid()).ok()
-    let dir = cdir(s.id)
-    let log = C.open(z("${dir}/stdout.log"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384) ?? -1
-    let input: i32 = if s.open_stdin { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
-    let buf: [u8; 32768] = [0; 32768]
-    let seen = false
-    loop {
-        let set = PollSet { a: pollfd(pty), b: pollfd(input), c: pollfd(-1) }
-        let n = C.poll(mut set, 2, if seen { -1 } else { 200 }) ?? 0
-        if set.b.revents & POLLIN != 0 {
-            let got = C.read(input, mut buf) ?? 0
-            if got > 0 { let _ = (try write_all(pty, buf[0..got.to_u64()])).ok() }
-        }
-        if set.a.revents & POLLIN != 0 {
-            seen = true
-            let got = C.read(pty, mut buf) ?? 0
-            if got <= 0 { break }
-            let _ = (try write_all(log, buf[0..got.to_u64()])).ok()
-        } else if set.a.revents & POLLGONE != 0 {
-            // Before the program opens the terminal, the kernel also reports it as closed.
-            if seen || exists(exit_path(s.id)) { break }
-            let _ = C.usleep(2000)
-        }
-    }
-    let _ = (try spit("${dir}/drained", "1")).ok()
-    C.exit_now(0)
-}
-
 /// Collects every finished process. Called by the daemon when a child exits.
-pub fn reap() needs { C, std.sys.Fs } {
+pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
     loop {
         let st = Word { v: 0 }
         let pid = C.waitpid(-1, mut st, 1) ?? 0
         if pid <= 0 { break }
+        if pid == desk.pid { collector_gone(mut desk, st.v != 0); continue }
+        door_free(mut desk, pid, st.v != 0)
         let owner = slurp("${ROOT}/pids/${pid}")
         let .Some(id) = owner else { continue }
+        output_ended(mut desk, id)
         let sig = st.v & 127
         let code = if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }
         let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
-        let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
-        for f in ["ready", "ip", "ports.json"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
+        let at = addresses(id)
+        for f in ["ready", "ip"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
+        let _ = (try spit("${cdir(id)}/finished", "${now_ns()}")).ok()
+        let spec = load_spec(id)
+        // The next start or the end of the container removes the group if processes in it take longer to end.
+        if spec is .Some(s) { if !s.pid.is_empty() { end_group(id) } }
         drop_groups(id)
-        let _ = (try spit("${cdir(id)}/finished", "${C.time(0)}")).ok()
-        let auto = if load_spec(id) is .Some(s) { s.auto_remove } else { false }
-        let _ = (try spit(exit_path(id), "${code}")).ok()
-        if auto { let _ = (try std.sys.Fs.remove_tree(cdir(id))).ok() }
+        let again: Option<i64> = if spec is .Some(s) { again_after(s, code) } else { .None }
+        let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
+        close_ports(mut desk, id, at, me)
+        if spec is .Some(s) { announce_end(s, code) }
+        // Last, because this is what others wait for.
+        let _ = (try spit(exit_path(id), "${code} ${slurp("${cdir(id)}/ident") ?? ""}")).ok()
+        if spec is .Some(s) { ended(s, again) }
     }
 }
 
-/// Asks a container to stop, then forces it after `wait` seconds.
+/// Asks a container to stop, then forces it after `wait` seconds. A negative time waits forever.
 pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
+    let old = slurp(exit_path(s.id)) ?? ""
     let pid = pid_of(s.id)
     if pid <= 0 { return }
+    let _ = (try spit("${cdir(s.id)}/manual", "1")).ok()
     let _ = (try C.kill(pid, sig)).ok()
-    if wait_exit(s.id, wait * 1000, -1) { return }
-    let _ = (try C.kill(pid, 9)).ok()
-    let _ = wait_exit(s.id, 10000, -1)
-}
-
-/// Sleeps until the container's exit is recorded. A negative time waits forever,
-/// or until the client on `client` leaves.
-pub fn wait_exit(id: str, ms: i64, client: i32) -> bool needs { C, std.sys.Fs } {
+    thaw(s.id)
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
-    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
-    let buf: [u8; 4096] = [0; 4096]
-    let end = C.time(0) + ms / 1000
-    let done = false
-    loop {
-        if exists(exit_path(id)) { done = true; break }
-        let left: i64 = if ms < 0 { -1 } else { (end - C.time(0)) * 1000 }
-        if ms >= 0 && left <= 0 { break }
-        let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
-        if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
-        if set.b.revents != 0 && (C.read(client, mut buf) ?? 0) <= 0 { break }
+    defer { let _ = C.close(ino) }
+    if wait_for(ino, s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_none() {
+        let _ = (try C.kill(pid, 9)).ok()
+        let _ = wait_for(ino, s.id, "next-exit", old, 10000, -1)
     }
-    let _ = C.close(ino)
-    done
+    // So that other programs can have them at once.
+    wait_ports(s.id)
 }
 
 /// Tells a process apart from a later one that happens to reuse its number.
@@ -442,5 +811,5 @@ pub fn identity(pid: i32) -> str needs { C } {
     let end = stat.find(") ") ?? stat.len()
     let rest = sub(stat, end, stat.len()).split(" ")
     let since = if rest.len() > 20 { rest[20].clone() } else { "gone" }
-    "${(slurp("/proc/sys/kernel/random/boot_id") ?? "").trim()} ${since}"
+    "${(slurp("/proc/sys/kernel/random/boot_id") ?? "").trim()} ${since} ${pid}"
 }

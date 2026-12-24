@@ -12,12 +12,14 @@ PATH="$PATH:/usr/sbin:/sbin"
 # Kernel modules. The initrd only finds the root disk, and the running system loads the rest.
 EARLY="virtio_blk squashfs"
 MODULES="ext4 overlay virtio_net virtio_rng vmw_vsock_virtio_transport gpio_keys evdev
-    bridge veth nf_nat nft_compat nft_chain_nat xt_conntrack xt_MASQUERADE"
+    bridge veth nf_nat nft_compat nft_chain_nat xt_conntrack xt_MASQUERADE
+    xt_nat xt_tcpudp xt_addrtype nf_conntrack_netlink"
 # busybox gives the small tools. Its shell and its "env" would run its own limited "ip" and "mke2fs"
 # instead of the real ones, so those two come from elsewhere.
 PROGRAMS="usr/bin/dash usr/bin/env usr/bin/curl usr/bin/socat usr/bin/ip usr/sbin/xtables-nft-multi usr/sbin/mke2fs usr/sbin/e2fsck"
 LIB=usr/lib/aarch64-linux-gnu
 PLUGINS="$LIB/xtables/libxt_conntrack.so $LIB/xtables/libxt_standard.so $LIB/xtables/libxt_MASQUERADE.so
+    $LIB/xtables/libxt_NAT.so $LIB/xtables/libxt_DNAT.so $LIB/xtables/libxt_addrtype.so $LIB/xtables/libxt_tcp.so $LIB/xtables/libxt_udp.so
     $LIB/libgcc_s.so.1"
 APPLETS="cat chmod cut date dmesg grep head hexdump hostname kill killall ln ls mkdir mkfifo
     mount mv ps rm sleep sync tr umount usleep wc"
@@ -118,7 +120,7 @@ mkdir -p "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib" "$root/$mods"
 for d in bin sbin lib; do ln -s "usr/$d" "$root/$d"; done
 for d in dev proc sys run tmp var/lib/capillary etc/ssl/certs; do mkdir -p "$root/$d"; done
 for f in $PROGRAMS $PLUGINS; do take "$f"; done
-ln -s xtables-nft-multi "$root/usr/sbin/iptables"
+for t in iptables iptables-restore ip6tables ip6tables-restore; do ln -s xtables-nft-multi "$root/usr/sbin/$t"; done
 ln -s dash "$root/usr/bin/sh"
 cp "$work/initrd/bin/busybox" "$root/usr/bin/"
 for a in $APPLETS; do ln -s busybox "$root/usr/bin/$a"; done

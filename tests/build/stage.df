@@ -1,0 +1,8 @@
+FROM BASE AS a
+RUN mkdir -p /d/e && echo 1 >/d/f && chown -R 3:4 /d && chmod 700 /d
+FROM BASE
+COPY --from=a /d /x/y
+COPY --from=a /d/f /z/f
+COPY --from=a --chown=5:6 /d /v
+COPY --from=a --parents /d/e /w/
+COPY --from=a /d/ /tmp/

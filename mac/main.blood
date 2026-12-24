@@ -1,5 +1,5 @@
-/// The window's state, and what changes it: a click, a timer or an answer from Docker.
-/// Nothing here waits for Docker. The window's own loop reports when a socket has data to read.
+/// The window's state, and what changes it: a click, a timer or an answer from the engine.
+/// Nothing here waits for the engine. The window's own loop reports when a socket has data to read.
 namespace dashboard
 
 const DOWN: str = "Capillary is not running. Start it with: capillary"
@@ -9,6 +9,8 @@ const KEEP_LINES: u64 = 4000
 enum Job {
     Containers
     Images
+    Volumes
+    Networks
     Stats { id: str }
     /// Anything that only needs to succeed. `on` is the container or image it changes.
     Act { on: str }
@@ -26,6 +28,7 @@ struct Call {
     wire: std.bytes.Bytes = std.bytes.Bytes.new()
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
     status: u64 = 0
+    length: Option<u64> = .None
     chunked: bool = false
 }
 
@@ -35,6 +38,8 @@ enum Msg {
     /// Socket `fd` has data, or was closed.
     Ready { fd: i32 }
     Act { method: str, path: str, on: str }
+    /// Starts or stops every container of a Compose project.
+    Project { name: str, start: bool }
     /// The first press on Remove. The button then says Confirm for a few seconds.
     Arm { on: str }
     Disarm { on: str }
@@ -48,13 +53,27 @@ enum Msg {
     Type { field: u64, text: str }
     Run
     Dismiss
+    Close
+    KeepOpen
+    Quit
 }
 
 struct App {
-    sock: str
+    /// The engine's folder in the user's home.
+    root: str
+    /// Whether this window started the engine, which then stops together with it.
+    mine: bool = false
+    /// Whether the user is asked if the running containers may stop.
+    leaving: bool = false
+    /// Published ports that could not be opened.
+    problems: str = ""
     dark: bool = true
     containers: Vec<Container> = []
     images: Vec<Image> = []
+    volumes: Vec<Volume> = []
+    networks: Vec<Network> = []
+    /// Whether the engine's VM is paused because nothing uses it. Then the lists show how it was before.
+    asleep: bool = false
     calls: Vec<Call> = []
     /// Sockets to close once the window's loop has stopped watching them.
     done: Vec<i32> = []
@@ -81,6 +100,9 @@ fn App.busy(s: App, on: str) -> bool {
     false
 }
 
+/// How many containers are running.
+fn App.live(s: App) -> u64 { s.containers.filter({ c => c.state == "running" }).len() }
+
 /// Whether the form started this request.
 fn of_form(job: Job) -> bool { job is .Create { .. } | .Start | .Pull { run: true } }
 
@@ -94,30 +116,78 @@ fn App.pulling(s: App) -> bool {
     false
 }
 
-fn send(mut s: App, method: str, path: str, body: str, move job: Job) needs { std.sys.Unix, std.sys.Net } {
-    match (try ask(s.sock, method, path, body)) {
+fn App.sock(s: App) -> str { "${s.root}/capillary.sock" }
+
+/// Whether a request only looks, and nobody asked for it.
+fn looks(job: Job) -> bool { job is .Containers | .Images | .Volumes | .Networks | .Stats { .. } }
+
+/// On a Mac, the engine's VM sleeps when nobody uses it, and any request to its socket wakes it. So the window looks at the engine
+/// through a second one, whose requests wait until the VM is awake for another reason. Linux does not have it. The first look
+/// goes to the engine itself, as there is nothing to show before it.
+fn connect(s: App, method: str, path: str, body: str, job: Job) -> i32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if s.loaded && looks(job) {
+        let quiet: Option<i32> = try ask("${s.root}/window.sock", method, path, body)
+        if quiet is .Some(fd) { return fd }
+    }
+    ask(s.sock(), method, path, body)?
+}
+
+fn send(mut s: App, method: str, path: str, body: str, move job: Job) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    match (try connect(s, method, path, body, job)) {
         .Ok(fd) => s.calls.push(Call { fd, job: move job })
-        .Err(_) => failed(mut s, job, DOWN)
+        .Err(_) => {
+            let why = if s.mine { why_down(s) } else { DOWN }
+            failed(mut s, job, why)
+        }
+    }
+}
+
+/// Why the engine this window started does not answer: the last thing it said. Empty while it starts.
+fn why_down(s: App) -> str needs { std.sys.Fs } {
+    let said = std.sys.Fs.read_text("${s.root}/vm/capillary.log") ?? ""
+    let lines = said.trim().split("\n")
+    let last = lines[lines.len() - 1].replace("capillary: ", "")
+    if last == "ready" { "Capillary has stopped. Quit it and open it again." } else { last }
+}
+
+/// Starts the engine, a program of its own next to this one.
+fn start_engine(mut s: App) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    s.mine = true
+    let _ = (try std.sys.Fs.remove("${s.root}/vm/capillary.log")).ok()
+    let me = std.os.self_path() ?? ""
+    let cmd = std.sys.command("${me[0..me.rfind("/") ?? 0]}/capillary")
+    std.sys.arg(mut cmd, "--app")
+    match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })) {
+        .Ok(c) => match move c.detach() {
+            .Ok(_) => {}
+            .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort() }
+        }
+        .Err(_) => s.note = "The engine could not be started: ${cmd.program}"
     }
 }
 
 /// Shows an error where it belongs: in the form, or at the top of the window.
 fn failed(mut s: App, job: Job, text: str) {
     match job {
-        .Containers | .Images => s.trouble = text.clone()
+        .Containers | .Images | .Volumes | .Networks => s.trouble = text.clone()
         .Create { .. } | .Start | .Pull { run: true } => s.form_note = text.clone()
         .Stats { .. } => {}
         _ => s.note = text.clone()
     }
 }
 
-fn refresh(mut s: App) needs { std.sys.Unix, std.sys.Net } {
-    for c in s.calls { if c.job is .Containers | .Images | .Stats { .. } { return } }
+fn refresh(mut s: App) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    s.asleep = (std.sys.Fs.read_text("${s.root}/vm/state") ?? "").trim() == "asleep"
+    for c in s.calls { if looks(c.job) { return } }
     send(mut s, "GET", "/containers/json?all=1", "", .Containers)
-    if s.trouble != DOWN { send(mut s, "GET", "/images/json", "", .Images) }
+    s.problems = std.sys.Fs.read_text("${s.root}/vm/problems") ?? ""
+    if s.trouble != "" { return }
+    send(mut s, "GET", "/images/json", "", .Images)
+    send(mut s, "GET", "/volumes", "", .Volumes)
+    send(mut s, "GET", "/networks", "", .Networks)
 }
 
-fn create(mut s: App, pulled: bool) needs { std.sys.Unix, std.sys.Net } {
+fn create(mut s: App, pulled: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     let body = try { new_container(s.form[0].trim(), s.form[2], s.form[3], s.form[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => {
         s.form_note = "Ports must be pairs such as 8080:80"
         return
@@ -129,20 +199,23 @@ fn create(mut s: App, pulled: bool) needs { std.sys.Unix, std.sys.Net } {
 
 /// Reads what has arrived for one request. An answer is used when it is complete,
 /// except for logs and pulls, which are shown line by line.
-fn ready(mut s: App, fd: i32) needs { std.sys.Unix, std.sys.Net } {
+fn ready(mut s: App, fd: i32) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     let .Some(i) = s.calls.find_index({ c => c.fd == fd }) else { return }
     let .Ok(c) = (try s.calls.remove(i)) else { return }
     let open = receive(fd, mut c.wire)
     if c.status == 0 {
         if take_head(mut c.wire) is .Some(head) {
             c.status = status_of(head)
+            c.length = length_of(head)
             c.chunked = head.contains("Transfer-Encoding: chunked")
             if c.job is .Logs { s.raw = head.contains("docker.raw-stream") }
         }
     }
-    if c.chunked { unchunk(mut c.wire, mut c.buf) } else if c.status != 0 {
+    // The engine keeps the connection open after an answer.
+    if c.chunked { if unchunk(mut c.wire, mut c.buf) { open = false } } else if c.status != 0 {
         c.buf.push_bytes(c.wire.view_of())
         c.wire.clear()
+        if c.length is .Some(n) && c.buf.len() >= n { open = false }
     }
     let error = ""
     if c.status == 200 && c.job is .Logs { log_more(mut s, mut c.buf) }
@@ -160,7 +233,7 @@ fn ready(mut s: App, fd: i32) needs { std.sys.Unix, std.sys.Net } {
     s.done.push(fd)
     let body = std.text.from_utf8_lossy(c.buf.view_of())
     if error != "" { failed(mut s, c.job, error) }
-    else if c.status == 0 { failed(mut s, c.job, "Docker closed the connection without an answer") }
+    else if c.status == 0 { failed(mut s, c.job, "The engine closed the connection without an answer") }
     else if c.status == 404 && c.job is .Create { pulled: false } {
         let path = pull_path(s.form[0].trim())
         send(mut s, "POST", path, "", .Pull { run: true })
@@ -182,24 +255,32 @@ fn log_more(mut s: App, mut buf: std.bytes.Bytes) {
 }
 
 /// A request that worked.
-fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net } {
+fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     match job {
         .Containers => {
-            let .Ok(list) = (try std.json.decode<Vec<Container>>(body)) else { failed(mut s, job, "Docker sent a list of containers that cannot be read"); return }
+            let .Ok(list) = (try std.json.decode<Vec<Container>>(body)) else { failed(mut s, job, "The engine sent a list of containers that cannot be read"); return }
             for c in mut list {
                 if c.state != "running" { continue }
                 for old in s.containers { if old.id == c.id { c.usage = old.usage } }
                 send(mut s, "GET", "/containers/${c.id}/stats?stream=false&one-shot=true", "", .Stats { id: c.id.clone() })
             }
-            // Docker lists the newest first. Running ones go before the others.
+            // The engine lists the newest first. Running ones go before the others.
             s.containers = list.filter({ c => c.state == "running" })
             s.containers.append_move(list.filter({ c => c.state != "running" }))
             s.loaded = true
             s.trouble = ""
         }
         .Images => {
-            let .Ok(list) = (try std.json.decode<Vec<Image>>(body)) else { failed(mut s, job, "Docker sent a list of images that cannot be read"); return }
+            let .Ok(list) = (try std.json.decode<Vec<Image>>(body)) else { failed(mut s, job, "The engine sent a list of images that cannot be read"); return }
             s.images = move list
+        }
+        .Volumes => {
+            let .Ok(got) = (try std.json.decode<Volumes>(body)) else { failed(mut s, job, "The engine sent a list of volumes that cannot be read"); return }
+            s.volumes = got.volumes.clone() ?? []
+        }
+        .Networks => {
+            let .Ok(list) = (try std.json.decode<Vec<Network>>(body)) else { failed(mut s, job, "The engine sent a list of networks that cannot be read"); return }
+            s.networks = move list
         }
         .Stats { id } => {
             for c in mut s.containers {
@@ -226,7 +307,7 @@ fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net }
     }
 }
 
-/// Gives up some requests. Docker stops a pull when its connection closes.
+/// Gives up some requests. The engine stops a pull when its connection closes.
 fn give_up(mut s: App, which: |Job| -> bool) {
     for c in s.calls { if which(c.job) { s.done.push(c.fd) } }
     s.calls.retain({ c => !which(c.job) })
@@ -240,7 +321,7 @@ fn hide_logs(mut s: App) {
     s.log_up = 0.0
 }
 
-fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
     match move msg {
         .Tick => refresh(mut s)
         .Focus => s.dark = system_is_dark()
@@ -249,6 +330,11 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Uni
             s.armed = ""
             if method == "DELETE" && on == s.logs_of { hide_logs(mut s) }
             send(mut s, method, path, "", .Act { on })
+        }
+        .Project { name, start } => {
+            let all: Vec<str> = []
+            for c in s.containers { if project(c) == name && (c.state != "running") == start { all.push(c.id.clone()) } }
+            for id in all { send(mut s, "POST", if start { "/containers/$id/start" } else { "/containers/$id/stop?t=5" }, "", .Act { on: id.clone() }) }
         }
         .Arm { on } => {
             s.armed = on.clone()
@@ -281,6 +367,11 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Uni
             if s.form[0].trim() == "" { s.form_note = "Type the name of an image" } else { create(mut s, false) }
         }
         .Dismiss => s.note = ""
+        .Close => {
+            if s.mine && s.live() > 0 && !s.leaving { s.leaving = true } else { cmds.quit() }
+        }
+        .KeepOpen => s.leaving = false
+        .Quit => cmds.quit()
     }
 }
 
@@ -293,9 +384,12 @@ fn system_is_dark() -> bool needs { std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
-        let sock = std.os.env("CAPILLARY_SOCK") ?? "${std.os.env("HOME") ?? ""}/.capillary/capillary.sock"
-        let s = App { sock, dark: system_is_dark() }
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let s = App { root: "${std.os.env("HOME") ?? ""}/.capillary", dark: system_is_dark() }
+        match (try std.sys.Unix.connect(s.sock())) {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd)
+            .Err(_) => start_engine(mut s)
+        }
         refresh(mut s)
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
@@ -304,9 +398,10 @@ pub fn main() -> u8 {
             mut s,
             { s, mut sh =>
                 sh.window_with(ui.app.MAIN, "Capillary", ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(960.0, 480.0)) }
+                    kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(960.0, 480.0)), close: .Ask }
                     theme: theme(s), capacity: 4096
                 })
+                sh.on_close(.Close)
                 sh.on_change { _ => .Focus }
                 sh.every("refresh", std.time.seconds(2), .Tick)
                 for c in s.calls { sh.fd(c.fd, .Ready { fd: c.fd }) }

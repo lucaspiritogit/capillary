@@ -1,0 +1,357 @@
+/// Control groups: every container has one, with its limits, its rules for devices, and what it uses.
+/// With cgroup v2 that is `capillary/ID`, and with v1 the same below each controller that the engine uses.
+namespace capillary
+
+const GROUPS: str = "/sys/fs/cgroup"
+/// The parent of all groups of the engine. While it has groups with limits in it, systemd cannot take the controllers away.
+const NEST: str = "/capillary"
+
+/// Limits as a client gives them. 0 and an empty text mean that there is none. A negative `swap` is no limit for it, and
+/// `swappiness` is negative if nobody asked for it.
+@derive(std.Json)
+pub struct Res { swap: i64 = 0, kept: i64 = 0, nano: i64 = 0, quota: i64 = 0, period: i64 = 0, shares: i64 = 0, cpus: str = "", mems: str = "", weight: i64 = 0, swappiness: i64 = -1 }
+
+/// A device file for a container: where it goes, its kind (`b` or `c`), number and owner, and what may be done with it.
+pub struct Node { path: str, kind: str, major: u64, minor: u64, mode: u32, uid: u32, gid: u32, may: str }
+
+/// The devices that Docker lets every container use. Making a device file is allowed for all, because that alone opens nothing.
+const DEVICES: [str; 11] = ["c *:* m", "b *:* m", "c 1:3 rwm", "c 1:5 rwm", "c 1:7 rwm", "c 1:8 rwm", "c 1:9 rwm", "c 5:0 rwm", "c 5:1 rwm", "c 5:2 rwm", "c 136:* rwm"]
+
+pub fn unified() -> bool needs { std.sys.Fs } { exists("${GROUPS}/cgroup.controllers") }
+
+/// The folders of a container's group: one with cgroup v2, and one for each controller with v1.
+fn folders(id: str) -> Vec<str> needs { std.sys.Fs } {
+    if unified() { return ["${GROUPS}${NEST}/${id}"] }
+    ["${GROUPS}/${c}${NEST}/${id}" for c in ["memory", "pids", "devices"] if exists("${GROUPS}/${c}/tasks")]
+}
+
+/// Makes the parent group and has it hand on all controllers. Then makes the group in which the engine itself looks at files of
+/// containers, so that a device file among them opens nothing.
+pub fn make_nest() needs { C, std.sys.Fs } {
+    if unified() {
+        mkdirs("${GROUPS}${NEST}")
+        for c in (slurp("${GROUPS}/cgroup.controllers") ?? "").trim().split(" ") {
+            for g in ["", NEST] { let _ = (try put("${GROUPS}${g}/cgroup.subtree_control", "+${c}")).ok() }
+        }
+    }
+    for f in folders("files") { mkdirs(f) }
+    let _ = (try set_devices("files", [])).ok()
+}
+
+/// The way into a group: its folder with cgroup v2, where a process can start inside of it, or else the files through which one joins.
+/// `inside` is set in a process that started there.
+pub struct Doors { fds: Vec<i32>, tree: bool, inside: bool = false }
+
+fn doors_to(dirs: Vec<str>) -> Doors needs { C, std.sys.Fs } fails { Fault } {
+    let d = Doors { fds: [], tree: unified() }
+    for f in dirs { d.fds.push(must(try C.open(z(if d.tree { f.clone() } else { "${f}/cgroup.procs" }), (if d.tree { O_RDONLY } else { O_WRONLY }) | O_CLOEXEC, 0), "open the group of the container")?) }
+    d
+}
+
+pub fn Doors.close(mut d: Doors) needs { C } { for fd in d.fds { let _ = C.close(fd) }; d.fds.clear() }
+
+/// Forks a process that starts inside a group. Moving one there later makes it wait until every processor has taken notice, which
+/// takes up to 30 ms. Linux before 5.7 only has that. The new process must call `join_group` before anything else.
+pub fn fork_into(mut d: Doors) -> i32 needs { C } fails { std.os.Errno } {
+    if d.tree && d.fds.len() == 1 {
+        d.inside = true
+        // Start in a group, and tell the parent about the end with signal 17, as after any fork.
+        let how: [u64; 11] = [0x200000000, 0, 0, 0, 17, 0, 0, 0, 0, 0, d.fds[0].to_u64()]
+        if (try C.clone3(435, how, 88)) is .Ok(pid) { return pid.to_i32() }
+        d.inside = false
+    }
+    C.fork()?
+}
+
+/// Finishes `fork_into` in the new process, which has only these files of the host.
+pub fn join_group(mut d: Doors) needs { C } fails { Fault } {
+    if !d.inside {
+        for fd in d.fds {
+            if !d.tree { must(try write_all(fd, "0"), "join the limits of the container")?; continue }
+            let how: [u64; 3] = [(O_WRONLY | O_CLOEXEC).to_u64(), 0, 0]
+            let door = must(try C.openat2(437, fd.to_i64(), z("cgroup.procs"), how, 24), "join the limits of the container")?.to_i32()
+            must(try write_all(door, "0"), "join the limits of the container")?
+            let _ = C.close(door)
+        }
+    }
+    d.close()
+}
+
+/// Forks a process that is about to open files of a container, into the group for that.
+pub fn fork_for_files() -> i32 needs { C, std.sys.Fs } fails { Fault } {
+    let d = doors_to(folders("files"))?
+    let pid = must(try fork_into(mut d), "fork")?
+    if pid == 0 { if (try join_group(mut d)).is_err() { C.exit_now(1) } }
+    d.close()
+    pid
+}
+
+/// Makes the group of a container that is about to start. Returns the way into it, and whether the kernel applies the rules for
+/// devices.
+pub fn make_group(s: Spec, nodes: Vec<Node>) -> (Doors, bool) needs { C, std.sys.Fs } fails { Fault } {
+    // What an earlier run left would keep limits that are gone by now.
+    drop_groups(s.id)
+    if unified() && !(slurp("${GROUPS}${NEST}/cgroup.subtree_control") ?? "").contains("pids") { make_nest() }
+    let dirs = folders(s.id)
+    for f in dirs { mkdirs(f) }
+    set_limits(s)?
+    let ruled = false
+    if !s.privileged {
+        let rules = s.rules.clone()
+        for n in nodes { rules.push("${n.kind} ${n.major}:${n.minor} ${n.may}") }
+        ruled = match (try set_devices(s.id, rules)) {
+            .Ok(_) => true,
+            // Without rules, device files do not work outside of /dev. A container that needs others, or could mount them, must have them.
+            .Err(e) => if !rules.is_empty() || (s.caps >> 21) & 1 == 1 { fail fault(501, "this kernel cannot limit which devices a container uses (${e.msg}), which --device, --device-cgroup-rule and --cap-add SYS_ADMIN need") } else { false },
+        }
+    }
+    (doors_to(dirs)?, ruled)
+}
+
+/// The way into the group of a running container. One that runs containers itself has moved its processes
+/// further down, and then only that place accepts more.
+pub fn limit_doors(id: str, pid: i32) -> Doors needs { C, std.sys.Fs } fails { Fault } {
+    let all = folders(id)
+    if unified() { for l in (slurp("/proc/${pid}/cgroup") ?? "").lines() { if l.starts_with("0::${NEST}/${id}/") && !l.contains("/..") { all = ["${GROUPS}${sub(l, 3, l.len())}"] } } }
+    doors_to(all)?
+}
+
+/// Ends what is left of a container that shares its processes' numbers with others, because the kernel only does so for one with its own.
+pub fn end_group(id: str) needs { C, std.sys.Fs } {
+    for f in folders(id) {
+        if (try put("${f}/cgroup.kill", "1")).is_ok() { continue }
+        for p in group_procs(f) { let _ = (try C.kill((std.num.parse_i64(p) ?? 0).to_i32(), 9)).ok() }
+    }
+}
+
+/// The processes in a group and in those below it.
+fn group_procs(dir: str) -> Vec<str> needs { C, std.sys.Fs } {
+    let out = [l.clone() for l in (slurp("${dir}/cgroup.procs") ?? "").lines() if !l.is_empty() && l != "0"]
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.kind is .Dir { for p in group_procs("${dir}/${e.name}") { out.push(p.clone()) } } }
+    out
+}
+
+pub fn procs_of(id: str) -> Vec<str> needs { C, std.sys.Fs } {
+    let all = folders(id)
+    if all.is_empty() { [] } else { group_procs(all[0]) }
+}
+
+/// Removes the group of a container, and those that it made itself. One with processes stays.
+pub fn drop_groups(id: str) needs { C, std.sys.Fs } { for f in folders(id) { drop_tree(f) } }
+
+fn drop_tree(dir: str) needs { C, std.sys.Fs } {
+    let r = try C.rmdir(z(dir))
+    // 16 is for a group that has others below it, or processes.
+    if r is .Err(e) { if e.code == 16 {
+        for d in (try std.sys.Fs.list(dir)).ok() ?? [] { if d.kind is .Dir { drop_tree("${dir}/${d.name}") } }
+        let _ = (try C.rmdir(z(dir))).ok()
+    } }
+}
+
+fn put(path: str, text: str) needs { C } fails { Fault } {
+    let fd = must(try C.open(z(path), O_WRONLY | O_CLOEXEC, 0), "open ${path}")?
+    defer { let _ = C.close(fd) }
+    must(try write_all(fd, text), "write ${path}")?
+}
+
+/// Writes all limits of a container, for its start and again when they change.
+pub fn set_limits(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let r = s.res
+    let all: Vec<(str, str)> = []
+    if unified() {
+        if s.memory > 0 {
+            all.push(("memory.max", "${s.memory}"))
+            // As in Docker, a container may swap as much again. Without this, it could swap without limit.
+            all.push(("memory.swap.max", if r.swap < 0 { "max" } else if r.swap == 0 { "${s.memory}" } else { "${r.swap - s.memory.to_i64()}" }))
+        }
+        if r.kept > 0 { all.push(("memory.low", "${r.kept}")) }
+        all.push(("pids.max", if s.pids > 0 { "${s.pids}" } else { "max" }))
+        let quota = if r.nano > 0 { r.nano / 10000 } else { r.quota }
+        if quota != 0 || r.period != 0 { all.push(("cpu.max", "${if quota > 0 { "${quota}" } else { "max" }} ${if r.period == 0 { 100000 } else { r.period }}")) }
+        if r.shares != 0 { all.push(("cpu.weight", "${1 + (std.num.clamp<i64>(r.shares, 2, 262144) - 2) * 9999 / 262142}")) }
+        if !r.cpus.is_empty() { all.push(("cpuset.cpus", r.cpus.clone())) }
+        if !r.mems.is_empty() { all.push(("cpuset.mems", r.mems.clone())) }
+        if r.weight != 0 { all.push(("io.weight", "default ${1 + (r.weight - 10) * 9999 / 990}")) }
+        // Limits for one device each, such as `io.max 8:0 rbps=1048576`.
+        for g in s.groups { let cut = g.find(" ") ?? g.len(); all.push((sub(g, 0, cut), sub(g, cut, g.len()).trim())) }
+    } else {
+        if s.memory > 0 { all.push(("memory.limit_in_bytes", "${s.memory}")) }
+        if r.swappiness >= 0 { all.push(("memory.swappiness", "${r.swappiness}")) }
+        if s.pids > 0 { all.push(("pids.max", "${s.pids}")) }
+    }
+    for a in all {
+        let kind = sub(a.0, 0, a.0.find(".") ?? 0)
+        let dir = if unified() { "${GROUPS}${NEST}/${s.id}" } else { "${GROUPS}/${kind}${NEST}/${s.id}" }
+        if !exists("${dir}/${a.0}") {
+            // Not every kernel limits swap, and one without a limit for processes only matters if somebody asked for it.
+            if a.0 == "memory.swap.max" || a.1 == "max" { continue }
+            fail fault(501, "this computer cannot limit ${a.0} for a container")
+        }
+        if a.0 == "io.weight" && !a.1.starts_with("default") {
+            if (try put("${dir}/${a.0}", a.1)).is_err() { fail fault(501, "this computer has no weights for the disk ${a.1.split(" ")[0]} (--blkio-weight-device), which depends on its scheduler") }
+            continue
+        }
+        put("${dir}/${a.0}", a.1)?
+    }
+}
+
+/// True if a list such as `0-2,5` only has numbers that are in the other one.
+pub fn listed(want: str, have: str) -> bool {
+    let all: Vec<(u64, u64)> = []
+    for p in have.trim().split(",") { if span_of(p) is .Some(v) { all.push(v) } }
+    for p in want.split(",") {
+        let .Some(v) = span_of(p) else { return false }
+        for n in v.0..=v.1 { if !all.any({ (a: (u64, u64)) -> bool => a.0 <= n && n <= a.1 }) { return false } }
+    }
+    true
+}
+
+fn span_of(p: str) -> Option<(u64, u64)> {
+    let f = p.trim().split("-")
+    let a = std.num.parse_u64(f[0]) ?? 99999
+    let b = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 99999 } else { a }
+    if f.len() > 2 || a > b || b > 65535 { .None } else { .Some((a, b)) }
+}
+
+/// Lets the processes in a group use only these devices and the usual ones. A rule is as in `--device-cgroup-rule`.
+fn set_devices(id: str, more: Vec<str>) needs { C, std.sys.Fs } fails { Fault } {
+    let rules = [d.clone() for d in DEVICES]
+    for r in more { rules.push(r.clone()) }
+    if unified() {
+        let group = must(try C.open(z("${GROUPS}${NEST}/${id}"), O_RDONLY | O_CLOEXEC, 0), "open the group")?
+        defer { let _ = C.close(group) }
+        let prog = load_rules(device_program(rules)?)?
+        defer { let _ = C.close(prog) }
+        // 8 attaches a program (6 is for devices), and 2 lets groups below add theirs, which can only take more away.
+        let _ = must(try bpf(8, [group.to_u64() | (prog.to_u64() << 32), 6 | (2u64 << 32), 0]), "attach the device rules")?
+        return
+    }
+    let dir = "${GROUPS}/devices${NEST}/${id}"
+    put("${dir}/devices.deny", "a")?
+    for r in rules { put("${dir}/devices.allow", r)? }
+}
+
+fn bpf(what: i64, attr: Vec<u64>) -> i32 needs { C } fails { std.os.Errno } {
+    C.bpf(if arch() == "arm64" { 280 } else { 321 }, what, attr, (attr.len() * 8).to_i64())?.to_i32()
+}
+
+fn load_rules(code: Vec<u64>) -> i32 needs { C } fails { Fault } {
+    let license: [u64; 1] = [0x4c5047]
+    // 5 loads a program, and 15 is the kind for devices.
+    let attr: Vec<u64> = [15 | (code.len() << 32), C.address(code, code, 0), C.address(license, license, 0), 0, 0, 0, 0, 0, 0]
+    if (try bpf(5, attr)) is .Ok(fd) { return fd }
+    // Before Linux 5.11, programs count as locked memory.
+    let was = Rlimit { soft: 0, hard: 0 }
+    let _ = (try C.getrlimit(8, mut was)).ok()
+    let _ = (try C.setrlimit(8, Rlimit { soft: 67108864, hard: 67108864 })).ok()
+    let again = try bpf(5, attr)
+    let _ = (try C.setrlimit(8, was)).ok()
+    must(again, "load the device rules")?
+}
+
+/// Reads a rule such as `c 189:* rwm`: its kind (1 for block, 2 for character devices, 0 for both), numbers, where -1 stands for all,
+/// and what is allowed (1 to make the file, 2 to read, 4 to write).
+fn rule_parts(rule: str) -> (u64, i64, i64, u64) fails { Fault } {
+    let f = rule.split(" ")
+    let n = if f.len() == 3 { f[1].split(":") } else { [] }
+    if n.len() != 2 || !" a b c ".contains(" ${f[0]} ") || f[2].is_empty() { fail fault(400, "invalid device cgroup rule format: '${rule}'") }
+    let num: Vec<i64> = []
+    for v in n { num.push(if v == "*" { -1 } else { (number(v) ?? 4294967295).to_i64() }) }
+    let may: u64 = 0
+    for b in std.bytes.of_str(f[2]) { may = may | (if b == 109 { 1u64 } else if b == 114 { 2 } else if b == 119 { 4 } else { 8 }) }
+    if may > 7 || num[0] > 2147483647 || num[1] > 2147483647 { fail fault(400, "invalid device cgroup rule format: '${rule}'") }
+    (if f[0] == "b" { 1 } else if f[0] == "c" { 2 } else { 0 }, num[0], num[1], may)
+}
+
+pub fn check_rule(rule: str) fails { Fault } { let _ = rule_parts(rule)? }
+
+fn op(code: u64, dst: u64, src: u64, skip: u64, k: i64) -> u64 { code | (dst << 8) | (src << 12) | (skip << 16) | ((k & 0xffffffff).to_u64() << 32) }
+
+/// The program that the kernel asks at each use of a device. It gets the kind, what is wanted, and the numbers of the device.
+fn device_program(rules: Vec<str>) -> Vec<u64> fails { Fault } {
+    // Several rules for the same devices count together, because one opening can want to read and write.
+    let all: Vec<(u64, i64, i64, u64)> = []
+    for r in rules {
+        let p = rule_parts(r)?
+        let known = false
+        for i in 0..all.len() { if all[i].0 == p.0 && all[i].1 == p.1 && all[i].2 == p.2 { all[i].3 = all[i].3 | p.3; known = true } }
+        if !known { all.push(p) }
+    }
+    // Registers: 2 is the kind, 3 what is wanted, 4 and 5 the numbers.
+    let out: Vec<u64> = [op(0x61, 2, 1, 0, 0), op(0xbf, 3, 2, 0, 0), op(0x57, 2, 0, 0, 0xffff), op(0x77, 3, 0, 0, 16), op(0x61, 4, 1, 4, 0), op(0x61, 5, 1, 8, 0)]
+    for r in all {
+        // What does not fit jumps over the rest of the rule, which ends with the two instructions that allow it.
+        let tests = [t for t in [(2u64, if r.0 == 0 { -1 } else { r.0.to_i64() }), (4u64, r.1), (5u64, r.2)] if t.1 >= 0]
+        if r.3 != 7 {
+            out.push(op(0xbf, 1, 3, 0, 0))
+            out.push(op(0x57, 1, 0, 0, (7 & ~r.3).to_i64()))
+            out.push(op(0x55, 1, 0, tests.len() + 2, 0))
+        }
+        for i in 0..tests.len() { out.push(op(0x55, tests[i].0, 0, tests.len() - i + 1, tests[i].1)) }
+        out.push(op(0xb7, 0, 0, 0, 1))
+        out.push(op(0x95, 0, 0, 0, 0))
+    }
+    out.push(op(0xb7, 0, 0, 0, 0))
+    out.push(op(0x95, 0, 0, 0, 0))
+    out
+}
+
+/// Shows a container its own group at /sys/fs/cgroup, which programs read to learn their limits. With `held`, the ones of the
+/// whole computer.
+pub fn show_groups(v2: bool, held: i64, writable: bool) needs { C, std.sys.Fs } fails { Fault } {
+    let flags: u64 = if writable { 14 } else { 15 }
+    if held >= 0 { place(held, Bind { src: "", dst: GROUPS, ro: !writable }, false)?; return }
+    if v2 { mnt("cgroup", GROUPS, "cgroup2", flags, "")?; return }
+    mnt("tmpfs", GROUPS, "tmpfs", 14, "mode=755")?
+    for l in (slurp("/proc/self/cgroup") ?? "").lines() {
+        let f = l.split(":")
+        if f.len() < 3 || f[1].is_empty() { continue }
+        let to = "${GROUPS}/${f[1].replace("name=", "")}"
+        mkdirs(to)
+        if (try C.mount(z("cgroup"), z(to), z("cgroup"), flags, z(if f[1].starts_with("name=") { "none,${f[1]}" } else { f[1].clone() }))).is_err() { let _ = (try C.rmdir(z(to))).ok() }
+    }
+    if !writable { mnt("", GROUPS, "", 4143, "")? }
+}
+
+fn freezer(id: str) -> str { "${GROUPS}${NEST}/${id}/cgroup.freeze" }
+
+pub fn paused(id: str) -> bool needs { C } { (slurp(freezer(id)) ?? "").starts_with("1") }
+
+pub fn freeze(id: str) needs { C } fails { Fault } { put(freezer(id), "1")? }
+
+pub fn thaw(id: str) needs { C } { if paused(id) { let _ = (try put(freezer(id), "0")).ok() } }
+
+/// A number in a file of a container's group, or after a name in a file that has several.
+fn figure(id: str, file: str, name: str) -> u64 needs { C } {
+    let text = slurp("${GROUPS}${NEST}/${id}/${file}") ?? ""
+    if name.is_empty() { return std.num.parse_u64(text.trim()) ?? 0 }
+    for l in text.lines() { if l.starts_with("${name} ") { return std.num.parse_u64(sub(l, name.len() + 1, l.len())) ?? 0 } }
+    0
+}
+
+/// What a container reads from and writes to disks, in the form of `docker stats`.
+pub fn disk_traffic(id: str) -> str needs { C } {
+    let out: Vec<str> = []
+    for l in (slurp("${GROUPS}${NEST}/${id}/io.stat") ?? "").lines() {
+        let f = l.split(" ")
+        let dev = f[0].split(":")
+        if dev.len() != 2 { continue }
+        for v in f { for k in [("rbytes=", "read"), ("wbytes=", "write")] { if v.starts_with(k.0) { out.push("{\"major\":${dev[0]},\"minor\":${dev[1]},\"op\":\"${k.1}\",\"value\":${sub(v, 7, v.len())}}") } } }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Memory in bytes, CPU time in microseconds, and the number of processes. Files that the kernel only keeps in memory because there
+/// is room do not count, as in the Docker CLI.
+@derive(Copy) pub struct Use { mem: u64, cpu: u64, pids: u64 }
+
+pub fn use_of(id: str) -> Use needs { C, std.sys.Fs } {
+    if unified() {
+        let all = figure(id, "memory.current", "")
+        let idle = figure(id, "memory.stat", "inactive_file")
+        return Use { mem: if idle < all { all - idle } else { 0 }, cpu: figure(id, "cpu.stat", "usage_usec"), pids: figure(id, "pids.current", "") }
+    }
+    let u = Use { mem: 0, cpu: 0, pids: 0 }
+    for p in procs_of(id) { u.mem = u.mem + resident(p); u.cpu = u.cpu + ticks(p) * 10000; u.pids = u.pids + 1 }
+    u
+}

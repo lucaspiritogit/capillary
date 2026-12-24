@@ -4,8 +4,9 @@ read -r word value
 case $word in
 time)
     case $value in '' | *[!0-9]*) echo "error: time needs seconds since 1970"; exit ;; esac
-    date -s "@$value" >/dev/null || { echo "error: could not set the time"; exit; }
+    # The offset first: otherwise "clock" could look in between, and move the clock back.
     if read -r hard </sys/class/rtc/rtc0/since_epoch; then echo $((value - hard)) > /run/clock-offset; fi
+    date -s "@$value" >/dev/null || { echo "error: could not set the time"; exit; }
     echo ok
     ;;
 shutdown)

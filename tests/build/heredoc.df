@@ -1,0 +1,41 @@
+FROM BASE
+ARG A=arg
+ENV E=env
+WORKDIR /w
+RUN <<EOF
+echo "one $A $E" >/one
+x=2; echo "x$x" >>/one
+EOF
+RUN <<'EOF'
+echo "two $E" >/two
+EOF
+RUN <<-EOF
+	echo tabs >/tabs
+		echo more >>/tabs
+	EOF
+RUN cat <<EOF >/three && cat <<"X" >/four
+three $E \$E
+EOF
+four $E
+X
+RUN <<EOF
+#!/bin/sh
+echo "$0 $E" >/five
+EOF
+COPY <<EOF /c1
+$A "$E" '${E}' \$E \\ \n ${NO:-none}
+	tab
+EOF
+COPY <<"EOF" /c2
+$A "$E" \$E
+EOF
+COPY --chmod=600 --chown=5:6 <<a <<-b src/a.txt /many/
+A $E
+a
+	B
+	b
+ADD <<EOF rel
+added
+EOF
+RUN echo $((1<<4)) >/shift
+RUN ["sh", "-c", "echo '<<EOF' >/json"]

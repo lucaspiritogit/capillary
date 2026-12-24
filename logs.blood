@@ -1,0 +1,1012 @@
+/// Logs. Containers write into pipes, or a terminal. One process for all of them, the collector, reads these and
+/// appends what comes to the log of each container, with the time and whether it was stdout or stderr. It starts with the
+/// first container and ends after the last one.
+///
+/// The daemon holds a copy of every descriptor that the collector reads. If the collector dies, nothing in a pipe is lost
+/// and no program notices: the daemon starts another one, which goes on with the same pipes. A disk can hold up a write for
+/// seconds, so what the collector has read is first put into memory that the daemon holds too, for the next one to write.
+/// If the daemon dies, the collector stays until the containers end.
+///
+/// A log is a row of files called `log.1`, `log.2` and so on. Only the last one grows. An entry in them is
+///     1 byte MARK, 1 byte stream (1 or 2, or 0 for START and END) plus 16 if it goes on with an unfinished line,
+///     2 bytes START, END or 0, 4 bytes length, 8 bytes time in nanoseconds since 1970, the data, and the length again,
+/// with the lowest byte first. Because of the length at the end, a log can also be read backwards. START and END
+/// enclose the output of one run, so an END as the last entry says that nothing is missing.
+namespace capillary
+
+const TELL: str = "/var/lib/capillary/logs.sock"
+/// Held by the collector while it runs.
+const AT_WORK: str = "/var/lib/capillary/logs.lock"
+/// Where the output of containers without a log is, for those who are attached. In memory, and never much.
+pub const UNKEPT: str = "/run/capillary.logs"
+
+const MARK: u8 = 0xca
+const START: u8 = 1
+const END: u8 = 2
+/// How much an entry has besides its data.
+const EXTRA: u64 = 20
+const MOST: u64 = 65536
+
+/// Up to 20 MB in each of 5 files, unless a container has its own limits.
+const SIZE: i64 = 20000000
+const FILES: i64 = 5
+
+pub fn log_dir(s: Spec) -> str { if s.log == "none" { "${UNKEPT}/${s.id}" } else { cdir(s.id) } }
+
+/// How large each file may get, and how many there may be. As in Docker, a `json-file` log with only a size has one file.
+fn log_limits(s: Spec) -> (i64, i64) {
+    if s.log == "none" { return (262144, 1) }
+    (if s.log_size > 0 { s.log_size } else { SIZE }, if s.log_files > 0 { s.log_files } else if s.log_size > 0 && s.log != "local" { 1 } else { FILES })
+}
+
+/// Reads `--log-driver` and `--log-opt`.
+pub fn set_log(mut s: Spec, h: std.json.Cursor) fails { Fault, std.json.Bad } {
+    let .Some(l) = h.opt_field("LogConfig")? else { return }
+    if l.kind()? is .Null { return }
+    let kind = l.str_or("Type", "")?
+    if kind.is_empty() { kind = "json-file" }
+    if !" json-file local none ".contains(" ${kind} ") { fail fault(501, "capillary does not support the logging driver ${kind} yet: use json-file, local or none") }
+    s.log = kind.clone()
+    for o in entries(l, "Config")? {
+        let (key, v) = (o.0.clone(), o.1.clone())
+        if kind == "none" { fail fault(400, "invalid logging opts for driver none") }
+        if key == "max-size" {
+            s.log_size = size_in(v)?
+            if s.log_size <= 0 { fail fault(400, "max-size must be a positive number") }
+        } else if key == "max-file" {
+            s.log_files = std.num.parse_i64(v) ?? -1
+            if s.log_files < 0 { fail fault(400, "invalid max-file: ${v}") }
+            if s.log_files < 1 { fail fault(400, "max-file cannot be less than 1") }
+        } else if !(key == "compress" && v == "false") && !(key == "mode" && v == "blocking") { fail fault(501, "capillary does not support the logging option ${key} yet") }
+        s.log_opts.push("${key}=${v}")
+    }
+}
+
+/// Reads a size such as `10m` or `1.5g`. As in Docker, a kilobyte has 1000 bytes here.
+fn size_in(text: str) -> i64 fails { Fault } {
+    let at: u64 = 0
+    while at < text.len() && (std.text.is_ascii_digit(text.byte(at)) || text.byte(at) == 46) { at = at + 1 }
+    let n = std.num.parse_f64(sub(text, 0, at)) ?? -1.0
+    let unit = lower(sub(text, at, text.len()).trim())
+    let units: Vec<(str, f64)> = [("", 1.0), ("k", 1.0e3), ("m", 1.0e6), ("g", 1.0e9), ("t", 1.0e12)]
+    for u in units { if n >= 0.0 && n < 1.0e6 * 1.0e6 && (unit == u.0 || unit == "${u.0}b" || (!u.0.is_empty() && unit == "${u.0}ib")) && n * u.1 < 1.0e18 { return (n * u.1).to_i64() } }
+    fail fault(400, "invalid size: '${text}'")
+}
+
+/// The same as `docker inspect` shows it.
+pub fn log_config(s: Spec) -> str {
+    let out: Vec<str> = []
+    for o in s.log_opts { let cut = o.find("=") ?? o.len(); out.push("${q(sub(o, 0, cut))}:${q(sub(o, cut + 1, o.len()))}") }
+    "{\"Type\":${q(s.log)},\"Config\":{${std.text.join(out, ",")}}}"
+}
+
+// ---- Descriptors between processes
+
+/// How many numbers a message has that carries text and descriptors: a `msghdr`, the place where it says the data is, a
+/// `cmsghdr` with room for four descriptors, and the data.
+const WORDS: u64 = 45
+
+fn message(size: u64) -> Vec<u64> needs { C } {
+    let m: Vec<u64> = Vec.with_capacity(WORDS)
+    for _ in 0..WORDS { m.push(0) }
+    let at = C.address(m, m, 0)
+    m[2] = at + 56
+    m[3] = 1
+    m[4] = at + 72
+    m[5] = 32
+    m[7] = at + 104
+    m[8] = size
+    m
+}
+
+/// Sends text and copies of descriptors. False if there is no room, or nobody to read it.
+fn hand(to: i32, text: str, fds: Vec<i32>, flags: i32) -> bool needs { C } {
+    let m = message(text.len())
+    if fds.is_empty() { m[4] = 0; m[5] = 0 } else {
+        m[5] = 16 + (fds.len() + 1) / 2 * 8
+        m[9] = 16 + fds.len() * 4
+        m[10] = 0x100000001
+        for i in 0..fds.len() { m[11 + i / 2] = m[11 + i / 2] | (fds[i].to_u64() << (i % 2 * 32)) }
+    }
+    for i in 0..text.len() { m[13 + i / 8] = m[13 + i / 8] | (text.byte(i).to_u64() << (i % 8 * 8)) }
+    loop {
+        match (try C.sendmsg(to, mut m, flags | 0x4000)) {
+            .Ok(_) => return true,
+            .Err(e) => { if e.code != 4 { return false } },
+        }
+    }
+}
+
+/// Receives what `hand` sent, without waiting. The text is empty if the other side is gone, and there is none if there is no message.
+fn pick_up(from: i32) -> Option<(str, Vec<i32>)> needs { C } {
+    let m = message((WORDS - 13) * 8)
+    let n: i64 = -1
+    loop {
+        match (try C.recvmsg(from, mut m, 0x40000040)) {
+            .Ok(got) => { n = got; break },
+            .Err(e) => { if e.code != 4 { return .None } },
+        }
+    }
+    let fds: Vec<i32> = []
+    if m[5] >= 20 && m[10] == 0x100000001 {
+        for i in 0..std.num.min<u64>((m[9] - 16) / 4, 4) { fds.push(((m[11 + i / 2] >> (i % 2 * 32)) & 0xffffffff).to_i32()) }
+    }
+    let text = std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { text.push_byte(((m[13 + i / 8] >> (i % 8 * 8)) & 255).to_u8()) }
+    .Some((text.to_str() ?? "", fds))
+}
+
+// ---- The daemon's side
+
+/// Output of a run that the collector has not finished with. `what` is its ID, a number for the run, and its limits.
+/// `told` and `end_told` are false while the collector has yet to hear of it, or of the container's end.
+struct Held { what: str, fds: Vec<i32>, told: bool = false, ended: bool = false, end_told: bool = false }
+
+/// What the daemon knows about logs: where containers announce themselves, its line to the collector, and the memory in which
+/// that keeps what it is about to write. `doors` are the published ports.
+pub struct Desk { door: i32, line: i32 = -1, spare: i32 = -1, pid: i32 = 0, rest: i64 = 0, held: Vec<Held> = [], doors: Vec<Door> = [] }
+
+pub fn open_desk() -> Desk needs { C } fails { Fault } {
+    let _ = (try C.unlink(z(TELL))).ok()
+    let door = must(try C.socket(1, 2 | O_CLOEXEC, 0), "socket")?
+    let _ = must(try C.bind_unix(door, desk_address(), 110), "open ${TELL}")?
+    // An unnamed file in memory. Without it, only a collector that breaks off while it writes loses something.
+    let spare = C.memfd(if arch() == "arm64" { 279 } else { 319 }, z("capillary-logs"), 1) ?? -1
+    Desk { door, spare: spare.to_i32() }
+}
+
+fn desk_address() -> UnixAddr {
+    let at = UnixAddr { family: 1, path: [0; 108] }
+    for i in 0..TELL.len() { at.path[i] = TELL.byte(i) }
+    at
+}
+
+fn tell_desk(text: str, fds: Vec<i32>) -> bool needs { C } {
+    let line = C.socket(1, 2 | O_CLOEXEC, 0) ?? -1
+    if line < 0 { return false }
+    defer { let _ = C.close(line) }
+    (try C.connect_unix(line, desk_address(), 110)).is_ok() && hand(line, text, fds, 0)
+}
+
+/// Has the output of a container that is about to start collected. The reading ends then belong to the daemon.
+fn announce(s: Spec, fds: Vec<i32>) needs { C } fails { Fault } {
+    // Only these descriptors change by that, not those of the container.
+    for fd in fds { let _ = must(try C.fcntl(fd, 4, 2048), "prepare the output")? }
+    let (size, files) = log_limits(s)
+    let what = "${s.id} ${now_ns()} ${size} ${files} ${if s.log == "none" { "n" } else { "-" }}${if s.tty { "t" } else { "-" }}${if s.tty && s.open_stdin { "i" } else { "-" }}"
+    if !tell_desk("+${what}", fds) { fail fault(500, "the engine does not take the container's output") }
+    for fd in fds { let _ = C.close(fd) }
+}
+
+/// Writes down a new run, and gives the ends of its output that the program gets: stdout and stderr, or twice its terminal and the
+/// /dev/pts for that.
+pub fn open_output(s: Spec) -> (i32, i32, i64) needs { C, std.sys.Fs } fails { Fault } {
+    let dir = log_dir(s)
+    // The last output of an earlier run comes first.
+    wait_log(dir, 5000)
+    ensure_log(dir)?
+    let out = Pair { r: -1, w: -1 }
+    let err = Pair { r: -1, w: -1 }
+    let from: Vec<i32> = []
+    let pts: i64 = -1
+    if s.tty {
+        let (pty, tty, home) = make_terminal()?
+        out.w = tty
+        err.w = tty
+        pts = home
+        from.push(pty)
+    } else {
+        let _ = must(try C.pipe2(mut out, O_CLOEXEC), "pipe")?
+        let _ = must(try C.pipe2(mut err, O_CLOEXEC), "pipe")?
+        // Programs that switch user still need to reopen /dev/stdout. Only the container's own processes can reach it.
+        for p in [out.w, err.w] { let _ = must(try C.fchmod(p, 402), "prepare the output")? }
+        from.push(out.r)
+        from.push(err.r)
+    }
+    let seq = last_of(dir)
+    let log = must(try C.open(z("${dir}/log.${seq}"), O_WRONLY | O_APPEND | O_CLOEXEC, 0), "open log")?
+    let _ = write_entry(log, 0, START, false, now_ns(), "")
+    let _ = C.close(log)
+    announce(s, from)?
+    (out.w, err.w, pts)
+}
+
+/// Takes what containers and the collector have to say.
+pub fn hear(mut d: Desk) needs { C } {
+    while true {
+        let .Some(m) = pick_up(d.door) else { return }
+        if m.0.len() < 2 { continue }
+        let what = sub(m.0, 1, m.0.len())
+        if m.0.byte(0) == 112 { take_ports(mut d, what, m.1); continue }
+        let keep: Vec<Held> = []
+        while !d.held.is_empty() {
+            let .Ok(h) = try d.held.remove(0) else { break }
+            // The same container cannot run twice, so an older run of it is over, whatever became of its output.
+            if h.what == what || (m.0.byte(0) == 43 && same_container(h.what, what)) { for fd in h.fds { let _ = C.close(fd) } } else { keep.push(move h) }
+        }
+        d.held = keep
+        if m.0.byte(0) == 43 { d.held.push(Held { what, fds: m.1.clone() }) }
+    }
+}
+
+fn same_container(a: str, b: str) -> bool { a.len() > 64 && b.len() > 64 && sub(a, 0, 64) == sub(b, 0, 64) }
+
+/// A container has ended, so all that it wrote is in the pipes by now.
+pub fn output_ended(mut d: Desk, id: str) { for i in 0..d.held.len() { if d.held[i].what.starts_with(id) { d.held[i].ended = true } } }
+
+/// Called when the collector has ended. If something is held, the next one takes it over.
+pub fn collector_gone(mut d: Desk, broke: bool) needs { C } {
+    // What it finished last may not have been heard yet. The next one would begin that log again, maybe while it is deleted.
+    hear(mut d)
+    let _ = C.close(d.line)
+    d.line = -1
+    d.pid = 0
+    // One that cannot work must not be started again and again without a pause.
+    if broke { d.rest = now_ms() + 50 }
+}
+
+/// Passes on to the collector what it does not know yet, and starts it if needed. Returns after how many milliseconds
+/// to try again, or -1. The daemon never waits for the collector, whose disk may be slow.
+pub fn pass_on(mut d: Desk) -> i64 needs { C, std.sys.Fs } {
+    if d.held.is_empty() { return -1 }
+    if d.pid == 0 {
+        let rest = d.rest - now_ms()
+        if rest > 0 { return rest }
+        let ends = Pair { r: -1, w: -1 }
+        if (try C.socketpair(1, 5 | O_CLOEXEC, 0, mut ends)).is_err() { return 100 }
+        let kid = C.fork() ?? -1
+        if kid == 0 {
+            let keep: Vec<i32> = [ends.w, d.spare]
+            for h in d.held { keep.append_copy(h.fds) }
+            close_but(keep)
+            let _ = (try C.setsid()).ok()
+            reset_signals()
+            let _ = C.signal(13, 1)
+            collect(ends.w, d.held, d.spare)
+            C.exit_now(0)
+        }
+        let _ = C.close(ends.w)
+        if kid < 0 { let _ = C.close(ends.r); return 100 }
+        d.line = ends.r
+        d.pid = kid
+        for i in 0..d.held.len() { d.held[i].told = true; d.held[i].end_told = d.held[i].ended }
+        return -1
+    }
+    for i in 0..d.held.len() {
+        if !d.held[i].told {
+            if !hand(d.line, "+${d.held[i].what}", d.held[i].fds, 64) { return 20 }
+            d.held[i].told = true
+        }
+        if d.held[i].ended && !d.held[i].end_told {
+            if !hand(d.line, "x${d.held[i].what}", [], 64) { return 20 }
+            d.held[i].end_told = true
+        }
+    }
+    -1
+}
+
+// ---- The collector
+
+/// The output of one run, as the collector sees it. `from` is stdout and stderr, or a terminal. One that has ended is -1.
+/// `typed` is input on its way to the terminal.
+struct Source {
+    what: str, id: str, dir: str, tty: bool, bare: bool, from: Vec<i32>, input: i32 = -1, typed: std.bytes.Bytes,
+    log: i32 = -1, seq: i64 = 0, first: i64 = 0, len: u64 = 0, size: u64, files: i64, mid: Vec<bool>, spare: i32 = -1,
+    ended: bool = false, nap: i64 = 0, next: i64 = 0, over: bool = false,
+}
+
+fn collect(to: i32, held: Vec<Held>, spare: i32) needs { C, std.sys.Fs } {
+    let lock = C.open(z(AT_WORK), O_RDONLY | O_CREAT | O_CLOEXEC, 384) ?? -1
+    let _ = (try C.flock(lock, 6)).ok()
+    let line = to
+    let all: Vec<Source> = []
+    for h in held { all.push(new_source(h.what, h.fds, h.ended, spare)) }
+    let buf: [u8; 65536] = [0; 65536]
+    let work = std.bytes.Bytes.new()
+    for i in 0..all.len() { write_spare(mut all[i], mut work) }
+    let _ = (try C.ftruncate(spare, 0)).ok()
+    while line >= 0 || !all.is_empty() {
+        let set: Vec<PollFd> = [pollfd(line)]
+        let now = now_ms()
+        let wait: i64 = -1
+        for i in 0..all.len() {
+            let rest = all[i].next - now
+            // After its end, nothing more can come, so there is nothing to wait for.
+            if rest <= 0 && all[i].ended { wait = 0 } else if rest > 0 && (wait < 0 || rest < wait) { wait = rest }
+            for n in 0..2u64 { set.push(pollfd(if rest > 0 || n >= all[i].from.len() { -1 } else { all[i].from[n] })) }
+            let busy = !all[i].typed.is_empty()
+            set.push(PollFd { fd: if all[i].input < 0 || all[i].from[0] < 0 { -1 } else if busy { all[i].from[0] } else { all[i].input }, events: if busy { POLLOUT } else { POLLIN }, revents: 0 })
+        }
+        let _ = (try C.poll_all(mut set, wait.to_i32())).ok()
+        // One read from each, and then all the others have their turn.
+        for i in 0..all.len() {
+            let at = 1 + i * 3
+            if all[i].input >= 0 && set[at + 2].revents != 0 { type_in(mut all[i], mut buf) }
+            if now_ms() < all[i].next { continue }
+            for n in 0..all[i].from.len() {
+                if all[i].from[n] < 0 || (set[at + n].revents == 0 && !all[i].ended) { continue }
+                take_output(mut all[i], n, mut buf, mut work)
+            }
+            let open = all[i].over
+            for fd in all[i].from { open = open || fd >= 0 }
+            if !open { finish_source(mut all[i], mut work) }
+        }
+        // Only now, because the places in `set` belong to the old list.
+        while line >= 0 {
+            let .Some(m) = pick_up(line) else { break }
+            if m.0.is_empty() { let _ = C.close(line); line = -1; break }
+            let what = sub(m.0, 1, m.0.len())
+            for i in 0..all.len() {
+                if m.0.byte(0) == 120 && all[i].what == what { all[i].ended = true; all[i].next = 0 }
+                // An older run that could not finish, because someone reads it too slowly. It must be over before the new one.
+                if m.0.byte(0) == 43 && !all[i].over && same_container(all[i].what, what) {
+                    let from = all[i].from.clone()
+                    for n in 0..from.len() {
+                        if from[n] < 0 { continue }
+                        let got = C.read(from[n], mut buf) ?? 0
+                        if got > 0 { append(mut all[i], (n + 1).to_u8(), now_ns(), buf[0..got.to_u64()], mut work) }
+                    }
+                    finish_source(mut all[i], mut work)
+                    let _ = write_entry(C.open(z("${all[i].dir}/log.${last_of(all[i].dir)}"), O_WRONLY | O_APPEND | O_CLOEXEC, 0) ?? -1, 0, START, false, now_ns(), "")
+                }
+            }
+            if m.0.byte(0) == 43 { all.push(new_source(what, m.1, false, spare)) }
+        }
+        // With nothing left to do, this process and its memory go. The daemon starts another one when it needs it.
+        let left: Vec<Source> = []
+        while !all.is_empty() { let .Ok(s) = try all.pop() else { break }; if !s.over { left.push(move s) } }
+        all = left
+        if all.is_empty() { break }
+    }
+}
+
+/// Gets ready to append to the log of a run, also after another collector that broke off.
+fn new_source(what: str, fds: Vec<i32>, ended: bool, spare: i32) -> Source needs { C, std.sys.Fs } {
+    let f = what.split(" ")
+    let bare = f[4].contains("n")
+    let dir = if bare { "${UNKEPT}/${f[0]}" } else { cdir(f[0]) }
+    let files = segments(dir)
+    let s = Source {
+        what: what.clone(), id: f[0].clone(), dir, tty: f[4].contains("t"), bare, from: fds.clone(), typed: std.bytes.Bytes.new(),
+        size: (std.num.parse_i64(f[2]) ?? SIZE).to_u64(), files: std.num.parse_i64(f[3]) ?? FILES, mid: [false, false], ended, spare,
+    }
+    if files.is_empty() { s.seq = 1; s.first = 1 } else { s.first = files[0]; s.seq = files[files.len() - 1] }
+    // Without a place for its output, there is no use for its input.
+    if f[4].contains("i") && !fds.is_empty() { s.input = C.open(z("${cdir(s.id)}/stdin"), O_RDWR | O_CLOEXEC | 2048, 0) ?? -1 }
+    open_segment(mut s)
+    // What an earlier collector left unfinished goes on where it stopped.
+    let end = solid_end(s.log)
+    if end != s.len { let _ = next_segment(mut s) } else {
+        let seen: Vec<bool> = [false, false]
+        let at = end
+        while at > 0 && !(seen[0] && seen[1]) {
+            let .Some(e) = entry_before(s.log, at) else { break }
+            at = e.at
+            if e.stream == 0 { break }
+            let n = e.stream.to_u64() - 1
+            if n < 2 && !seen[n] { seen[n] = true; s.mid[n] = e.data.is_empty() || e.data.view_of()[e.data.len() - 1] != 10 }
+        }
+    }
+    s
+}
+
+fn open_segment(mut s: Source) needs { C } {
+    s.log = C.open(z("${s.dir}/log.${s.seq}"), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 384) ?? -1
+    s.len = if s.log < 0 { 0 } else { std.num.max<i64>(C.lseek(s.log, 0, 2), 0).to_u64() }
+}
+
+/// Goes on with a new file. Stays with the old one if there cannot be a new one, for example because the container is gone.
+fn next_segment(mut s: Source) -> bool needs { C } {
+    let fd = C.open(z("${s.dir}/log.${s.seq + 1}"), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 384) ?? -1
+    if fd < 0 { return false }
+    if s.log >= 0 { let _ = C.close(s.log) }
+    s.log = fd
+    s.seq = s.seq + 1
+    s.len = 0
+    true
+}
+
+/// Deletes the files beyond the limit, oldest first. False if somebody who is attached has not read one of them yet.
+fn trim_log(mut s: Source) -> bool needs { C } {
+    while s.first <= s.seq - s.files {
+        let path = "${s.dir}/log.${s.first}"
+        let fd = C.open(z(path), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd >= 0 {
+            let free = (try C.flock(fd, 6)).is_ok()
+            if free { let _ = (try C.unlink(z(path))).ok() }
+            let _ = C.close(fd)
+            if !free { return false }
+        }
+        s.first = s.first + 1
+    }
+    true
+}
+
+/// Moves output from a pipe or terminal to the log, as much as one read gives.
+fn take_output(mut s: Source, n: u64, mut buf: [u8], mut work: std.bytes.Bytes) needs { C } {
+    let free = trim_log(mut s)
+    if s.len + EXTRA + 64 > s.size && s.len > 0 {
+        // As in Docker, whoever is attached and slow holds up the container, because no output may be missing there.
+        if !free { s.nap = std.num.clamp<i64>(s.nap * 2, 1, 100); s.next = now_ms() + s.nap; return }
+        if next_segment(mut s) { let _ = trim_log(mut s) }
+    }
+    s.nap = 0
+    let room = if s.size > s.len + EXTRA { s.size - s.len - EXTRA } else { 0 }
+    let most = std.num.clamp<u64>(room, 64, MOST)
+    let time = now_ns()
+    let got: i64 = 0
+    match (try draw_output(s, n, most, time, mut buf)) {
+        .Ok(v) => { got = v },
+        .Err(e) => {
+            // Nothing there right now. After the container's end, that is final, even if someone else still has the pipe.
+            if e.code == 4 || (e.code == 11 && !s.ended) { return }
+            // Nobody has the terminal open. A running program may open it again.
+            if e.code == 5 && !s.ended && s.tty && pid_of(s.id) > 0 { s.next = now_ms() + 100; return }
+        },
+    }
+    if got <= 0 { let _ = C.close(s.from[n]); s.from[n] = -1; return }
+    append(mut s, (n + 1).to_u8(), time, buf[0..got.to_u64()], mut work)
+}
+
+/// Reads output, and keeps it in `spare` until it is in the log: whose it is, its time and its stream, and then the output itself.
+fn draw_output(s: Source, n: u64, most: u64, time: i64, mut buf: [u8]) -> i64 needs { C } fails { std.os.Errno } {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(s.what.len().to_u32())
+    head.push_str(s.what)
+    head.push_u64_le(time.to_u64())
+    head.push_byte((n + 1).to_u8())
+    let ready = s.spare >= 0 && C.lseek(s.spare, 0, 0) == 0 && (try write_all(s.spare, head.view_of())).is_ok()
+    if ready && !s.tty {
+        // The kernel moves it there in one step, so it is always in one of the two places, whenever this process may be killed.
+        match (try C.splice(s.from[n], 0, s.spare, 0, most, 2)) {
+            .Ok(got) => {
+                if got <= 0 { return 0 }
+                let _ = C.lseek(s.spare, head.len().to_i64(), 0)
+                return C.read(s.spare, mut buf[0..got.to_u64()])?
+            },
+            .Err(e) => { let _ = (try C.ftruncate(s.spare, 0)).ok(); if e.code != 22 { fail std.os.Errno { code: e.code } } },
+        }
+    }
+    let got = C.read(s.from[n], mut buf[0..most])?
+    // For a terminal, there is no such step.
+    if ready && s.tty && got > 0 { let _ = (try write_all(s.spare, buf[0..got.to_u64()])).ok() }
+    got
+}
+
+fn append(mut s: Source, stream: u8, time: i64, data: [u8], mut work: std.bytes.Bytes) needs { C } {
+    let n = stream.to_u64() - 1
+    put_entry(mut work, stream, 0, s.mid[n], time, data)
+    s.mid[n] = data[data.len() - 1] != 10
+    write_log(mut s, work.view_of())
+    let _ = (try C.ftruncate(s.spare, 0)).ok()
+}
+
+/// On a full disk, the container goes on without a log. Half an entry would make the rest unreadable.
+fn write_log(mut s: Source, entry: [u8]) needs { C } {
+    if (try write_all(s.log, entry)).is_ok() { s.len = s.len + entry.len() } else if s.log >= 0 { let _ = (try C.ftruncate(s.log, s.len.to_i64())).ok() }
+}
+
+/// Writes what an earlier collector had read for this run when it broke off, unless that is in the log already.
+fn write_spare(mut s: Source, mut work: std.bytes.Bytes) needs { C } {
+    let all = std.bytes.Bytes.new()
+    let _ = C.lseek(s.spare, 0, 0)
+    while read_more(s.spare, mut all, MOST) {}
+    let d = all.view_of()
+    let own = std.bytes.of_str(s.what)
+    let head = own.len() + 13
+    if d.len() <= head || number_at(d, 0, 4) != own.len() { return }
+    for i in 0..own.len() { if d[4 + i] != own[i] { return } }
+    let time = number_at(d, own.len() + 4, 8)
+    let stream = d[head - 1]
+    if stream < 1 || stream > 2 { return }
+    // No other entry has the same time, because there is only one at a time.
+    if entry_before(s.log, s.len) is .Some(e) { if e.time.to_u64() == time && e.stream == stream { return } }
+    append(mut s, stream, time.to_i64(), d[head..d.len()], mut work)
+}
+
+/// Writes down that all output of a run is in its log.
+fn finish_source(mut s: Source, mut work: std.bytes.Bytes) needs { C, std.sys.Fs } {
+    put_entry(mut work, 0, END, false, now_ns(), "")
+    let _ = (try write_all(s.log, work.view_of())).ok()
+    let _ = trim_log(mut s)
+    for fd in [s.log, s.input] { if fd >= 0 { let _ = C.close(fd) } }
+    for fd in s.from { if fd >= 0 { let _ = C.close(fd) } }
+    if s.bare { drop_unread(s) }
+    s.over = true
+    let _ = tell_desk("-${s.what}", [])
+}
+
+/// Deletes what is left of an output that is not kept, unless somebody still reads it.
+fn drop_unread(s: Source) needs { C } {
+    for n in s.first..s.seq + 1 {
+        let fd = C.open(z("${s.dir}/log.${n}"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd < 0 { continue }
+        let free = (try C.flock(fd, 6)).is_ok()
+        if free { let _ = (try C.unlink(z("${s.dir}/log.${n}"))).ok() }
+        let _ = C.close(fd)
+        if !free { return }
+    }
+}
+
+/// Carries input to a terminal. What does not fit waits, without holding up anyone else.
+fn type_in(mut s: Source, mut buf: [u8]) needs { C } {
+    if s.typed.is_empty() {
+        let got = C.read(s.input, mut buf[0..4096]) ?? 0
+        if got > 0 { s.typed.push_bytes(buf[0..got.to_u64()]) }
+    }
+    if s.typed.is_empty() { return }
+    match (try C.write(s.from[0], s.typed.view_of())) {
+        .Ok(n) => { s.typed.consume(n.to_u64()) },
+        .Err(e) => { if e.code != 11 && e.code != 4 { s.typed.clear() } },
+    }
+}
+
+// ---- The files
+
+fn put_entry(mut out: std.bytes.Bytes, stream: u8, kind: u8, mid: bool, time: i64, data: [u8]) {
+    out.clear()
+    out.push_byte(MARK)
+    out.push_byte(stream | (if mid { 16 } else { 0 }))
+    out.push_byte(kind)
+    out.push_byte(0)
+    out.push_u32_le(data.len().to_u32())
+    out.push_u64_le(time.to_u64())
+    out.push_bytes(data)
+    out.push_u32_le(data.len().to_u32())
+}
+
+fn write_entry(fd: i32, stream: u8, kind: u8, mid: bool, time: i64, data: [u8]) -> bool needs { C } {
+    let out = std.bytes.Bytes.new()
+    put_entry(mut out, stream, kind, mid, time, data)
+    (try write_all(fd, out.view_of())).is_ok()
+}
+
+/// The numbers of the files of a log, oldest first.
+fn segments(dir: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if e.name.starts_with("log.") { let n = std.num.parse_i64(sub(e.name, 4, e.name.len())) ?? 0; if n > 0 { out.push(n) } }
+    }
+    out.sort()
+    out
+}
+
+fn last_of(dir: str) -> i64 needs { std.sys.Fs } { let all = segments(dir); if all.is_empty() { 1 } else { all[all.len() - 1] } }
+
+/// Makes an empty log if there is none, so that readers have something to hold.
+pub fn ensure_log(dir: str) needs { C, std.sys.Fs } fails { Fault } {
+    if !segments(dir).is_empty() { return }
+    if dir.starts_with(UNKEPT) { let _ = (try C.mkdir(z(UNKEPT), 448)).ok(); let _ = (try C.mkdir(z(dir), 448)).ok() }
+    let _ = C.close(must(try C.open(z("${dir}/log.1"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384), "make log")?)
+}
+
+/// An entry of a log. `at` is where it begins in its file.
+struct Piece { at: u64, stream: u8, kind: u8, mid: bool, time: i64, data: std.bytes.Bytes }
+
+fn number_at(d: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..size { n = n | (d[at + i].to_u64() << (i * 8)) }
+    n
+}
+
+/// Reads part of a file. Less than `n` bytes if it ends before that.
+fn read_at(fd: i32, at: u64, n: u64) -> std.bytes.Bytes needs { C } {
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 512] = [0; 512]
+    let _ = C.lseek(fd, at.to_i64(), 0)
+    if n > 4096 { read_more(fd, mut out, n) }
+    while out.len() < n {
+        let got = C.read(fd, mut buf[0..std.num.min<u64>(n - out.len(), 512)]) ?? 0
+        if got <= 0 { break }
+        out.push_bytes(buf[0..got.to_u64()])
+    }
+    out
+}
+
+/// Adds up to `n` bytes of a file, and at most 64 KB. False at its end. Apart from the others, because its buffer takes a moment to clear.
+fn read_more(fd: i32, mut out: std.bytes.Bytes, n: u64) -> bool needs { C } {
+    let buf: [u8; 65536] = [0; 65536]
+    let got = C.read(fd, mut buf[0..std.num.min<u64>(n, MOST)]) ?? 0
+    if got > 0 { out.push_bytes(buf[0..got.to_u64()]) }
+    got > 0
+}
+
+/// The entry that ends at this place, if there is a whole one.
+fn entry_before(fd: i32, end: u64) -> Option<Piece> needs { C } {
+    if end < EXTRA { return .None }
+    let tail = read_at(fd, end - 4, 4)
+    if tail.len() != 4 { return .None }
+    let len = number_at(tail.view_of(), 0, 4)
+    if len > MOST || len + EXTRA > end { return .None }
+    let all = read_at(fd, end - EXTRA - len, len + 16)
+    let d = all.view_of()
+    if d.len() != len + 16 || d[0] != MARK || number_at(d, 4, 4) != len { return .None }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(d[16..d.len()])
+    .Some(Piece { at: end - EXTRA - len, stream: d[1] & 15, kind: d[2], mid: d[1] & 16 != 0, time: number_at(d, 8, 8).to_i64(), data })
+}
+
+/// Where the last whole entry of a file ends. The one after it may just be written, or its writer broke off.
+fn solid_end(fd: i32) -> u64 needs { C } {
+    for i in 0..4u32 {
+        let end = std.num.max<i64>(C.lseek(fd, 0, 2), 0).to_u64()
+        if end == 0 || entry_before(fd, end).is_some() { return end }
+        if i < 3 { let _ = C.usleep(1000) }
+    }
+    let at: u64 = 0
+    loop {
+        let head = read_at(fd, at, 16)
+        if head.len() < 16 || head.view_of()[0] != MARK { return at }
+        let len = number_at(head.view_of(), 4, 4)
+        if len > MOST { return at }
+        let foot = read_at(fd, at + 16 + len, 4)
+        if foot.len() < 4 || number_at(foot.view_of(), 0, 4) != len { return at }
+        at = at + EXTRA + len
+    }
+}
+
+/// True if all output of the last run is in the log.
+pub fn log_closed(dir: str) -> bool needs { C, std.sys.Fs } {
+    let all = segments(dir)
+    while !all.is_empty() {
+        let n = all.pop() ?? 0
+        let fd = C.open(z("${dir}/log.${n}"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd < 0 { continue }
+        let end = std.num.max<i64>(C.lseek(fd, 0, 2), 0).to_u64()
+        let last = entry_before(fd, end)
+        let _ = C.close(fd)
+        if end == 0 { continue }
+        return if last is .Some(e) { e.stream == 0 && e.kind == END } else { false }
+    }
+    true
+}
+
+/// Waits until all output is in the log, at most so many milliseconds. A negative time waits forever.
+pub fn wait_log(dir: str, ms: i64) needs { C, std.sys.Fs } {
+    let end = now_ms() + ms
+    let nap: u32 = 100
+    while !log_closed(dir) && (ms < 0 || now_ms() < end) { let _ = C.usleep(nap); nap = std.num.min<u32>(nap * 2, 20000) }
+}
+
+/// Waits until those who are attached have opened the last file of a log. The others can then be deleted.
+pub fn wait_readers(dir: str) needs { C, std.sys.Fs } {
+    let all = segments(dir)
+    let _ = all.pop() ?? 0
+    for n in all {
+        let fd = C.open(z("${dir}/log.${n}"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd >= 0 { let _ = (try C.flock(fd, 2)).ok(); let _ = C.close(fd) }
+    }
+}
+
+/// After the engine itself stopped: waits for the collector of the last one to end, whose containers are gone.
+pub fn wait_collector() needs { C } {
+    let lock = C.open(z(AT_WORK), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    if lock < 0 { return }
+    for _ in 0..2500u32 { if (try C.flock(lock, 6)).is_ok() { break }; let _ = C.usleep(2000) }
+    let _ = C.close(lock)
+}
+
+/// Gets the log of a container that does not run ready for the next run. Older engines wrote plain files without times.
+/// Their lines get the time of the last one.
+pub fn renew_log(s: Spec) needs { C, std.sys.Fs } {
+    let dir = cdir(s.id)
+    if !segments(dir).is_empty() && !exists("${dir}/stdout.log") && !exists("${dir}/stderr.log") {
+        if !log_closed(dir) {
+            let n = last_of(dir)
+            let fd = C.open(z("${dir}/log.${n}"), O_RDWR | O_APPEND | O_CLOEXEC, 0) ?? -1
+            // After half an entry, for example when the computer lost power, a new file begins.
+            if solid_end(fd) != std.num.max<i64>(C.lseek(fd, 0, 2), 0).to_u64() { let _ = C.close(fd); fd = C.open(z("${dir}/log.${n + 1}"), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 384) ?? -1 }
+            let _ = write_entry(fd, 0, END, false, now_ns(), "")
+            let _ = C.close(fd)
+        }
+        return
+    }
+    if s.log == "none" { return }
+    let (size, files) = log_limits(s)
+    // Begun anew if the last try broke off.
+    for n in segments(dir) { let _ = (try C.unlink(z("${dir}/log.${n}"))).ok() }
+    let to = Source { what: "", id: s.id.clone(), dir: dir.clone(), tty: s.tty, bare: false, from: [], typed: std.bytes.Bytes.new(), seq: 1, first: 1, size: size.to_u64(), files, mid: [false, false] }
+    open_segment(mut to)
+    let buf: [u8; 65536] = [0; 65536]
+    let work = std.bytes.Bytes.new()
+    for n in 0..2u64 {
+        let path = "${dir}/${if n == 0 { "stdout.log" } else { "stderr.log" }}"
+        let fd = C.open(z(path), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd < 0 { continue }
+        let time = if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.modified.ns } else { now_ns() }
+        // They could grow without limit. Only what fits is worth copying.
+        let len = C.lseek(fd, 0, 2)
+        let _ = C.lseek(fd, std.num.max<i64>(len - size * files, 0), 0)
+        loop {
+            let got = C.read(fd, mut buf) ?? 0
+            if got <= 0 { break }
+            if to.len + EXTRA + got.to_u64() > to.size && to.len > 0 { let _ = next_segment(mut to); let _ = trim_log(mut to) }
+            put_entry(mut work, (n + 1).to_u8(), 0, to.mid[n], time, buf[0..got.to_u64()])
+            to.mid[n] = buf[got.to_u64() - 1] != 10
+            if (try write_all(to.log, work.view_of())).is_ok() { to.len = to.len + work.len() }
+        }
+        let _ = C.close(fd)
+    }
+    let _ = write_entry(to.log, 0, END, false, now_ns(), "")
+    let _ = C.close(to.log)
+    for f in ["stdout.log", "stderr.log", "drained", "log-start"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
+}
+
+// ---- Reading
+
+/// A place in a log. With `hold`, nothing after this place is deleted before it was read. `skip` leaves out the beginning
+/// of the next entry.
+pub struct Tape { dir: str, hold: bool, seq: i64 = 0, fd: i32 = -1, at: u64 = 0, buf: std.bytes.Bytes, used: u64 = 0, last: bool = false, skip: u64 = 0 }
+
+/// Opens a log at its beginning.
+pub fn open_tape(dir: str, hold: bool) -> Tape needs { C, std.sys.Fs } {
+    let t = Tape { dir: dir.clone(), hold, buf: std.bytes.Bytes.new() }
+    let _ = turn(mut t)
+    t
+}
+
+/// Goes to the end of the log.
+fn wind(mut t: Tape) needs { C, std.sys.Fs } {
+    while last_of(t.dir) > t.seq { t.last = true; if !turn(mut t) { break } }
+    t.at = if t.fd < 0 { 0 } else { solid_end(t.fd) }
+}
+
+/// Goes to the next file, if there is one. A slow reader without `hold` can miss some.
+fn turn(mut t: Tape) -> bool needs { C, std.sys.Fs } {
+    loop {
+        let next = t.seq + 1
+        if t.seq == 0 || !exists("${t.dir}/log.${next}") {
+            if t.fd >= 0 && exists("${t.dir}/log.${t.seq}") { return false }
+            next = 0
+            for n in segments(t.dir) { if n > t.seq && next == 0 { next = n } }
+            if next == 0 { return false }
+        }
+        // Something may have been written to this one after the last wish, but not after there is a next one.
+        if t.fd >= 0 && !t.last { t.last = true; return true }
+        let fd = C.open(z("${t.dir}/log.${next}"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd >= 0 && t.hold { let _ = (try C.flock(fd, 1)).ok() }
+        // It may have been deleted in the meantime.
+        if fd < 0 || (t.hold && !exists("${t.dir}/log.${next}")) { if fd >= 0 { let _ = C.close(fd) }; if !exists(t.dir) { return false }; continue }
+        if t.fd >= 0 { let _ = C.close(t.fd) }
+        t.fd = fd
+        t.seq = next
+        t.at = 0
+        t.used = 0
+        t.last = false
+        t.buf.clear()
+        return true
+    }
+}
+
+/// The next entry, or nothing if there is none yet.
+fn next_entry(mut t: Tape) -> Option<Piece> needs { C, std.sys.Fs } {
+    if t.fd < 0 && !turn(mut t) { return .None }
+    loop {
+        let have = t.buf.len() - t.used
+        let bad = false
+        if have >= 16 {
+            let d = t.buf.view_of()
+            let len = number_at(d, t.used + 4, 4)
+            bad = d[t.used] != MARK || len > MOST
+            if !bad && have >= len + EXTRA {
+                bad = number_at(d, t.used + 16 + len, 4) != len
+                if !bad {
+                    let data = std.bytes.Bytes.new()
+                    data.push_bytes(d[t.used + 16..t.used + 16 + len])
+                    let e = Piece { at: t.at, stream: d[t.used + 1] & 15, kind: d[t.used + 2], mid: d[t.used + 1] & 16 != 0, time: number_at(d, t.used + 8, 8).to_i64(), data }
+                    t.used = t.used + EXTRA + len
+                    t.at = t.at + EXTRA + len
+                    return .Some(e)
+                }
+            }
+        }
+        if !bad {
+            if t.used > 0 { t.buf.consume(t.used); t.used = 0 }
+            let _ = C.lseek(t.fd, (t.at + have).to_i64(), 0)
+            if read_more(t.fd, mut t.buf, MOST) { continue }
+        } else { t.last = true }
+        // Half an entry is read again, because its writer may have taken it back.
+        t.buf.clear()
+        t.used = 0
+        if !turn(mut t) { return .None }
+    }
+}
+
+/// Goes to where the last `n` lines begin, or to the beginning if there are less.
+fn wind_to_lines(mut t: Tape, n: u64) needs { C, std.sys.Fs } {
+    let all = segments(t.dir)
+    let left = n
+    let last = true
+    while !all.is_empty() {
+        let seq = all.pop() ?? 0
+        let fd = C.open(z("${t.dir}/log.${seq}"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+        if fd < 0 { break }
+        let at = solid_end(fd)
+        let hit = last && n == 0
+        let skip: u64 = 0
+        last = false
+        while !hit && at > 0 {
+            let .Some(e) = entry_before(fd, at) else { break }
+            at = e.at
+            if e.stream == 0 { continue }
+            let i = e.data.len()
+            // A line begins after each end of a line, except the last one, which has nothing after it here.
+            while i > 0 && !hit {
+                i = i - 1
+                if i == 0 { if e.mid { break } } else if e.data.view_of()[i - 1] != 10 { continue }
+                left = left - 1
+                if left == 0 { hit = true; skip = i }
+            }
+        }
+        if hit {
+            if t.fd >= 0 { let _ = C.close(t.fd) }
+            t.fd = fd
+            t.seq = seq
+            t.at = at
+            t.skip = skip
+            return
+        }
+        let _ = C.close(fd)
+    }
+}
+
+/// Which part of a log to show, and how.
+pub struct Wish { out: bool = true, err: bool = true, times: bool = false, details: bool = false, since: i64 = -1, until: i64 = -1, tail: Option<u64> = .None }
+
+/// How output is sent: as it is, in HTTP chunks, as the JSON lines of a build, or not at all.
+pub const RAW: u8 = 0
+pub const CHUNKS: u8 = 1
+pub const LINES: u8 = 2
+pub const QUIET: u8 = 3
+
+/// Someone's view of a log. For each stream, `shown` says about the line that is open: 0 if its beginning is not known, 1 if it is
+/// shown and 2 if not. The log ends for those who are attached with the first END after `end`.
+pub struct View { tape: Tape, mode: u8, tty: bool, wish: Wish, shown: Vec<u8> = [0, 0], end_file: i64 = 0, end_at: u64 = 0, out: std.bytes.Bytes }
+
+/// Opens a log for `follow`. Whoever is attached must have this before the container starts, to miss nothing. `all` is false to
+/// see only what comes from now on.
+pub fn open_view(s: Spec, mode: u8, all: bool, wish: Wish) -> View needs { C, std.sys.Fs } fails { Fault } {
+    let dir = log_dir(s)
+    if mode != CHUNKS { ensure_log(dir)? }
+    let v = View { tape: open_tape(dir, mode != CHUNKS), mode, tty: s.tty, wish: Wish { out: wish.out, err: wish.err, times: wish.times, details: wish.details, since: wish.since, until: wish.until }, out: std.bytes.Bytes.new() }
+    if mode == RAW {
+        // The end of an earlier run is none of its concern.
+        if pid_of(s.id) <= 0 { wait_log(dir, 2000) }
+        let far = open_tape(dir, false)
+        wind(mut far)
+        v.end_file = far.seq
+        v.end_at = far.at
+        if far.fd >= 0 { let _ = C.close(far.fd) }
+        if !all { wind(mut v.tape); v.shown = [1, 1] }
+    }
+    if wish.tail is .Some(n) { wind_to_lines(mut v.tape, n) }
+    v
+}
+
+/// Sends an entry, or the part of it that was asked for.
+fn show(conn: i32, mut v: View, e: Piece, skip: u64) needs { C } fails { std.os.Errno } {
+    if e.stream == 0 || e.stream > 2 || (e.stream == 1 && !v.wish.out) || (e.stream == 2 && !v.wish.err) { return }
+    let n = e.stream.to_u64() - 1
+    let seen = (v.wish.since < 0 || e.time >= v.wish.since) && (v.wish.until < 0 || e.time <= v.wish.until)
+    let d = e.data.view_of()
+    let marks = v.wish.times || v.wish.details
+    let from = skip
+    let more = e.mid && skip == 0 && v.shown[n] == 1
+    if e.mid && skip == 0 && !more {
+        // The rest of a line whose beginning is gone or not wanted. One without an end is better than nothing.
+        let end = std.bytes.find_byte(d, 0, d.len(), 10)
+        if v.shown[n] == 2 || end < d.len() { from = std.num.min<u64>(end + 1, d.len()) }
+    }
+    if from >= d.len() { return }
+    if !more {
+        v.shown[n] = if seen { 1 } else { 2 }
+        if !seen { return }
+    }
+    if !marks { return deliver(conn, mut v, e.stream, d[from..d.len()])? }
+    let lead = "${if v.wish.times { "${stamp_ns(e.time)} " } else { "" }}${if v.wish.details { " " } else { "" }}"
+    let text = std.bytes.Bytes.new()
+    if !more { text.push_str(lead) }
+    while from < d.len() {
+        let end = std.num.min<u64>(std.bytes.find_byte(d, from, d.len(), 10) + 1, d.len())
+        text.push_bytes(d[from..end])
+        from = end
+        if from < d.len() { text.push_str(lead) }
+    }
+    deliver(conn, mut v, e.stream, text.view_of())?
+}
+
+/// Collects what is to be sent. Many short entries go out together.
+fn deliver(conn: i32, mut v: View, stream: u8, data: [u8]) needs { C } fails { std.os.Errno } {
+    if v.mode == QUIET { return }
+    if v.mode == LINES { return chunk(conn, "{\"stream\":${q(std.text.from_utf8_lossy(data))}}\r\n")? }
+    v.out.push_bytes(frame(v.tty, stream, data).view_of())
+    if v.out.len() > 32768 { flush(conn, mut v)? }
+}
+
+fn flush(conn: i32, mut v: View) needs { C } fails { std.os.Errno } {
+    if v.out.is_empty() { return }
+    if v.mode == CHUNKS { chunk(conn, v.out.view_of())? } else { write_all(conn, v.out.view_of())? }
+    v.out.clear()
+}
+
+/// Sends all that is in the log by now. True if that was the end of the run, or of what was asked for.
+fn play(conn: i32, mut v: View) -> bool needs { C, std.sys.Fs } fails { std.os.Errno } {
+    loop {
+        let .Some(e) = next_entry(mut v.tape) else { break }
+        let skip = v.tape.skip
+        v.tape.skip = 0
+        if v.wish.until >= 0 && e.time > v.wish.until { flush(conn, mut v)?; return true }
+        if e.stream == 0 {
+            let past = v.tape.seq > v.end_file || (v.tape.seq == v.end_file && e.at >= v.end_at)
+            if e.kind == END && v.mode != CHUNKS && past { flush(conn, mut v)?; return true }
+            continue
+        }
+        show(conn, mut v, e, skip)?
+    }
+    flush(conn, mut v)?
+    false
+}
+
+/// Copies a container's log to the client, and the client's input to the container, until the run ends. Without `keep`, only
+/// what is there now. The kernel reports each change, so waiting costs no CPU.
+pub fn follow(conn: i32, s: Spec, move view: View, keep: bool, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } {
+    let v = move view
+    let dir = cdir(s.id)
+    let raw = v.mode == RAW
+    let input: i32 = if s.open_stdin && raw { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
+    let ino = C.inotify_init(O_CLOEXEC) ?? -1
+    let _ = (try C.inotify_add(ino, z(dir), 1410)).ok()
+    if log_dir(s) != dir { let _ = (try C.inotify_add(ino, z(log_dir(s)), 1410)).ok() }
+    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
+    let buf: [u8; 65536] = [0; 65536]
+    let client = conn
+    // The client may finish sending before the program is there to read, so hold the pipe until it is.
+    let closing = false
+    let ended = false
+    let patience = now_ms() + 5000
+    if carry.len() > 0 && input >= 0 { let _ = (try write_all(input, carry.view_of())).ok() }
+    carry.clear()
+    loop {
+        // Looked at first, so that output written just before it is still sent.
+        let still = pid_of(s.id) <= 0 && settled(s.id)
+        let closed = !still || log_closed(log_dir(s))
+        let over = !exists(dir) || (v.mode == CHUNKS && ((still && closed) || (!keep && (!still || now_ms() > patience))))
+        let late = v.wish.until >= 0 && now_ns() > v.wish.until
+        ended = (try { play(conn, mut v)? } catch { std.os.Errno { .. } => { over = true; true } }) || ended
+        // A build also wants the exit code after this.
+        if over || (late && keep) || (ended && (raw || v.mode == CHUNKS || still)) { break }
+        if closing && input >= 0 && exists("${dir}/ready") { let _ = C.close(input); input = -1 }
+        let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
+        let wait: i64 = if !keep { 100 } else if v.wish.until >= 0 { std.num.clamp<i64>((v.wish.until - now_ns()) / 1000000 + 1, 0, 2147483647) } else { -1 }
+        let _ = (try C.poll(mut set, 2, wait.to_i32())).ok()
+        if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
+        if set.b.revents != 0 {
+            let n = C.read(client, mut buf) ?? 0
+            if n > 0 {
+                if input >= 0 { let _ = (try write_all(input, buf[0..n.to_u64()])).ok() }
+            } else {
+                client = -1
+                closing = true
+                if !raw || set.b.revents & POLLGONE != 0 { break }
+            }
+        }
+    }
+    // The client need not wait until the kernel has closed `ino`, which takes some milliseconds.
+    if raw { let _ = C.shutdown(conn, 1) }
+    for fd in [v.tape.fd, input, ino] { if fd >= 0 { let _ = C.close(fd) } }
+}
+
+/// `docker logs`.
+pub fn send_log(conn: i32, r: Req, s: Spec, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    if s.log == "none" { fail fault(501, "configured logging driver does not support reading") }
+    let wish = Wish { out: flag(r, "stdout"), err: flag(r, "stderr"), times: flag(r, "timestamps"), details: flag(r, "details"), since: moment(param(r, "since"))?, until: moment(param(r, "until"))? }
+    if !wish.out && !wish.err { fail fault(400, "must specify at least one of 'stdout' or 'stderr'") }
+    // Clients send 0 when nobody asked for it.
+    if wish.until == 0 { wish.until = -1 }
+    let lines: Option<u64> = try std.num.parse_u64(param(r, "tail"))
+    wish.tail = lines
+    let v = open_view(s, CHUNKS, true, wish)?
+    begin_chunks(conn, if s.tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
+    follow(conn, s, move v, flag(r, "follow"), mut carry)
+    end_chunks(conn)?
+}

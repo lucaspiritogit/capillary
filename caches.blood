@@ -1,0 +1,176 @@
+/// `RUN --mount` of Capillary's own builder: folders that stay from one build to the next, files of the context or of another
+/// stage, and folders in memory. Secrets and SSH keys need BuildKit, because the Docker CLI only gives them to that.
+namespace capillary
+
+/// What a step gets besides its files. `said` tells all of it that can change the result, `locks` are held until the step ends,
+/// `held` has the caches that it uses already, and `views` are mounts to take away.
+struct Mounts { binds: Vec<Bind> = [], said: str = "", locks: Vec<i32> = [], held: Vec<(str, str)> = [], views: Vec<str> = [] }
+
+fn Mounts.release(mut m: Mounts) needs { C } {
+    for v in m.views { let _ = (try C.umount2(z(v), 2)).ok() }
+    for l in m.locks { let _ = C.close(l) }
+    m.views.clear()
+    m.locks.clear()
+}
+
+/// Reads one `--mount` and prepares it. `n` is the number of the step.
+fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.Fs } fails { Fault } {
+    if text.contains("\"") { fail refer("quotes in RUN --mount") }
+    let v = Map.new<str, str>()
+    for f in text.split(",") {
+        let eq = f.find("=") ?? f.len()
+        let key = lower(sub(f, 0, eq))
+        let name = if key == "src" { "source" } else if key == "dst" || key == "destination" { "target" } else if key == "ro" { "readonly" } else if key == "rw" { "readwrite" } else { key.clone() }
+        if !" type source target from id sharing mode uid gid size readonly readwrite required env ".contains(" ${name} ") { fail fault(400, "unexpected key '${key}' in '${text}'") }
+        if eq == f.len() && !name.starts_with("read") && name != "required" { fail fault(400, "invalid field '${f}' must be a key=value pair") }
+        v.insert(name, if eq < f.len() { single(b, sub(f, eq + 1, f.len()))? } else { "true" })
+    }
+    let kind = lower(given(v, "type", "bind"))
+    if kind == "secret" || kind == "ssh" { fail refer("RUN --mount=type=${kind}") }
+    if !" bind cache tmpfs ".contains(" ${kind} ") { fail fault(400, "unsupported mount type '${kind}'") }
+    let known = " type target readonly readwrite ${if kind == "cache" { "id sharing mode uid gid from source" } else if kind == "tmpfs" { "size" } else { "from source" }} "
+    v.for_each({ k, _ => if !known.contains(" ${k} ") { known = "${k}" } })
+    if !known.starts_with(" ") { fail fault(400, "unexpected key '${known}' for mount type '${kind}'") }
+    let to = given(v, "target", "")
+    if to.is_empty() { fail fault(400, "a mount needs a target: ${text}") }
+    let dst = under(b.img.cwd, to)
+    if dst == "/" { fail fault(400, "invalid mount target '${to}'") }
+    let ro = truth(given(v, "readonly", "${kind == "bind"}"))?
+    if v.contains("readwrite") { ro = !truth(given(v, "readwrite", ""))? }
+    let from = given(v, "from", "")
+    // Without a leading /, as a path inside of what it comes from.
+    let src = std.path.normalize("/${given(v, "source", "")}")
+    src = sub(src, 1, src.len())
+
+    if kind == "tmpfs" {
+        let size = given(v, "size", "")
+        for c in std.bytes.of_str(size) { if !std.text.is_ascii_alnum(c) { fail fault(400, "invalid value for size: ${size}") } }
+        m.binds.push(Bind { src: "tmpfs", dst: dst.clone(), ro: false, opts: "exec${if ro { ",ro" } else { "" }}${if size.is_empty() { "" } else { ",size=${lower(size).replace("b", "")}" }}" })
+        m.said.push("tmpfs ${dst} ${size} ${ro}\n")
+        return
+    }
+    if kind == "cache" {
+        if !from.is_empty() || !src.is_empty() { fail refer("RUN --mount=type=cache with from or source") }
+        let share = lower(given(v, "sharing", "shared"))
+        if !" shared private locked ".contains(" ${share} ") { fail fault(400, "unsupported sharing value '${share}'") }
+        let mode: u32 = 0
+        for c in std.bytes.of_str(given(v, "mode", "755")) { if c < 48 || c > 55 || mode > 511 { fail fault(400, "invalid value ${given(v, "mode", "")} for mode") }; mode = mode * 8 + (c - 48).to_u32() }
+        let ids: Vec<u32> = []
+        for k in ["uid", "gid"] { let .Some(i) = number(given(v, k, "0")) else { fail fault(400, "invalid value ${given(v, k, "")} for ${k}") }; ids.push(i) }
+        let id = given(v, "id", std.path.normalize(to))
+        m.binds.push(Bind { src: cache_folder(mut m, id, share, mode, ids[0], ids[1])?, dst: dst.clone(), ro })
+        // What is in the cache does not count, as in BuildKit.
+        m.said.push("cache ${id} ${dst} ${ro}\n")
+        return
+    }
+    let place = b.ctx.clone()
+    let what = ""
+    let below: Option<str> = .None
+    if from.is_empty() {
+        // The context is there for this build only, but its contents decide whether the step has to run again.
+        let one = if src.is_empty() { "." } else { src.clone() }
+        what = in_child([], .None, b.ctx, "${b.dir}/look${n}.${m.binds.len()}", Haul { list: [one], dry: true })?
+        if !ro { below = .Some(b.ctx.clone()) }
+    } else {
+        let (i, key) = source(b, from, b.plat)?
+        what = key
+        below = .Some(lower_of(i.layers))
+    }
+    if below is .Some(lower) {
+        // In a view of its own, so that nothing of it stays, whatever happens to this process.
+        if !b.apart {
+            let _ = must(try C.unshare(0x00020000), "unshare")?
+            mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
+            b.apart = true
+        }
+        let work = "${b.dir}/view${n}.${m.binds.len()}"
+        for d in ["merged", "upper", "work"] { mkdirs("${work}/${d}") }
+        place = "${work}/merged"
+        let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
+        mnt("overlay", place, "overlay", 4, "lowerdir=${lower},upperdir=${work}/upper,workdir=${work}/work")?
+        m.views.push(place.clone())
+        let _ = must(try C.chdir(z("/")), "chdir /")?
+        if !src.is_empty() && !from.is_empty() && kind_of("${place}/${src}", false).is_none() { fail fault(400, "${src}: no such file or directory in ${from}") }
+    }
+    m.binds.push(Bind { src: place, dst: dst.clone(), ro, sub: src.clone() })
+    m.said.push("bind ${dst} ${src} ${what} ${ro}\n")
+}
+
+fn given(v: Map<str, str>, key: str, other: str) -> str { v.get_cloned(key) ?? other.clone() }
+
+fn truth(v: str) -> bool fails { Fault } {
+    let one = lower(v)
+    if one == "true" || one == "1" { return true }
+    if one == "false" || one == "0" { return false }
+    fail fault(400, "invalid value for a mount: ${v}, which should be true or false")
+}
+
+/// The folder of a cache on this computer. One that is `locked` is for one step at a time, and with `private`, each step that runs at
+/// the same time has its own.
+fn cache_folder(mut m: Mounts, id: str, share: str, mode: u32, uid: u32, gid: u32) -> str needs { C, std.sys.Fs } fails { Fault } {
+    let key = sub(sha("${id}\n${mode} ${uid} ${gid}"), 7, 39)
+    // Two places in one step would wait for each other.
+    for h in m.held { if h.0 == key { return h.1.clone() } }
+    for i in 0..1000u64 {
+        let dir = "${ROOT}/caches/${key}${if i == 0 { "" } else { "-${i}" }}"
+        mkdirs(dir)
+        let lock = must(try C.open(z("${dir}/used"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "open a cache")?
+        if (try C.flock(lock, if share == "locked" { 2 } else if share == "shared" { 1 } else { 6 })) is .Err(_) { let _ = C.close(lock); continue }
+        // `prune` may have removed it in the meantime.
+        if !exists("${dir}/used") { let _ = C.close(lock); continue }
+        m.locks.push(lock)
+        // The time of this file says when the cache was last used, and the text what it is.
+        must(try write_all(lock, id), "write to a cache")?
+        let files = "${dir}/files"
+        if (try C.mkdir(z(files), 448)) is .Ok(_) {
+            let _ = must(try C.lchown(z(files), uid, gid), "chown a cache")?
+            let _ = must(try C.chmod(z(files), mode), "chmod a cache")?
+        }
+        m.held.push((key, files.clone()))
+        return files
+    }
+    fail fault(500, "too many builds use the cache ${id} at the same time")
+}
+
+/// Takes a cache for this process alone, or returns -1 if a step is using it.
+pub fn claim_cache(dir: str) -> i32 needs { C } {
+    let .Ok(lock) = (try C.open(z("${dir}/used"), O_WRONLY | O_CREAT | O_CLOEXEC, 384)) else { return -1 }
+    if (try C.flock(lock, 6)) is .Err(_) { let _ = C.close(lock); return -1 }
+    lock
+}
+
+/// Takes the empty files and folders out of a step's files that only were there for a mount.
+fn clear_places(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 { C.exit_now(try { drop_places(s)?; 0 } catch { Fault { .. } => 1 }) }
+    if finish(pid) != 0 { fail fault(500, "could not clean up after the mounts of a step") }
+}
+
+/// Runs in a process that first is locked inside the image as it was, to see what was missing, and then inside what the step wrote.
+fn drop_places(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    let up = must(try C.open(z("${cdir(s.id)}/upper"), O_RDONLY | O_CLOEXEC, 0), "open the files of a step")?
+    view(s, true)?
+    let _ = must(try C.chroot(z("${cdir(s.id)}/merged")), "open the image")?
+    let _ = must(try C.chdir(z("/")), "chdir")?
+    let gone: Vec<Vec<str>> = []
+    for i in 0..s.binds.len() {
+        // From the innermost one outwards.
+        let at = s.binds[s.binds.len() - 1 - i].dst.clone()
+        let names: Vec<str> = []
+        while at != "/" && !exists(at) { names.push(sub(at, match last_slash(at) { .Some(k) => k + 1, .None => 0 }, at.len())); at = std.path.parent(at) ?? "/" }
+        let real = std.sys.Fs.resolve(at) ?? at
+        let paths: Vec<str> = []
+        for k in 0..names.len() { real = std.path.join(real, names[names.len() - 1 - k]); paths.push(real.clone()) }
+        gone.push(paths)
+    }
+    let _ = must(try C.fchdir(up), "open the files of a step")?
+    let _ = must(try C.chroot(z(".")), "open the files of a step")?
+    for paths in gone {
+        for i in 0..paths.len() {
+            let p = paths[paths.len() - 1 - i].clone()
+            let .Ok(st) = (try std.sys.Fs.lstat(p)) else { break }
+            let ok = if st.kind is .Dir { (try C.rmdir(z(p))).is_ok() } else { st.kind is .File && st.len == 0 && (try C.unlink(z(p))).is_ok() }
+            if !ok { break }
+        }
+    }
+}

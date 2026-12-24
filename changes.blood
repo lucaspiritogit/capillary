@@ -1,0 +1,259 @@
+/// What a container changed in its files: `docker diff`, `export` and `commit`, and the history of an image.
+namespace capillary
+
+/// One step in the making of an image, in the form that its config has. `empty_layer` is a step that changed no files.
+@derive(std.Json)
+pub struct Past { created: str = "", created_by: str = "", comment: str = "", empty_layer: bool = false }
+
+/// The files that the engine puts in every container. Programs cannot change what is there in the container's own files.
+const PLACED: [str; 6] = ["/etc/resolv.conf", "/etc/hostname", "/etc/hosts", "/proc", "/sys", "/dev"]
+
+/// Does one of two jobs in a process of its own, which is locked inside the container's files, and returns its answer: `diff` lists
+/// the changes, and `pack` writes them to `to` as the archive of a layer.
+fn apart(s: Spec, job: str, to: i32) -> str needs { C, std.sys.Fs } fails { Fault } {
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let pid = fork_for_files()?
+    if pid == 0 {
+        let _ = C.close(p.r)
+        let text = try { "+${if job == "diff" { list_changes(s)? } else { pack_changes(s, to)?; "" }}" } catch { Fault { msg, .. } => "-${msg}" }
+        let _ = (try write_all(p.w, text)).ok()
+        C.exit_now(0)
+    }
+    let _ = C.close(p.w)
+    let text = std.text.from_utf8_lossy(read_fd(p.r).view_of())
+    let _ = C.close(p.r)
+    let code = finish(pid)
+    if text.starts_with("+") { return sub(text, 1, text.len()) }
+    fail fault(500, if text.len() > 1 { sub(text, 1, text.len()) } else { "reading the changes of ${s.name} failed: exit ${code}" })
+}
+
+fn list_changes(s: Spec) -> str needs { C, std.sys.Fs } fails { Fault } {
+    view(s, true)?
+    let _ = must(try C.chroot(z(cdir(s.id))), "open the container")?
+    let _ = must(try C.chdir(z("/")), "chdir")?
+    let out: Vec<str> = []
+    let _ = compare("/upper", "/merged", "", mut out)?
+    "[${std.text.join(out, ",")}]"
+}
+
+fn pack_changes(s: Spec, to: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let _ = must(try C.chroot(z("${cdir(s.id)}/upper")), "open the changes")?
+    let _ = must(try C.chdir(z("/")), "chdir")?
+    let o = out_to(-1, -1)
+    o.pipe = to
+    o.loose = true
+    for f in PLACED { o.skip.push(f.clone()) }
+    let twins = Map.new<u64, str>()
+    try { pack(mut o, "/", "", true, mut twins)?; last_blocks(mut o)?; let _ = o.end()? } catch {
+        std.os.Errno { code } => fail fault(500, "pack the changes: errno ${code}"),
+        _ => ?,
+    }
+}
+
+/// Makes a container's files the root of this process, read-only and without its volumes. With `image`, those of its image, as they
+/// were before. Such a view takes no part in the container's own mount, so it works while that runs.
+fn view(s: Spec, image: bool) needs { C, std.sys.Fs } fails { Fault } {
+    let dir = cdir(s.id)
+    for d in ["upper", "merged"] { mkdirs("${dir}/${d}") }
+    let _ = must(try C.unshare(0x00020000), "unshare")?
+    mnt("", "/", "", MS_REC | MS_PRIVATE, "")?
+    let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
+    mkdirs("${ROOT}/layers/empty")
+    let lower = lower_of(s.layers)
+    // A view needs two folders at least.
+    if lower == "empty" || image { lower = if lower == "empty" { "empty:${dir}/merged" } else { "empty:${lower}" } }
+    mnt("overlay", "${dir}/merged", "overlay", 5, "lowerdir=${if image { "" } else { "${dir}/upper:" }}${lower}")?
+}
+
+/// `docker diff`. As in Docker, a folder counts as changed if something in it did.
+pub fn changes(s: Spec) -> str needs { C, std.sys.Fs } fails { Fault } { apart(s, "diff", -1)? }
+
+/// Adds what is in `upper`, compared to the image's files in `lower`. Returns true if there was anything.
+fn compare(upper: str, lower: str, at: str, mut out: Vec<str>) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    let any = false
+    for n in names_in("${upper}${at}")? {
+        let path = "${at}/${n}"
+        if PLACED.any({ p => p == path }) { continue }
+        let new = stat_of("${upper}${path}")
+        let old = stat_of("${lower}${path}")
+        let .Some(a) = new else { continue }
+        // Overlayfs has such a device in the place of a file that is gone.
+        if a.mode & 61440 == 8192 && a.rest[12] == 0 {
+            if old.is_some() { out.push("{\"Path\":${q(path)},\"Kind\":2}"); any = true }
+            continue
+        }
+        let place = out.len()
+        let inside = if a.mode & 61440 == 16384 { compare(upper, lower, path, mut out)? } else { false }
+        let kind: i32 = if old is .Some(b) {
+            // The folder is only here because of something in it, which may be a file of the engine.
+            if a.mode & 61440 == 16384 && a.mode == b.mode && a.uid == b.uid && a.gid == b.gid && !inside { -1 } else { 0 }
+        } else if path == "/etc" && !inside { -1 } else { 1 }
+        if kind < 0 { continue }
+        any = true
+        out.push("{\"Path\":${q(path)},\"Kind\":${kind}}")
+        // A folder comes before what is in it.
+        for i in place..out.len() - 1 { let last = out.len() - 1; let one = out[i].clone(); out[i] = out[last].clone(); out[last] = one }
+    }
+    any
+}
+
+fn stat_of(path: str) -> Option<Statx> needs { C } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    if (try C.statx(-100, z(path), 256, 2047, mut st)).is_err() { .None } else { .Some(st) }
+}
+
+/// `docker export`: all files of a container as an archive. Returns true if the connection cannot be used any more.
+pub fn export(conn: i32, r: Req, s: Spec) -> bool needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let lock = lock_container(s)?
+    defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
+    let pid = fork_for_files()?
+    if pid == 0 {
+        if (try { view(s, false)?; change_root("${cdir(s.id)}/merged")?; drop_rights(CAPS)? }) is .Err(e) { C.exit_now(if (try send_fault(conn, r, e.status, e.msg)).is_ok() { 0 } else { 1 }) }
+        let bad = try {
+            write_all(conn, "HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n")?
+            let o = out_to(conn, -1)
+            // The files of a running container can change while they are read.
+            o.loose = true
+            let twins = Map.new<u64, str>()
+            pack(mut o, "/", "", true, mut twins)?
+            last_blocks(mut o)?
+            let _ = o.end()?
+            end_chunks(conn)?
+            0
+        } catch { _ => 1 }
+        C.exit_now(bad)
+    }
+    let bad = finish(pid) != 0
+    if !bad { emit_container(s, "export", []) }
+    bad
+}
+
+/// Makes a layer of what a container changed, and returns its name. Device files are left out, as in a layer from a registry.
+fn keep_changes(s: Spec) -> str needs { C, std.sys.Fs } fails { Fault } {
+    let key = sub(new_id()?, 0, 32)
+    let tmp = "${ROOT}/tmp/commit-${key}"
+    mkdirs(tmp)
+    defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let taker = fork_for_files()?
+    if taker == 0 {
+        let _ = C.close(p.w)
+        let why = try { let _ = unpack_in(p.r, Layer { mediaType: "", digest: MADE_HERE, size: 0 }, tmp, -1)?; "" } catch { Fault { msg, .. } => msg }
+        if !why.is_empty() { let _ = (try write_all(2, "capillary: commit: ${why}\n")).ok() }
+        C.exit_now(if why.is_empty() { 0 } else { 1 })
+    }
+    let _ = C.close(p.r)
+    let sent = try apart(s, "pack", p.w)
+    let _ = C.close(p.w)
+    let stored = finish(taker)
+    let _ = sent?
+    if stored != 0 { fail fault(500, "could not store the changes of ${s.name}") }
+    let to = "${ROOT}/layers/${key}"
+    spit("${to}.built", "${tree_size(tmp)}")?
+    sync_disk(tmp)?
+    let _ = (try std.sys.Fs.rename(tmp, to)).ok()
+    if !exists(to) { fail fault(500, "could not store the new layer") }
+    key
+}
+
+/// A build that only changes the settings of an image.
+pub fn settings_only(img: Image) -> Build {
+    Build {
+        conn: -1, id: "", dir: "", ctx: "", net: "none", fresh: false, pull: false, given: [], outer: [], args: [], stages: [],
+        img: img.clone(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: true, quiet: true, logins: [],
+    }
+}
+
+/// Follows the lines of a Dockerfile in a request to `commit` or `import`.
+pub fn change_settings(mut b: Build, r: Req) needs { C, std.sys.Fs } fails { Fault } {
+    for p in r.query.split("&") {
+        if !p.starts_with("changes=") { continue }
+        for l in parse_file(decode(sub(p, 8, p.len())))? {
+            if !" CMD ENTRYPOINT ENV EXPOSE LABEL STOPSIGNAL USER VOLUME WORKDIR HEALTHCHECK ".contains(" ${l.op} ") { fail fault(if l.op == "ONBUILD" { 501 } else { 400 }, "${l.op} is not a valid change command") }
+            step(mut b, l, 0)?
+        }
+    }
+}
+
+/// `docker commit`.
+pub fn commit(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    let s = find(param(r, "container"))?
+    // The CLI sends `null`. Settings go into `changes`.
+    if r.body.len() > 0 && !" null {} ".contains(" ${std.text.from_utf8_lossy(r.body.view_of()).trim()} ") { fail fault(501, "capillary does not support a config in a commit request yet, only changes") }
+    let name = param(r, "repo")
+    if !name.is_empty() { name = "${name}:${if param(r, "tag").is_empty() { "latest" } else { param(r, "tag") }}"; let _ = parse_ref(name)? }
+    let base = load_image(s.image_id)
+    let img = Image {
+        name: "", id: "", digest: "", layers: s.layers.clone(), size: if base is .Some(i) { i.size } else { 0 }, created: "", env: s.env.clone(),
+        entrypoint: s.argv.slice(0, s.entry), cmd: s.argv.slice(s.entry, s.argv.len()), cwd: s.cwd.clone(), user: s.user.clone(), labels: s.labels.clone(), ports: s.expose.clone(),
+        volumes: [b.dst.clone() for b in s.binds if b.anon], health: s.health.clone(), stop_signal: s.stop_signal.clone(), plat: s.plat.clone(),
+    }
+    let b = settings_only(img)
+    change_settings(mut b, r)?
+    let lock = lock_container(s)?
+    defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
+    mkdirs("${cdir(s.id)}/upper")
+    let hold = param(r, "pause") != "0" && param(r, "pause") != "false" && pid_of(s.id) > 0 && !paused(s.id) && unified()
+    if hold { freeze(s.id)? }
+    let kept_as = try keep_changes(s)
+    if hold { thaw(s.id) }
+    let key = kept_as?
+    let now = rfc3339(C.time(0))
+    img = b.img.clone()
+    img.layers.push(key.clone())
+    img.size = img.size + (std.num.parse_u64(slurp("${ROOT}/layers/${key}.built") ?? "0") ?? 0)
+    img.id = sha(std.json.encode<Image>(img))
+    img.created = now.clone()
+    let safe = lock_layers(1)?
+    defer { let _ = C.close(safe) }
+    let past = past_of(s.image_id, if base is .Some(i) { i.created.clone() } else { "" }, s.layers.len())
+    past.push(Past { created: now, created_by: std.text.join(s.argv, " "), comment: param(r, "comment") })
+    note_past(img.id, img.created, param(r, "author"), param(r, "comment"), past)?
+    img.name = if name.is_empty() { "" } else { canonical(name) }
+    keep_image(img)?
+    emit_container(s, "commit", [("comment", param(r, "comment")), ("imageID", img.id.clone()), ("imageRef", img.name.clone())])
+    send(conn, 201, "application/json", "{\"Id\":${q(img.id)}}")?
+}
+
+/// Keeps the history of an image that was made here, where the config of a pulled one would be.
+pub fn note_past(id: str, created: str, author: str, comment: str, past: Vec<Past>) needs { C, std.sys.Fs } fails { Fault } {
+    spit(config_path(id), "{\"created\":${q(created)},\"author\":${q(author)},\"comment\":${q(comment)},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]},\"history\":${std.json.encode<Vec<Past>>(past)}}")?
+}
+
+/// The steps in which an image was made, oldest first. Of an image from an older engine, only the number of layers is known.
+pub fn past_of(id: str, created: str, layers: u64) -> Vec<Past> needs { C } {
+    let out: Vec<Past> = []
+    if id.is_empty() { return [Past { created: created.clone() } for _ in 0..layers] }
+    let text = slurp(config_path(id)) ?? "{}"
+    let full: u64 = 0
+    let _ = (try {
+        for t in items(std.json.Cursor.new(text), "history")? {
+            let c = std.json.Cursor.new(t)
+            let one = Past { created: c.str_or("created", "")?, created_by: c.str_or("created_by", "")?, comment: c.str_or("comment", "")?, empty_layer: c.bool_or("empty_layer", false)? }
+            if !one.empty_layer { full = full + 1 }
+            out.push(one)
+        }
+    }).ok()
+    if full == layers { out } else { [Past { created: created.clone() } for _ in 0..layers] }
+}
+
+/// A text in the config of an image, such as its `author`.
+pub fn said_of(id: str, key: str) -> str needs { C } { let text = slurp(config_path(id)) ?? "{}"; std.json.Cursor.new(text).str_or(key, "") ?? "" }
+
+/// `docker history`.
+pub fn history(i: Image) -> str needs { C, std.sys.Fs } {
+    let past = past_of(i.id, i.created, i.layers.len())
+    let rows: Vec<str> = []
+    let layer: u64 = 0
+    for p in past {
+        let size: u64 = 0
+        if !p.empty_layer { size = tree_size("${ROOT}/layers/${i.layers[layer]}"); layer = layer + 1 }
+        let top = rows.len() + 1 == past.len()
+        rows.push("{\"Id\":${q(if top { i.id.clone() } else { "<missing>" })},\"Created\":${epoch(p.created)},\"CreatedBy\":${q(p.created_by)},\"Tags\":${if top && !i.name.is_empty() { "[${q(i.name)}]" } else { "null" }},\"Size\":${size},\"Comment\":${q(p.comment)}}")
+    }
+    let out: Vec<str> = []
+    for n in 0..rows.len() { out.push(rows[rows.len() - 1 - n].clone()) }
+    "[${std.text.join(out, ",")}]"
+}

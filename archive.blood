@@ -1,0 +1,530 @@
+/// Images as files: `docker save`, `load` and `import`.
+///
+/// `save` writes the layout of the OCI, and next to it the `manifest.json` that older versions of Docker read. `load` takes both, and
+/// trusts neither. It reads an archive once, from start to end: each layer is unpacked while it arrives, before anything has said
+/// what it belongs to. Only once all is there and every digest is right does anything of it get a name.
+namespace capillary
+
+const BLOBS: str = "blobs/sha256/"
+/// The descriptions in an archive are small. A larger one is something else, such as a list of all files, which nothing here reads.
+const LONGEST: u64 = 4194304
+
+/// An image on its way into an archive.
+struct Packed { img: Image, conf: str, man: str, forms: Vec<Form> }
+
+/// One name in the list of a `save`, and all images that it stands for.
+struct Named { name: str, ids: Vec<str> }
+
+/// `docker save`. Returns true if the connection cannot be used any more.
+pub fn save_images(conn: i32, names: Vec<str>) -> bool needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let groups: Vec<Named> = []
+    let all: Vec<Packed> = []
+    for n in names {
+        // As in Docker, a name without a tag means all of its tags.
+        let list = if repo_of(n) == n { tags_of(canonical(n)) } else { [] }
+        if list.is_empty() { list.push(n.clone()) }
+        for one in list {
+            let found = images_for(one)
+            if found.is_empty() { fail fault(404, "No such image: ${n}") }
+            let name = if found[0].name == canonical(one) && !one.contains("@") { found[0].name.clone() } else { "" }
+            if groups.any({ g => !name.is_empty() && g.name == name }) { continue }
+            groups.push(Named { name, ids: [i.id.clone() for i in found] })
+            for i in found { if !all.any({ p => p.img.id == i.id }) { all.push(packed(i)?) } }
+        }
+    }
+    if groups.is_empty() { fail fault(400, "no image to save was named") }
+
+    let small: Vec<(str, str)> = [("oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}")]
+    let top: Vec<str> = []
+    for g in groups {
+        let rows: Vec<str> = []
+        for id in g.ids { for p in all { if p.img.id == id { rows.push("{\"mediaType\":\"${MANIFEST}\",\"digest\":${q(sha(p.man))},\"size\":${p.man.len()},\"platform\":{${plat_json(p.img.plat)}}}") } } }
+        if rows.len() > 1 {
+            let index = "{\"schemaVersion\":2,\"mediaType\":\"${INDEX}\",\"manifests\":[${std.text.join(rows, ",")}]}"
+            small.push((blob_path(sha(index)), index.clone()))
+            rows = ["{\"mediaType\":\"${INDEX}\",\"digest\":${q(sha(index))},\"size\":${index.len()}}"]
+        }
+        let row = rows[0].clone()
+        if !g.name.is_empty() {
+            let r = parse_ref(g.name)?
+            row = "${sub(row, 0, row.len() - 1)},\"annotations\":{\"io.containerd.image.name\":${q("${if r.host == HUB { "docker.io" } else { r.host }}/${r.repo}:${r.tag}")},\"org.opencontainers.image.ref.name\":${q(r.tag)}}}"
+        }
+        if !top.contains(row) { top.push(row) }
+    }
+    let old: Vec<str> = []
+    for p in all {
+        // If a name has several images, older versions of Docker can only give it to one.
+        let mine = [g.name.clone() for g in groups if !g.name.is_empty() && g.ids[0] == p.img.id]
+        old.push("{\"Config\":${q(blob_path(sha(p.conf)))},\"RepoTags\":${if mine.is_empty() { "null" } else { list(mine) }},\"Layers\":${list([blob_path(f.digest) for f in p.forms])}}")
+        small.push((blob_path(sha(p.conf)), p.conf.clone()))
+        small.push((blob_path(sha(p.man)), p.man.clone()))
+    }
+    small.push(("index.json", "{\"schemaVersion\":2,\"mediaType\":\"${INDEX}\",\"manifests\":[${std.text.join(top, ",")}]}"))
+    small.push(("manifest.json", "[${std.text.join(old, ",")}]"))
+
+    begin_chunks(conn, "application/x-tar")?
+    let sent: Vec<str> = []
+    for dir in ["blobs/", BLOBS] { chunk(conn, head(Entry { path: dir.clone(), kind: 53, mode: 493, uid: 0, gid: 0, mtime: 0 }))? }
+    for f in small {
+        if sent.contains(f.0) { continue }
+        sent.push(f.0.clone())
+        let out = head(Entry { path: f.0.clone(), kind: 48, mode: 420, uid: 0, gid: 0, mtime: 0, size: f.1.len() })
+        out.push_str(f.1)
+        chunk(conn, padded(out))?
+    }
+    for p in all {
+        for n in 0..p.forms.len() {
+            let f = p.forms[n].clone()
+            if sent.contains(blob_path(f.digest)) { continue }
+            sent.push(blob_path(f.digest))
+            chunk(conn, head(Entry { path: blob_path(f.digest), kind: 48, mode: 420, uid: 0, gid: 0, mtime: 0, size: f.size }))?
+            if (try send_plain(p.img.layers[n], f, conn)) is .Err(e) {
+                // The answer has begun, so only a connection that breaks can tell that this is not whole.
+                let _ = (try write_all(2, "capillary: save ${p.img.name}: ${e.msg}\n")).ok()
+                return true
+            }
+            if f.size % 512 > 0 { chunk(conn, Vec.zeroed_u8(512 - f.size % 512))? }
+        }
+        emit_image("save", p.img.id, p.img.name)
+    }
+    chunk(conn, Vec.zeroed_u8(1024))?
+    end_chunks(conn)?
+    false
+}
+
+fn blob_path(digest: str) -> str { "${BLOBS}${sub(digest, 7, digest.len())}" }
+
+fn padded(b: Vec<u8>) -> Vec<u8> { let out = b.clone(); out.resize_u8((out.len() + 511) / 512 * 512, 0); out }
+
+fn packed(i: Image) -> Packed needs { C, std.sys.Fs } fails { Fault } {
+    let forms: Vec<Form> = []
+    for l in i.layers { forms.push(plain_form(l)?) }
+    let conf = config_of(i, [f.diff.clone() for f in forms])
+    let man = manifest_of(conf, ["{\"mediaType\":${q(f.kind)},\"digest\":${q(f.digest)},\"size\":${f.size}}" for f in forms])
+    Packed { img: i.clone(), conf, man, forms }
+}
+
+/// Starts a process that unpacks one layer into the new folder `tmp`, locked inside of it. Returns it, and where the layer goes.
+fn open_unpacker(tmp: str) -> (i32, i32) needs { C, std.sys.Fs } fails { Fault } {
+    mkdirs(tmp)
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        let _ = C.close(p.w)
+        let note = C.open(z("${tmp}.got"), O_WRONLY | O_CREAT | O_CLOEXEC, 384) ?? -1
+        let text = try {
+            let recipe = must(try C.open(z("${tmp}.zst"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
+            limit_memory()?
+            "+${std.json.encode<Got>(unpack_in(p.r, Layer { mediaType: "", digest: MADE_HERE, size: 0 }, tmp, recipe)?)}"
+        } catch { Fault { msg, .. } => "-${msg}" }
+        // The rest too, so that whoever sends it need not care.
+        let buf: [u8; 65536] = [0; 65536]
+        while (C.read(p.r, mut buf) ?? 0) > 0 {}
+        let _ = (try write_all(note, text)).ok()
+        C.exit_now(0)
+    }
+    let _ = C.close(p.r)
+    (pid, p.w)
+}
+
+/// Waits for that process, and returns what the layer was.
+fn close_unpacker(pid: i32, to: i32, tmp: str) -> Got needs { C } fails { Fault } {
+    let _ = C.close(to)
+    let _ = finish(pid)
+    let text = slurp("${tmp}.got") ?? ""
+    if text.starts_with("+") { if (try std.json.decode<Got>(sub(text, 1, text.len()))) is .Ok(g) { return g.clone() } }
+    fail fault(400, if text.len() > 1 { sub(text, 1, text.len()) } else { "unpacking a layer failed" })
+}
+
+/// One file in an archive that is being loaded: a link to another one, a description that `text` leads to, or a layer. That is in
+/// `tmp`, or if it was here before, `key` is its name. `bad` says why it cannot be used.
+struct Part { link: str = "", text: str = "", tmp: str = "", key: str = "", got: Got = Got {}, bad: str = "" }
+
+enum Taking { Unknown, Text, Layer, Nothing }
+
+/// Reads an archive. `at` finds the pieces by their names in it.
+struct Unload {
+    dir: str, tar: tar.Reader, at: std.Map<str, u64>, all: Vec<Part>, known: std.Map<str, str>,
+    name: str = "", size: u64 = 0, cur: Part = Part {}, how: Taking = Taking.Nothing, first: Vec<u8> = [], pid: i32 = -1, to: i32 = -1,
+}
+
+/// A path in an archive, as seen from one of its folders. One that leads out of the archive is an attack, or a mistake.
+fn inner(folder: str, path: str) -> str fails { Fault } {
+    let out: Vec<str> = []
+    if path.starts_with("/") { fail fault(400, "the archive names a file outside of itself: ${path}") }
+    for p in "${folder}/${path}".split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p != ".." { out.push(p.clone()); continue }
+        if out.is_empty() { fail fault(400, "the archive names a file outside of itself: ${path}") }
+        let _ = out.pop() ?? ""
+    }
+    std.text.join(out, "/")
+}
+
+fn Unload.push(mut u: Unload, data: [u8]) needs { C, std.sys.Fs } fails { Fault } {
+    u.tar.push(data)
+    loop {
+        let step = try { u.tar.next()? } catch { e => fail fault(400, "this is not an archive that docker save writes: ${e}") }
+        match move step {
+            .Entry { header } => {
+                if u.all.len() > 100000 { fail fault(400, "the archive has too many files") }
+                if "/${header.path}/".contains("/../") { fail fault(400, "the archive names a file outside of itself: ${header.path}") }
+                u.name = inner("", header.path)?
+                u.cur = Part {}
+                u.size = header.size
+                u.first.clear()
+                u.how = Taking.Nothing
+                match header.kind {
+                    .Symlink => { u.cur.link = inner(match last_slash(u.name) { .Some(i) => sub(u.name, 0, i), .None => "" }, header.link)? },
+                    .Hardlink => { u.cur.link = inner("", header.link)? },
+                    .Directory => {},
+                    .Regular => {
+                        u.how = Taking.Unknown
+                        let digest = claim(u.name)
+                        if !digest.is_empty() {
+                            let key = sub(digest, 7, 39)
+                            // What is here already need not be unpacked again. Its name is its digest, so nothing has to be compared.
+                            if all_there([key.clone()])? && kept(key).forms.any({ f => f.digest == digest }) { u.cur.key = key } else if u.known.get_cloned(digest) is .Some(same) { if all_there([same.clone()])? { u.cur.key = same.clone() } }
+                            if !u.cur.key.is_empty() { u.cur.got.size = u.size; u.how = Taking.Nothing }
+                        }
+                    },
+                }
+            },
+            .Data { at, len } => {
+                match u.how {
+                    .Nothing => {},
+                    .Layer => { let _ = (try write_all(u.to, u.tar.buffer()[at..at + len])).ok() },
+                    _ => { u.first.push_bytes(u.tar.buffer()[at..at + len]); u.look()? },
+                }
+            },
+            .EntryEnd => u.done()?,
+            .NeedMore | .End => break,
+        }
+    }
+}
+
+/// The digest that the name of a file claims for it, or an empty text.
+fn claim(name: str) -> str { if name.starts_with(BLOBS) && is_digest("sha256:${sub(name, BLOBS.len(), name.len())}") { "sha256:${sub(name, BLOBS.len(), name.len())}" } else { "" } }
+
+/// True for the packings that layers have, and also for those that only an error comes of.
+fn is_packed(d: [u8]) -> bool { match (try packing(d)) { .Ok(k) => !(k is .Plain), .Err(_) => true } }
+
+/// Finds out what a file is by its first bytes.
+fn Unload.look(mut u: Unload) needs { C, std.sys.Fs } fails { Fault } {
+    if u.how is .Text { return }
+    if u.first.len() < std.num.min<u64>(u.size, 512) { return }
+    let d = u.first.clone()
+    let zeros = d.len() >= 512 && !d.any({ b => b != 0 })
+    if d.len() > 0 && (d[0] == 123 || d[0] == 91) {
+        u.how = if u.size > LONGEST { Taking.Nothing } else { Taking.Text }
+    } else if zeros || (d.len() > 262 && d.view_of()[257..262].eq(b"ustar")) || is_packed(d) || u.name.ends_with(".tar") {
+        u.how = Taking.Layer
+        u.cur.tmp = "${u.dir}/${u.all.len()}"
+        let (pid, to) = open_unpacker(u.cur.tmp)?
+        u.pid = pid
+        u.to = to
+        let _ = (try write_all(to, d)).ok()
+    } else { u.how = Taking.Nothing }
+}
+
+fn Unload.done(mut u: Unload) needs { C, std.sys.Fs } fails { Fault } {
+    let want = claim(u.name)
+    match u.how {
+        .Layer => {
+            match (try close_unpacker(u.pid, u.to, u.cur.tmp)) {
+                .Ok(g) => { u.cur.got = g.clone(); if !want.is_empty() && g.digest != want { u.cur.bad = "its digest does not match" } },
+                .Err(e) => { u.cur.bad = e.msg.clone() },
+            }
+        },
+        .Text => {
+            u.cur.text = "${u.dir}/${u.all.len()}.json"
+            if !want.is_empty() && sha(u.first) != want { u.cur.bad = "its digest does not match" }
+            spit(u.cur.text, std.text.from_utf8_lossy(u.first))?
+        },
+        _ => {},
+    }
+    u.how = Taking.Nothing
+    // The later one of two files with the same name counts, as with every archive.
+    u.at.insert(u.name.clone(), u.all.len())
+    u.all.push(std.mem.replace(mut u.cur, Part {}))
+}
+
+/// Finds a file, also through links.
+fn Unload.find(u: Unload, path: str) -> Option<u64> {
+    let name = path.clone()
+    for _ in 0..16u32 {
+        let .Some(i) = u.at.get_cloned(name) else { return .None }
+        if u.all[i].link.is_empty() { return .Some(i) }
+        name = u.all[i].link.clone()
+    }
+    .None
+}
+
+/// Reads a description, or returns an empty text if the archive does not have it.
+fn Unload.read(u: Unload, path: str) -> str needs { C } fails { Fault } {
+    let .Some(i) = u.find(path) else { return "" }
+    if !u.all[i].bad.is_empty() { fail fault(400, "${path}: ${u.all[i].bad}") }
+    slurp(u.all[i].text) ?? ""
+}
+
+/// An image in an archive: its names, its config, the digest by which it was named, its layers as pairs of the digest that is asked
+/// for and the number of the piece, and the platform that an index gives.
+struct Found { names: Vec<str>, conf: str, digest: str, layers: Vec<u64>, said: str }
+
+fn Unload.layer(u: Unload, path: str) -> u64 fails { Fault } {
+    let .Some(i) = u.find(inner("", path)?) else { fail fault(400, "the archive does not have the layer ${path}") }
+    i
+}
+
+/// The images that `index.json` leads to.
+fn Unload.modern(u: Unload, want: str) -> Vec<Found> needs { C } fails { Fault, std.json.Bad } {
+    let out: Vec<Found> = []
+    let missing: Vec<str> = []
+    for t in items(std.json.Cursor.new(u.read("index.json")?), "manifests")? {
+        let c = std.json.Cursor.new(t)
+        let digest = c.field("digest")?.as_str()?
+        if !is_digest(digest) { fail fault(400, "the archive has a digest that is none: ${digest}") }
+        let said = ""
+        if c.opt_field("platform")? is .Some(p) {
+            // This is how notes about an image are kept, such as who built it.
+            if p.str_or("architecture", "")? == "unknown" { continue }
+            said = platform_of(p.str_or("architecture", "")?, p.str_or("variant", "")?)?
+        }
+        let names: Vec<str> = []
+        if c.opt_field("annotations")? is .Some(a) {
+            let full = a.str_or("io.containerd.image.name", "")?
+            let short = a.str_or("org.opencontainers.image.ref.name", "")?
+            // The second one is often only a tag.
+            if full.is_empty() && (short.contains("/") || short.contains(":")) { full = short }
+            if !full.is_empty() && !full.contains("@") { let _ = parse_ref(full)?; names.push(canonical(full)) }
+        }
+        let text = u.read(blob_path(digest))?
+        if text.is_empty() { fail fault(400, "the archive does not have the manifest ${digest}") }
+        let list: Vec<(str, str)> = []
+        if std.json.Cursor.new(text).opt_field("manifests")?.is_some() {
+            // Docker leaves out what it does not have itself, but the index still names it.
+            let best: Vec<(u64, Choice)> = []
+            for one in choices(text, mut missing)? {
+                let n = fit(one.plat, one.variant, if want.is_empty() { one.plat } else { want })
+                if n == 0 || !is_digest(one.digest) || u.find(blob_path(one.digest)).is_none() { missing.push("linux/${one.plat}"); continue }
+                let there = best.len()
+                for i in 0..best.len() { if !want.is_empty() || best[i].1.plat == one.plat { there = i } }
+                if there == best.len() { best.push((n, one.clone())) } else if n > best[there].0 { best[there] = (n, one.clone()) }
+            }
+            for b in best { list.push((u.read(blob_path(b.1.digest))?, b.1.plat.clone())) }
+        } else { list.push((text, said)) }
+        for one in list {
+            let man = std.json.Cursor.new(one.0)
+            let conf = u.read(blob_path(man.field("config")?.field("digest")?.as_str()?))?
+            if conf.is_empty() { fail fault(400, "the archive does not have the config of an image") }
+            let layers: Vec<u64> = []
+            for l in man.field("layers")?.decode<Vec<Layer>>()? { layers.push(u.layer(blob_path(l.digest))?) }
+            let twin = false
+            for i in 0..out.len() { if out[i].conf == conf { twin = true; for n in names { if !out[i].names.contains(n) { out[i].names.push(n.clone()) } } } }
+            if !twin { out.push(Found { names: names.clone(), conf, digest: digest.clone(), layers, said: one.1.clone() }) }
+        }
+    }
+    if out.is_empty() { fail fault(404, "the archive has no image${if want.is_empty() { "" } else { " for linux/${want}" }}${if missing.is_empty() { "" } else { ", only the names of some for ${std.text.join(missing, ", ")}" }}") }
+    // Some programs write the names only into the other list.
+    let more = u.read("manifest.json")?
+    if !more.is_empty() { for old in u.older(more, true)? { for i in 0..out.len() { if out[i].conf == old.conf { for n in old.names { if !out[i].names.contains(n) { out[i].names.push(n.clone()) } } } } } }
+    out
+}
+
+/// The images that `manifest.json` lists. With `only_names`, their layers are left out.
+fn Unload.older(u: Unload, text: str, only_names: bool) -> Vec<Found> needs { C } fails { Fault, std.json.Bad } {
+    let out: Vec<Found> = []
+    let all = std.json.Cursor.new(text)
+    loop {
+        let .Some(m) = all.next_elem()? else { break }
+        let path = inner("", m.field("Config")?.as_str()?)?
+        let conf = u.read(path)?
+        if conf.is_empty() { if only_names { continue }; fail fault(400, "the archive does not have the config ${path}") }
+        let bare = if path.ends_with(".json") { "sha256:${sub(path, 0, path.len() - 5)}" } else { "" }
+        if is_digest(bare) && sha(conf) != bare { fail fault(400, "${path}: its digest does not match") }
+        let names: Vec<str> = []
+        for n in strs(m, "RepoTags")? { let _ = parse_ref(n)?; names.push(canonical(n)) }
+        let layers: Vec<u64> = []
+        if !only_names { for l in strs(m, "Layers")? { layers.push(u.layer(l)?) } }
+        out.push(Found { names, conf, digest: "", layers, said: "" })
+    }
+    out
+}
+
+/// A layer that goes from its place in the archive to its own.
+struct Move { tmp: str, key: str, kept: Kept }
+
+/// Makes an image of what was found, if all of its layers are what its config says.
+fn Unload.image(u: Unload, f: Found, mut moves: Vec<Move>) -> Image needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let cid = sha(f.conf)
+    let what = if f.names.is_empty() { sub(cid, 0, 19) } else { f.names[0].clone() }
+    let (img, inside) = read_config(f.conf, what, cid, f.said)?
+    if inside.len() != f.layers.len() { fail fault(400, "${what}: the config and the manifest name different layers") }
+    for i in 0..inside.len() {
+        let p = u.all[f.layers[i]].clone()
+        if !p.bad.is_empty() { fail fault(400, "layer ${i + 1} of ${what}: ${p.bad}") }
+        let key = p.key.clone()
+        if key.is_empty() {
+            if p.tmp.is_empty() { fail fault(400, "layer ${i + 1} of ${what} is not an archive") }
+            if p.got.diff != inside[i] { fail fault(400, "layer ${i + 1} of ${what} does not have the contents that its config names") }
+            for m in moves { if m.kept.forms[0].diff == inside[i] { key = m.key.clone() } }
+            if key.is_empty() { if u.known.get_cloned(inside[i]) is .Some(same) { if all_there([same.clone()])? { key = same.clone() } } }
+            if key.is_empty() {
+                key = sub(p.got.digest, 7, 39)
+                hold_layers([key.clone()])?
+                moves.push(Move { tmp: p.tmp.clone(), key: key.clone(), kept: Kept { sure: true, forms: [Form { kind: p.got.kind.clone(), digest: p.got.digest.clone(), size: p.got.size, diff: p.got.diff.clone() }] } })
+            }
+        } else if kept(key).sure && kept(key).forms[0].diff != inside[i] { fail fault(400, "layer ${i + 1} of ${what} does not have the contents that its config names") }
+        img.size = img.size + p.got.size
+        img.layers.push(key)
+    }
+    img.digest = f.digest.clone()
+    img
+}
+
+/// Reads an archive from `fd`, and keeps the images in it. Returns the lines for the client.
+fn take_images(fd: i32, dir: str, want: str) -> str needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let u = Unload { dir: dir.clone(), tar: reader(), at: Map.new<str, u64>(), all: [], known: known_layers() }
+    let o = opener()
+    let buf: [u8; 65536] = [0; 65536]
+    let plain: Vec<u8> = []
+    loop {
+        let n = must(try C.read(fd, mut buf), "read the archive")?.to_u64()
+        let piece = o.take(buf[0..n])?
+        let at: u64 = 0
+        loop {
+            let (used, more) = o.step(piece[at..piece.len()], mut plain)?
+            u.push(plain)?
+            at = at + used
+            if !more { break }
+        }
+        if n == 0 { break }
+    }
+    o.end(mut plain)?
+    u.push(plain)?
+    if !(u.how is .Nothing) { fail fault(400, "the archive is cut off") }
+
+    let old = u.read("manifest.json")?
+    let found = if !u.read("index.json")?.is_empty() { u.modern(want)? } else if !old.is_empty() { u.older(old, false)? } else {
+        fail fault(400, if u.at.contains("repositories") { "this archive is from a version of Docker before 1.10, which capillary cannot read" } else { "the archive has no image: neither index.json nor manifest.json is in it. For the files of a container, use docker import" })
+    }
+    let moves: Vec<Move> = []
+    let out: Vec<(Image, Found)> = []
+    for f in found {
+        let img = u.image(f, mut moves)?
+        if want.is_empty() || fit(plat_of(img.plat), "", want) > 0 { out.push((img, f.clone())) }
+    }
+    if out.is_empty() { fail fault(404, "the archive has no image for linux/${want}") }
+    // On disk before the layers get their final names, so one that is there is whole, also after a crash.
+    sync_disk(dir)?
+    let said = ""
+    for m in moves {
+        if !put_layer(m.tmp, m.key, m.kept) { fail fault(500, "could not store a layer") }
+        for i in 0..u.all.len() { if u.all[i].tmp == m.tmp && !u.all[i].got.said.is_empty() { said.push("{\"stream\":${q("${sub(m.key, 0, 12)}: ${u.all[i].got.said}\n")}}\r\n") } }
+    }
+    for one in out {
+        let img = one.0.clone()
+        let lock = lock_layers(1)?
+        defer { let _ = C.close(lock) }
+        save(config_path(img.id), one.1.conf)?
+        for n in one.1.names {
+            img.name = n.clone()
+            // The registry's own digest is worth more than that of the archive.
+            for now in images_for(n) { if now.id == img.id && !now.digest.is_empty() { img.digest = now.digest.clone() } }
+            keep_image(img)?
+            emit_image("load", img.id, n)
+            said.push("{\"stream\":${q("Loaded image: ${n}\n")}}\r\n")
+        }
+        if one.1.names.is_empty() {
+            if load_image(img.id).is_none() { keep_image(img)? }
+            emit_image("load", img.id, img.id)
+            said.push("{\"stream\":${q("Loaded image ID: ${img.id}\n")}}\r\n")
+        }
+    }
+    said
+}
+
+/// `docker load`. Returns true if the connection cannot be used any more.
+pub fn load_images(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let body = Pair { r: 0, w: 0 }
+    let back = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut body, O_CLOEXEC), "pipe")?
+    let _ = must(try C.pipe2(mut back, O_CLOEXEC), "pipe")?
+    let dir = "${ROOT}/tmp/load-${sub(new_id()?, 0, 12)}"
+    mkdirs(dir)
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        let _ = C.close(body.w)
+        let _ = C.close(back.r)
+        let text = try { "+${take_images(body.r, dir, { let p = param(r, "platform"); if p.starts_with("{") { platform_in(p)? } else { asked_platform(p)? } })?}" } catch {
+            Fault { status, msg } => "-${status} ${msg}",
+            std.json.Bad { .. } => "-400 the archive has a description that cannot be read",
+        }
+        // The rest too, so that the client gets to read the answer.
+        let buf: [u8; 65536] = [0; 65536]
+        while (C.read(body.r, mut buf) ?? 0) > 0 {}
+        let _ = (try write_all(back.w, text)).ok()
+        C.exit_now(0)
+    }
+    let _ = C.close(body.r)
+    let _ = C.close(back.w)
+    let whole = stream_body(conn, r, mut carry, body.w)
+    let _ = C.close(body.w)
+    let text = read_fd(back.r).to_str() ?? ""
+    let _ = C.close(back.r)
+    let _ = finish(pid)
+    let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+    if !text.starts_with("+") { fail fault(if text.len() > 4 { (std.num.parse_u64(sub(text, 1, 4)) ?? 500).to_u16() } else { 500 }, if text.len() > 5 { sub(text, 5, text.len()) } else { "loading the archive failed" }) }
+    if !whole { return true }
+    send(conn, 200, "application/json", sub(text, 1, text.len()))?
+    false
+}
+
+/// `docker import`: makes an image with one layer of an archive with files. Returns true if the connection cannot be used any more.
+pub fn import_image(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let tmp = "${ROOT}/tmp/import-${sub(new_id()?, 0, 12)}"
+    let (pid, to) = open_unpacker(tmp)?
+    defer { for f in ["${tmp}.got", "${tmp}.zst"] { let _ = (try C.unlink(z(f))).ok() }; for d in [tmp.clone(), "${tmp}.old"] { let _ = (try std.sys.Fs.remove_tree(d)).ok() } }
+    let from = param(r, "fromSrc")
+    let whole = if from == "-" { stream_body(conn, r, mut carry, to) } else { true }
+    let why = if from == "-" { "" } else { try { fetch_url(from, to)?; "" } catch { Fault { msg, .. } => msg } }
+    let end = try close_unpacker(pid, to, tmp)
+    if !whole { return true }
+    if !why.is_empty() { fail fault(400, why) }
+    let got = end?
+
+    let name = param(r, "repo")
+    if !param(r, "tag").is_empty() { name = "${name}:${param(r, "tag")}" }
+    if !name.is_empty() { let _ = parse_ref(name)?; if name.contains("@") { fail fault(400, "cannot import digest reference") }; name = canonical(name) }
+    let now = rfc3339(C.time(0))
+    let blank = blank()
+    blank.env = []
+    blank.plat = noted(plat_of(asked_platform(param(r, "platform"))?))
+    let b = settings_only(blank)
+    change_settings(mut b, r)?
+    let img = b.img.clone()
+    img.created = now.clone()
+    let key = sub(got.digest, 7, 39)
+    let there = false
+    if known_layers().get_cloned(got.diff) is .Some(same) { if all_there([same.clone()])? { key = same.clone(); there = true } }
+    if !there {
+        hold_layers([key.clone()])?
+        sync_disk(tmp)?
+        if !put_layer(tmp, key, Kept { sure: true, forms: [Form { kind: got.kind.clone(), digest: got.digest.clone(), size: got.size, diff: got.diff.clone() }] }) { fail fault(500, "could not store the new layer") }
+    }
+    img.layers = [key]
+    img.size = got.size
+    let comment = if param(r, "message").is_empty() { "Imported from ${from}" } else { param(r, "message") }
+    let conf = new_config(img, [got.diff.clone()], "", [Past { created: now, comment }])
+    img.id = sha(conf)
+    let lock = lock_layers(1)?
+    defer { let _ = C.close(lock) }
+    save(config_path(img.id), conf)?
+    img.name = name
+    keep_image(img)?
+    emit_image("import", img.id, if img.name.is_empty() { img.id.clone() } else { img.name.clone() })
+    let note = if got.said.is_empty() { "" } else { "{\"status\":${q(got.said)}}\r\n" }
+    send(conn, 200, "application/json", "${note}{\"status\":${q(img.id)}}\r\n")?
+    false
+}

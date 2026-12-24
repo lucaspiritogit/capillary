@@ -1,0 +1,317 @@
+/// Reads the settings that change what a container may do and how much of the computer it gets.
+namespace capillary
+
+/// The parts of `HostConfig` that `adjust` reads.
+pub const ADJUSTED: str = "CapAdd CapDrop SecurityOpt Ulimits Sysctls Tmpfs ShmSize Init NanoCpus CpuQuota CpuPeriod CpuShares CpusetCpus CpusetMems Memory MemoryReservation MemorySwap MemorySwappiness PidsLimit BlkioWeight BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceWriteBps BlkioDeviceReadIOps BlkioDeviceWriteIOps OomScoreAdj GroupAdd Devices DeviceCgroupRules MaskedPaths ReadonlyPaths Annotations PidMode IpcMode UTSMode CgroupnsMode LogConfig "
+
+/// How the Docker CLI calls settings that are refused, where that is not plain from the name.
+const OPTIONS: [(str, str); 10] = [
+    ("DeviceRequests", "--gpus"), ("CgroupParent", "--cgroup-parent"), ("UsernsMode", "--userns"), ("StorageOpt", "--storage-opt"), ("CpuRealtimePeriod", "--cpu-rt-period"),
+    ("CpuRealtimeRuntime", "--cpu-rt-runtime"), ("OomKillDisable", "--oom-kill-disable"), ("Runtime", "--runtime"), ("VolumeDriver", "--volume-driver"), ("Isolation", "--isolation"),
+]
+
+/// The names of limits by their number in Linux, and those of capabilities below.
+pub const LIMITS: [str; 16] = ["cpu", "fsize", "data", "stack", "core", "rss", "nproc", "nofile", "memlock", "as", "locks", "sigpending", "msgqueue", "nice", "rtprio", "rttime"]
+const CAP_NAMES: [str; 41] = [
+    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE",
+    "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE",
+    "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+]
+
+/// Refuses by name every setting that has a value and is not one of `known`: nothing may be dropped silently.
+pub fn refuse(c: std.json.Cursor, known: str) fails { Fault, std.json.Bad } {
+    let all = c.clone()
+    loop {
+        let .Some(f) = all.next_field()? else { break }
+        let key = f.key_str()?
+        if known.contains(" ${key} ") { continue }
+        let v = std.text.from_utf8_lossy(f.value.raw()?).trim().clone()
+        // Clients send these when nobody asked for them, or they say what is so anyway.
+        if v == "null" || " 0 \"\" false [] {} ".contains(" ${v} ") { continue }
+        // buildx names this group for its builders, so that someone can give it limits. Without those, it means nothing.
+        if key == "CgroupParent" && v == "\"/docker/buildx\"" { continue }
+        if " Runtime=\"runc\" Runtime=\"io.containerd.runc.v2\" Isolation=\"default\" UsernsMode=\"host\" VolumeDriver=\"local\" ".contains(" ${key}=${v} ") { continue }
+        for o in OPTIONS { if o.0 == key { fail fault(501, "capillary does not support ${key} (${o.1}) yet") } }
+        fail fault(501, "capillary does not support ${key} yet")
+    }
+}
+
+pub fn adjust(mut s: Spec, h: std.json.Cursor) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    set_log(mut s, h)?
+    // As in Docker, what is added wins over what is dropped, unless all is added.
+    let add = strings(h, "CapAdd")?
+    let drop = strings(h, "CapDrop")?
+    let all = ALL_CAPS
+    if caps_in(drop)? == all { s.caps = 0 }
+    if caps_in(add)? == all { s.caps = all & ~caps_in([d.clone() for d in drop if upper(d) != "ALL"])? } else { s.caps = (s.caps & ~caps_in(drop)?) | caps_in(add)? }
+
+    for o in strings(h, "SecurityOpt")? {
+        // The older form has a colon.
+        let cut = std.num.min<u64>(o.find("=") ?? o.len(), o.find(":") ?? o.len())
+        let name = sub(o, 0, cut)
+        let v = if cut < o.len() { sub(o, cut + 1, o.len()) } else { "" }
+        if name == "no-new-privileges" && " true false  ".contains(" ${v} ") { s.no_new_privs = v != "false"
+        } else if name == "seccomp" && (v == "unconfined" || v == "builtin") { s.seccomp = if v == "builtin" { "" } else { v }
+        } else if name == "seccomp" && v.trim().starts_with("{") {
+            // Made once here, so that a mistake in it is reported before the container exists.
+            let _ = filter_for(v, if h.bool_or("Privileged", false)? { ALL_CAPS } else { s.caps })?
+            s.seccomp = v
+        } else if name == "apparmor" && !v.is_empty() {
+            check_profile(v)?
+            s.apparmor = v
+        } else if o.replace(":", "=") != "label=disable" { fail fault(501, "capillary does not support the security option ${if o.len() > 100 { name } else { o.clone() }} yet") }
+    }
+
+    if h.opt_field("Ulimits")? is .Some(found) { if !(found.kind()? is .Null) {
+        let list = found
+        loop {
+            let .Some(u) = list.next_elem()? else { break }
+            let name = u.str_or("Name", "")?
+            let what: i32 = -1
+            for i in 0..LIMITS.len() { if LIMITS[i] == name { what = i.to_i32() } }
+            if what < 0 { fail fault(400, "unknown ulimit ${name}") }
+            let l = Limit { what, soft: u.i64_or("Soft", 0)?, hard: u.i64_or("Hard", 0)? }
+            if l.hard >= 0 && (l.soft < 0 || l.soft > l.hard) { fail fault(400, "the soft limit of ulimit ${name} is above its hard limit") }
+            s.limits.push(l)
+        }
+    } }
+    for v in entries(h, "Sysctls")? { s.sysctls.push("${v.0}=${v.1}") }
+    for t in entries(h, "Tmpfs")? { s.binds.push(in_memory(t.0, t.1)?) }
+    s.shm = h.i64_or("ShmSize", 0)?
+    if s.shm < 0 { fail fault(400, "the size of /dev/shm cannot be negative") }
+    s.init = h.bool_or("Init", false)?
+
+    resources(mut s, h)?
+    let weight = h.i64_or("BlkioWeight", 0)?
+    if weight != 0 && (weight < 10 || weight > 1000) { fail fault(400, "Range of blkio weight is from 10 to 1000") }
+    s.res.weight = weight
+    for t in items(h, "BlkioWeightDevice")? {
+        let l = std.json.Cursor.new(t)
+        let n = l.i64_or("Weight", 0)?
+        if n < 10 || n > 1000 { fail fault(400, "Range of blkio weight is from 10 to 1000") }
+        s.groups.push("io.weight ${disk_number(l.str_or("Path", "")?)?} ${1 + (n - 10) * 9999 / 990}")
+    }
+    for k in [("BlkioDeviceReadBps", "rbps"), ("BlkioDeviceWriteBps", "wbps"), ("BlkioDeviceReadIOps", "riops"), ("BlkioDeviceWriteIOps", "wiops")] {
+        for t in items(h, k.0)? { let l = std.json.Cursor.new(t); s.groups.push("io.max ${disk_number(l.str_or("Path", "")?)?} ${k.1}=${l.u64_or("Rate", 0)?}") }
+    }
+    if s.res.swappiness >= 0 && unified() { fail fault(501, "this computer has cgroup v2, which has no MemorySwappiness (--memory-swappiness) for a container") }
+    if !unified() { for v in [("CPU limits", s.res.nano + s.res.quota + s.res.period + s.res.shares), ("CpusetCpus", s.res.cpus.len().to_i64()), ("CpusetMems", s.res.mems.len().to_i64()), ("MemoryReservation", s.res.kept), ("MemorySwap", s.res.swap), ("BlkioWeight", weight), ("limits for disks", s.groups.len().to_i64())] { if v.1 != 0 { fail fault(501, "capillary only supports ${v.0} on a system with cgroup v2") } } }
+
+    s.oom = h.i64_or("OomScoreAdj", 0)?
+    if s.oom < -1000 || s.oom > 1000 { fail fault(400, "Invalid value ${s.oom}, range for oom score adj is [-1000, 1000]") }
+    s.group_add = strings(h, "GroupAdd")?
+    for t in items(h, "Devices")? {
+        let d = std.json.Cursor.new(t)
+        refuse(d, " PathOnHost PathInContainer CgroupPermissions ")?
+        let host = d.str_or("PathOnHost", "")?
+        let at = d.str_or("PathInContainer", "")?
+        let may = d.str_or("CgroupPermissions", "")?
+        if at.is_empty() { at = host.clone() }
+        if may.is_empty() { may = "rwm" }
+        if !host.starts_with("/") || !at.starts_with("/") { fail fault(400, "invalid device: ${host}:${at}") }
+        check_rule("c 1:3 ${may}")?
+        s.devices.push(Device { host, at: std.path.normalize(at), may })
+    }
+    s.rules = strings(h, "DeviceCgroupRules")?
+    for r in s.rules { check_rule(r)? }
+    // An empty list, unlike none at all, asks for no protection.
+    let open = [is_empty_list(h, "MaskedPaths")?, is_empty_list(h, "ReadonlyPaths")?]
+    if open[0] != open[1] { fail fault(501, "capillary can only turn off MaskedPaths and ReadonlyPaths together, with --security-opt systempaths=unconfined") }
+    s.unmasked = open[0]
+    if h.opt_field("Annotations")? is .Some(v) { if !(v.kind()? is .Null) { let _ = v.decode<std.Map<str, str>>()?; s.notes = std.text.from_utf8_lossy(v.raw()?) } }
+    spaces(mut s, h)?
+}
+
+/// True for a list without elements, and false for none at all. One with elements is not supported.
+fn is_empty_list(h: std.json.Cursor, key: str) -> bool fails { Fault, std.json.Bad } {
+    let .Some(v) = h.opt_field(key)? else { return false }
+    if v.kind()? is .Null { return false }
+    if !strings(h, key)?.is_empty() { fail fault(501, "capillary does not support a list of its own for ${key} yet") }
+    true
+}
+
+/// The elements of a list of objects, each as text.
+fn items(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.opt_field(key)? is .Some(found) { if !(found.kind()? is .Null) {
+        let list = found
+        loop {
+            let .Some(one) = list.next_elem()? else { break }
+            out.push(std.text.from_utf8_lossy(one.raw()?))
+        }
+    } }
+    out
+}
+
+/// The number of a disk, such as `8:0`.
+fn disk_number(path: str) -> str needs { C } fails { Fault } {
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    if (try C.statx(-100, z(path), 0, 1, mut st)).is_err() { fail fault(400, "${path}: no such file or directory") }
+    if st.mode & 61440 != 24576 { fail fault(400, "${path}: not a block device") }
+    "${st.rest[12] & 0xffffffff}:${st.rest[12] >> 32}"
+}
+
+/// Limits that can also change later, with `docker update`. What is 0 or empty stays as it is.
+pub fn resources(mut s: Spec, h: std.json.Cursor) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let r = s.res.clone()
+    let memory = h.i64_or("Memory", 0)?
+    let swap = h.i64_or("MemorySwap", 0)?
+    let kept = h.i64_or("MemoryReservation", 0)?
+    let least: i64 = 6291456
+    if memory < 0 || (memory > 0 && memory < least) { fail fault(400, "Minimum memory limit allowed is 6MB") }
+    if kept < 0 || (kept > 0 && kept < least) { fail fault(400, "Minimum memory reservation allowed is 6MB") }
+    if memory > 0 { s.memory = memory.to_u64() }
+    if swap != 0 { r.swap = swap }
+    if kept > 0 { r.kept = kept }
+    if r.swap > 0 && s.memory == 0 { fail fault(400, "You should always set the Memory limit when using Memoryswap limit, see usage") }
+    if r.swap > 0 && r.swap < s.memory.to_i64() { fail fault(400, if swap == 0 { "Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time" } else { "Minimum memoryswap limit should be larger than memory limit, see usage" }) }
+    if r.kept > 0 && s.memory > 0 && r.kept > s.memory.to_i64() { fail fault(400, "Minimum memory limit can not be less than memory reservation limit, see usage") }
+
+    let nano = h.i64_or("NanoCpus", 0)?
+    let quota = h.i64_or("CpuQuota", 0)?
+    let period = h.i64_or("CpuPeriod", 0)?
+    if nano != 0 && (quota != 0 || period != 0) { fail fault(400, "Conflicting options: Nano CPUs and CPU ${if quota != 0 { "Quota" } else { "Period" }} cannot both be set") }
+    if nano != 0 && r.quota + r.period != 0 { fail fault(400, "Conflicting options: Nano CPUs cannot be updated as CPU ${if r.quota != 0 { "Quota" } else { "Period" }} has already been set") }
+    if quota + period != 0 && r.nano != 0 { fail fault(400, "Conflicting options: CPU ${if quota != 0 { "Quota" } else { "Period" }} cannot be updated as NanoCPUs has already been set") }
+    let cpus = slurp("/sys/devices/system/cpu/online") ?? "0"
+    let count: i64 = 0
+    for p in cpus.trim().split(",") { if span_of(p) is .Some(v) { count = count + (v.1 - v.0).to_i64() + 1 } }
+    if nano != 0 && (nano < 10000000 || nano > count * 1000000000) { fail fault(400, "range of CPUs is from 0.01 to ${count}.00, as there are only ${count} CPUs available") }
+    if period != 0 && (period < 1000 || period > 1000000) { fail fault(400, "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)") }
+    if quota > 0 && quota < 1000 { fail fault(400, "CPU cfs quota can not be less than 1ms (i.e. 1000)") }
+    if nano != 0 { r.nano = nano }
+    if quota != 0 { r.quota = quota }
+    if period != 0 { r.period = period }
+    let shares = h.i64_or("CpuShares", 0)?
+    if shares < 0 { fail fault(400, "invalid CPU shares (${shares}): value must be a positive integer") }
+    if shares != 0 { r.shares = shares }
+    let some = h.str_or("CpusetCpus", "")?
+    if !some.is_empty() && !listed(some, cpus) { fail fault(400, "Requested CPUs are not available - requested ${some}, available: ${cpus.trim()}") }
+    if !some.is_empty() { r.cpus = some }
+    let mems = h.str_or("CpusetMems", "")?
+    let nodes = slurp("/sys/devices/system/node/online") ?? "0"
+    if !mems.is_empty() && !listed(mems, nodes) { fail fault(400, "Requested memory nodes are not available - requested ${mems}, available: ${nodes.trim()}") }
+    if !mems.is_empty() { r.mems = mems }
+    if h.opt_i64("MemorySwappiness")? is .Some(n) {
+        if n < -1 || n > 100 { fail fault(400, "Invalid value: ${n}, valid memory swappiness range is 0-100") }
+        if n >= 0 { r.swappiness = n }
+    }
+    // A negative number removes the limit.
+    if h.opt_i64("PidsLimit")? is .Some(n) { if n != 0 { s.pids = if n > 0 { n.to_u64() } else { 0 } } }
+    s.res = r
+}
+
+/// Which parts of the system a container shares with this computer or with another container.
+fn spaces(mut s: Spec, h: std.json.Cursor) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    s.pid = h.str_or("PidMode", "")?
+    s.ipc = h.str_or("IpcMode", "")?
+    s.uts = h.str_or("UTSMode", "")?
+    s.cgroupns = h.str_or("CgroupnsMode", "")?
+    if s.pid.starts_with("container:") { s.pid = "container:${find(donor(s.pid))?.id}" } else if !s.pid.is_empty() && s.pid != "host" { fail fault(400, "invalid PID mode: ${s.pid}") }
+    if s.ipc.starts_with("container:") {
+        let other = find(donor(s.ipc))?
+        if other.ipc != "shareable" { fail fault(400, "failed to join IPC namespace: container ${other.id}: non-shareable IPC (hint: use IpcMode:shareable for the donor container)") }
+        s.ipc = "container:${other.id}"
+    } else if s.ipc == "private" { s.ipc = "" } else if !s.ipc.is_empty() && !" none shareable host ".contains(" ${s.ipc} ") { fail fault(400, "invalid IPC mode: ${s.ipc}") }
+    if !s.uts.is_empty() && s.uts != "host" { fail fault(400, "invalid UTS mode: ${s.uts}") }
+    if s.cgroupns == "private" { s.cgroupns = "" } else if !s.cgroupns.is_empty() && s.cgroupns != "host" { fail fault(400, "invalid cgroup namespace mode: ${s.cgroupns}") }
+}
+
+/// Adds the mounts of other containers, given as `NAME` or `NAME:ro`. One at a place where the container has its own stays out.
+/// Files in memory cannot be shared this way.
+pub fn mounts_from(mut s: Spec, h: std.json.Cursor, mut bare: Vec<str>) needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    s.from = strings(h, "VolumesFrom")?
+    let own = [b.dst.clone() for b in s.binds]
+    for v in s.from {
+        let f = v.split(":")
+        let mode = if f.len() > 1 { f[1].clone() } else { "" }
+        if f[0].is_empty() || f.len() > 2 || !" ro rw z Z  ".contains(" ${mode} ") { fail fault(400, "invalid volumes-from specification: ${v}") }
+        for b in find(f[0])?.binds {
+            if b.src == "tmpfs" || own.contains(b.dst) { continue }
+            let copy = b.clone()
+            if mode == "ro" { copy.ro = true }
+            // As in Docker, a later container wins.
+            s.binds = [o.clone() for o in s.binds if o.dst != b.dst]
+            s.binds.push(copy)
+            bare.push(b.dst.clone())
+        }
+    }
+}
+
+fn upper(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) { out.push_byte(if b > 96 && b < 123 { b - 32 } else { b }) }
+    let all = out.to_str() ?? ""
+    if all.starts_with("CAP_") { sub(all, 4, all.len()) } else { all }
+}
+
+fn caps_in(names: Vec<str>) -> u64 fails { Fault } {
+    let out: u64 = 0
+    for n in names {
+        let name = upper(n)
+        if name == "ALL" { return ALL_CAPS }
+        let bit: u64 = 0
+        for i in 0..CAP_NAMES.len() { if CAP_NAMES[i] == name { bit = 1u64 << i } }
+        if bit == 0 { fail fault(400, "unknown capability ${n}") }
+        out = out | bit
+    }
+    out
+}
+
+/// The names and texts of an object such as `{"/run": "size=1m"}`.
+fn entries(c: std.json.Cursor, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if c.opt_field(key)? is .Some(found) { if !(found.kind()? is .Null) {
+        let v = found
+        loop {
+            let .Some(f) = v.next_field()? else { break }
+            out.push((f.key_str()?, f.value.decode<str>()?))
+        }
+    } }
+    out
+}
+
+/// Only settings that Linux keeps apart for each container may be changed.
+pub fn check_sysctls(s: Spec) fails { Fault } {
+    for v in s.sysctls {
+        let name = sub(v, 0, v.find("=") ?? v.len())
+        let known = " kernel.msgmax kernel.msgmnb kernel.msgmni kernel.sem kernel.shmall kernel.shmmax kernel.shmmni kernel.shm_rmid_forced ".contains(" ${name} ") || name.starts_with("fs.mqueue.") || (name.starts_with("net.") && own_net(s))
+        if !known || name.contains("/") { fail fault(400, "sysctl ${name} is not one that a container can have for itself") }
+    }
+}
+
+fn in_memory(dst: str, opts: str) -> Bind fails { Fault } {
+    let at = std.path.normalize(dst)
+    if !dst.starts_with("/") || at == "/" { fail fault(400, "invalid mount target: ${dst}") }
+    let _ = tmpfs(opts)?
+    Bind { src: "tmpfs", dst: at, ro: false, opts: opts.clone() }
+}
+
+/// A `--mount type=tmpfs`.
+pub fn memory_mount(m: std.json.Cursor) -> Bind fails { Fault, std.json.Bad } {
+    let opts: Vec<str> = []
+    if m.bool_or("ReadOnly", false)? { opts.push("ro") }
+    if m.opt_field("TmpfsOptions")? is .Some(o) {
+        refuse(o, " SizeBytes Mode ")?
+        let size = o.i64_or("SizeBytes", 0)?
+        let mode = o.i64_or("Mode", 0)?
+        if size > 0 { opts.push("size=${size}") }
+        if mode > 0 { opts.push("mode=${(mode >> 9) & 7}${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}") }
+    }
+    in_memory(m.str_or("Target", "")?, std.text.join(opts, ","))?
+}
+
+/// Splits mount options into the flags and the text that the kernel wants.
+pub fn tmpfs(opts: str) -> (u64, str) fails { Fault } {
+    let flags: u64 = 14
+    let data: Vec<str> = []
+    for o in opts.split(",") {
+        if o == "ro" { flags = flags | 1 } else if o == "exec" { flags = flags & ~8u64 } else if o == "suid" { flags = flags & ~2u64
+        } else if !o.is_empty() && !" rw noexec nosuid nodev ".contains(" ${o} ") {
+            if !" size mode uid gid nr_inodes ".contains(" ${sub(o, 0, o.find("=") ?? o.len())} ") { fail fault(501, "capillary does not support the tmpfs option ${o} yet") }
+            data.push(o.clone())
+        }
+    }
+    (flags, std.text.join(data, ","))
+}

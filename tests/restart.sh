@@ -1,0 +1,64 @@
+#!/bin/bash
+# Checks what happens when the engine stops and starts again. Needs root, the Docker CLI and a running capillary daemon.
+# It restarts that daemon with the same arguments, which stops all of its containers.
+cd "$(dirname "$0")/.." || exit 1
+export DOCKER_HOST=unix:///run/capillary.sock DOCKER_BUILDKIT=0
+IMG=${IMG:-mirror.gcr.io/library/alpine:3.20}
+docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
+SLOW=${SLOW:-1}
+pass=0; fail=0
+t() { timeout -k 1 $((15*SLOW)) docker "$@"; }
+check() { # name, wanted, got
+  if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
+until_() { for _ in $(seq $((100*SLOW))); do [ "$(eval "$1")" == "$2" ] && break; sleep .1; done; eval "$1"; }
+d=$(mktemp -d); trap 'rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null' EXIT
+pid=$(pgrep -xo capillary); mapfile -d '' -t args <"/proc/$pid/cmdline"; cp "/proc/$pid/exe" "$d/capillary"
+again() { # signal
+  kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done
+  (umask 077; exec setsid "$d/capillary" "${args[@]:1}" >/dev/null 2>&1 </dev/null) & pid=$!; disown
+  for _ in $(seq $((100*SLOW))); do t version >/dev/null 2>&1 && break; sleep .05; done; }
+docker image inspect "$IMG" >/dev/null 2>&1 || t pull -q "$IMG" >/dev/null
+t rm -f e2e e2e-net >/dev/null 2>&1
+
+# The one that shares the network is newer, so it is the first to be started again.
+t run -d --init --name e2e-net --restart unless-stopped "$IMG" sleep 1000 >/dev/null
+t run -d --init --name e2e --restart unless-stopped --network container:e2e-net "$IMG" sleep 1000 >/dev/null
+net() { t exec "$1" readlink /proc/self/ns/net 2>/dev/null; }
+printf 'FROM %s\nRUN sleep 60\n' "$IMG" >"$d/Dockerfile"
+for sig in TERM KILL; do
+  docker wait e2e >/dev/null 2>&1 & wait=$!
+  docker build --no-cache "$d" >/dev/null 2>&1 & build=$!
+  until_ 'docker ps -q | wc -l' 3 >/dev/null
+  again $sig
+  check "$sig ends the requests" "0" "$(until_ 'ps -o pid= -p '"$wait,$build"' | wc -l' 0)"
+  check "$sig: both run again"  "e2e e2e-net" "$(until_ "docker ps --filter status=running --format '{{.Names}}' | sort | xargs" 'e2e e2e-net')"
+  check "$sig: same network"    "yes" "$([ -n "$(net e2e)" ] && [ "$(net e2e)" == "$(net e2e-net)" ] && echo yes || echo "$(net e2e) and $(net e2e-net)" "$(t exec e2e true 2>&1)")"
+  check "$sig: nothing is left of the build" "2 0" "$(docker ps -aq | wc -l) $(ls /var/lib/capillary/tmp | wc -l)"
+done
+t stop -t 1 e2e-net >/dev/null; again TERM; sleep .5
+check "without its network it stays down" "" "$(docker ps -q)"
+t rm -f e2e e2e-net >/dev/null
+
+# Containers of an older engine, which kept the output in two plain files and times in seconds
+t run -d --init --name e2e --network none --restart unless-stopped "$IMG" sh -c 'i=0; while :; do i=$((i+1)); echo $i; sleep .01; done' >/dev/null
+t run --name e2e-old --network none "$IMG" echo new >/dev/null
+o=/var/lib/capillary/containers/$(docker inspect -f '{{.Id}}' e2e-old); rm "$o"/log.*; echo "old out" >"$o/stdout.log"; echo "old err" >"$o/stderr.log"; echo 1700000000 >"$o/started"
+python3 -I - "$o/spec.json" <<'P'
+import json, sys
+s = json.load(open(sys.argv[1])); [s.pop(k) for k in ("log", "log_size", "log_files", "log_opts")]; json.dump(s, open(sys.argv[1], "w"))
+P
+again KILL
+check "an older log stays readable" "old out old err 2" "$(t logs e2e-old 2>/dev/null) $(t logs e2e-old 2>&1 >/dev/null) $(t logs -t e2e-old 2>&1 | grep -c "^$(date -u +%Y)")"
+check "and goes on"          "old out new 2023" "$(t start -a e2e-old >/dev/null; t logs e2e-old 2>/dev/null | xargs) $(grep -q . "$o/log.1" && date -ud @1700000000 +%Y)"
+check "the log survives a killed engine" "whole" "$(sleep .5; t logs e2e | awk '$1 != n + 1 {if ($1 == 1) runs++; else bad = 1} {n = $1} END {print (runs == 1 && !bad ? "whole" : runs " " bad)}')"
+t rm -f e2e e2e-old >/dev/null
+
+# A web server without TLS, on an address that is not this computer's own localhost. It looks like a registry that is open to all.
+mkdir -p "$d/web/v2"; : >"$d/web/v2/index.html"; ip=198.18.9.1; ip address add $ip/32 dev lo
+python3 -I -m http.server -d "$d/web" --bind "$ip" 5031 >/dev/null 2>&1 & web=$!; until_ "curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://$ip:5031/v2/" 200 >/dev/null
+into() { echo x | DOCKER_CONFIG=$d/config t login -u x --password-stdin "$ip:5031" 2>&1 | grep -c -e "$1"; }
+check "a registry without TLS is refused" "1" "$(into "--insecure-registry $ip:5031")"
+args+=(--insecure-registry "$ip:5031"); again TERM
+check "--insecure-registry allows it" "1 1" "$(into Succeeded) $(t info | grep -c "^ *$ip:5031$")"
+kill $web; ip address del $ip/32 dev lo; args=("${args[@]:0:${#args[@]}-2}"); again TERM
+echo "$pass passed, $fail failed"; [ $fail == 0 ]

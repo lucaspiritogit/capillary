@@ -3,15 +3,16 @@ Package {
     name: "capillary"
     version: "0.0.1"
     entry: "capillary.main"
-    deps: [Dep { name: "tar", source: .Blood, caps: [] }]
+    deps: [Dep { name: "tar", source: .Blood, caps: [] }, Dep { name: "regex", source: .Blood, caps: [] }]
     ffi: Ffi {
         symbols: [
             "fork", "_exit", "execve", "waitpid", "kill", "read", "write", "close", "open", "dup2", "pipe2",
             "poll", "accept", "accept4", "shutdown", "signalfd", "sigprocmask", "signal", "prctl", "capset", "ioctl", "fcntl",
-            "unshare", "setns", "mount", "umount2", "pivot_root", "chroot", "chdir", "setsid", "sethostname",
+            "unshare", "setns", "mount", "umount2", "pivot_root", "chroot", "chdir", "setsid", "setpgid", "setrlimit", "sethostname", "setdomainname",
             "setuid", "setgid", "setgroups", "mkdir", "mkfifo", "mknod", "lchown", "chmod", "symlink", "link", "unlink",
-            "setxattr", "umask", "usleep", "time", "inotify_init1", "inotify_add_watch", "posix_openpt", "grantpt",
-            "unlockpt", "fchdir", "ptsname_r", "getpid", "proc_pidpath", "syscall", "utimensat", "socket", "setsockopt", "bind", "listen", "connect", "getsockname", "flock", "rmdir",
+            "setxattr", "lsetxattr", "lgetxattr", "llistxattr", "umask", "usleep", "time", "inotify_init1", "inotify_add_watch", "posix_openpt",
+            "unlockpt", "fchdir", "getpid", "getppid", "syscall", "utimensat", "statx", "socket", "setsockopt", "bind", "listen", "connect", "getsockname", "getpeername", "recvfrom", "sendto", "alarm", "flock", "rmdir",
+            "lseek", "socketpair", "sendmsg", "recvmsg", "getrlimit", "fchmod", "fchown", "ftruncate", "splice", "clock_gettime", "fsync", "syncfs", "fstatfs", "memmove", "personality",
         ]
     }
 }

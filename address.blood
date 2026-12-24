@@ -1,0 +1,153 @@
+/// IP addresses as text, as numbers, and as the kernel takes them.
+namespace capillary
+
+pub fn parse_ip(s: str) -> Option<u32> {
+    let f = s.split(".")
+    if f.len() != 4 { return .None }
+    let out: u32 = 0
+    for p in f {
+        let n = std.num.parse_u64(p) ?? 256
+        if n > 255 { return .None }
+        out = out * 256 + n.to_u32()
+    }
+    .Some(out)
+}
+
+pub fn show_ip(n: u32) -> str { "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}" }
+
+/// An IPv6 address: its first and its last 64 bits.
+@derive(Copy) pub struct Ip6 { net: u64, host: u64 }
+
+pub fn parse_ip6(s: str) -> Option<Ip6> {
+    let halves = s.split("::")
+    if !s.contains(":") || halves.len() > 2 { return .None }
+    let all = groups(halves[0])?
+    if halves.len() == 2 {
+        let rest = groups(halves[1])?
+        if all.len() + rest.len() > 7 { return .None }
+        for _ in all.len()..8 - rest.len() { all.push(0) }
+        for g in rest { all.push(g) }
+    }
+    if all.len() != 8 { return .None }
+    .Some(Ip6 { net: all[0] << 48 | all[1] << 32 | all[2] << 16 | all[3], host: all[4] << 48 | all[5] << 32 | all[6] << 16 | all[7] })
+}
+
+/// The numbers between the colons. The last one may have the form of an IPv4 address.
+fn groups(s: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if s.is_empty() { return .Some(out) }
+    let f = s.split(":")
+    for i in 0..f.len() {
+        if i + 1 == f.len() && f[i].contains(".") {
+            let n = parse_ip(f[i])?
+            out.push((n >> 16).to_u64())
+            out.push((n & 0xffff).to_u64())
+            continue
+        }
+        if f[i].is_empty() || f[i].len() > 4 { return .None }
+        for b in std.bytes.of_str(f[i]) { if !(std.text.is_ascii_digit(b) || (b | 32) > 96 && (b | 32) < 103) { return .None } }
+        out.push(std.num.parse_u64_radix(f[i], 16) ?? 0)
+    }
+    .Some(out)
+}
+
+/// The usual short form, in which the longest run of zeros is left out.
+pub fn show_ip6(a: Ip6) -> str {
+    let all: Vec<u64> = []
+    for half in [a.net, a.host] { for shift in [48u64, 32u64, 16u64, 0u64] { all.push((half >> shift) & 0xffff) } }
+    let at: u64 = 8
+    let most: u64 = 1
+    for i in 0..8u64 {
+        let n: u64 = 0
+        while i + n < 8 && all[i + n] == 0 { n = n + 1 }
+        if n > most { at = i; most = n }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == at { out.push("::"); i = i + most; continue }
+        if !out.is_empty() && !out.ends_with(":") { out.push(":") }
+        out.push(short_hex(all[i]))
+        i = i + 1
+    }
+    out
+}
+
+fn short_hex(n: u64) -> str {
+    let all = hex([(n >> 8).to_u8(), (n & 255).to_u8()])
+    let from: u64 = 0
+    while from < 3 && all.byte(from) == 48 { from = from + 1 }
+    sub(all, from, 4)
+}
+
+/// The address with everything after its first `len` bits set to zero.
+fn cut_ip6(a: Ip6, len: u64) -> Ip6 {
+    let all: u64 = 0xffffffffffffffff
+    if len == 0 { return Ip6 { net: 0, host: 0 } }
+    if len <= 64 { return Ip6 { net: a.net & (all << (64 - len)), host: 0 } }
+    Ip6 { net: a.net, host: a.host & (if len >= 128 { all } else { all << (128 - len) }) }
+}
+
+/// First address and prefix length of a network such as `fd00:1::/64`.
+pub fn range6_of(subnet: str) -> (Ip6, u64) fails { Fault } {
+    let f = subnet.split("/")
+    let len = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
+    let .Some(base) = parse_ip6(f[0]) else { fail fault(400, "invalid IPv6 subnet ${subnet}") }
+    if len < 8 || len > 124 { fail fault(400, "invalid subnet ${subnet}: its length must be from /8 to /124") }
+    let first = cut_ip6(base, len)
+    if first.net != base.net || first.host != base.host { fail fault(400, "invalid subnet ${subnet}: it should be ${show_ip6(first)}/${len}") }
+    (base, len)
+}
+
+/// True if `ip` is an address that a container or gateway on the network can have.
+pub fn fits6(ip: str, subnet: str) -> bool fails { Fault } {
+    let (base, len) = range6_of(subnet)?
+    let .Some(a) = parse_ip6(ip) else { return false }
+    let first = cut_ip6(a, len)
+    first.net == base.net && first.host == base.host && !(a.net == base.net && a.host == base.host)
+}
+
+pub fn overlaps6(a: str, b: str) -> bool fails { Fault } {
+    let (x, xl) = range6_of(a)?
+    let (y, yl) = range6_of(b)?
+    let len = std.num.min<u64>(xl, yl)
+    let (p, q) = (cut_ip6(x, len), cut_ip6(y, len))
+    p.net == q.net && p.host == q.host
+}
+
+/// An address and port as the kernel takes them. Text that is no address stands for 0.0.0.0.
+pub fn sockaddr(ip: str, port: u16) -> Vec<u8> {
+    let out: Vec<u8> = [2, 0, (port / 256).to_u8(), (port % 256).to_u8()]
+    if parse_ip6(ip) is .Some(a) {
+        out[0] = 10
+        for _ in 0..4u32 { out.push(0) }
+        for b in bytes6(a) { out.push(b) }
+        for _ in 0..4u32 { out.push(0) }
+        return out
+    }
+    for b in bytes4(parse_ip(ip) ?? 0) { out.push(b) }
+    for _ in 0..8u32 { out.push(0) }
+    out
+}
+
+pub fn port_in(at: [u8]) -> u16 { at[2].to_u16() * 256 + at[3].to_u16() }
+
+pub fn bytes4(n: u32) -> Vec<u8> { [(n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()] }
+
+pub fn bytes6(a: Ip6) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for half in [a.net, a.host] { for i in 0..8u64 { out.push(((half >> (56 - i * 8)) & 255).to_u8()) } }
+    out
+}
+
+/// The text for 4 or 16 bytes.
+pub fn show_bytes(d: [u8]) -> str {
+    if d.len() == 4 { return "${d[0]}.${d[1]}.${d[2]}.${d[3]}" }
+    if d.len() != 16 { return "" }
+    let half: [u64; 2] = [0; 2]
+    for i in 0..16u64 { half[i / 8] = half[i / 8] << 8 | d[i].to_u64() }
+    show_ip6(Ip6 { net: half[0], host: half[1] })
+}
+
+/// True if this computer can use IPv6 at all.
+pub fn has_ipv6() -> bool needs { C } { (slurp("/proc/sys/net/ipv6/conf/all/disable_ipv6") ?? "1").trim() == "0" }

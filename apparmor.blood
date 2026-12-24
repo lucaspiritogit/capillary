@@ -1,0 +1,99 @@
+/// AppArmor: gives containers the profile that Docker uses, on computers where AppArmor is active.
+namespace capillary
+
+const LOADED: str = "/sys/kernel/security/apparmor/profiles"
+
+/// The rules of Docker's `docker-default` (apparmor/v0.3.1 of github.com/moby/profiles, Apache License 2.0). The engine loads them
+/// under a name of its own, and only if Docker has not loaded its profile, so that neither changes the other's.
+const RULES: str = "
+profile capillary-default flags=(attach_disconnected,mediate_deleted) {
+  network,
+  deny network ax25,
+  deny network ipx,
+  deny network appletalk,
+  deny network netrom,
+  deny network rose,
+  deny network econet,
+  deny network atmsvc,
+  deny network irda,
+  deny network wanpipe,
+  deny network isdn,
+  deny network caif,
+  deny network alg,
+  deny network vsock,
+  capability,
+  file,
+  umount,
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+  deny mount,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+  signal (receive) peer=unconfined,
+  signal (send,receive) peer=capillary-default,
+  signal (send,receive) peer=\"capillary-default//&unconfined\",
+  ptrace (trace,tracedby,read,readby) peer=capillary-default,
+  ptrace (trace,tracedby,read,readby) peer=\"capillary-default//&unconfined\",
+"
+
+fn has_profile(name: str) -> bool needs { C } { "\n${slurp(LOADED) ?? ""}".contains("\n${name} (") }
+
+/// The profile for a container that asked for `want`, or `unconfined`.
+pub fn confinement(want: str) -> str needs { C } {
+    if !want.is_empty() { return want.clone() }
+    for p in ["docker-default", "capillary-default"] { if has_profile(p) { return p.clone() } }
+    "unconfined"
+}
+
+/// Refuses a profile that a container names but that is not there.
+pub fn check_profile(name: str) needs { C, std.sys.Fs } fails { Fault } {
+    if name.is_empty() || name == "unconfined" { return }
+    if !exists(LOADED) { fail fault(400, "cannot use the AppArmor profile ${name}: AppArmor is not active on this computer") }
+    if name.contains("\n") || !has_profile(name) { fail fault(400, "the AppArmor profile ${name} is not loaded") }
+}
+
+/// Puts this process and all that it starts under a profile. The files of /proc must be the kernel's own, and not some that
+/// an image or a volume brought.
+pub fn confine(name: str) needs { C } fails { Fault } {
+    if name == "unconfined" { return }
+    let fd = C.open(z("/proc/self/attr/apparmor/current"), O_WRONLY | O_CLOEXEC, 0) ?? -1
+    // Before Linux 5.8.
+    if fd < 0 { fd = must(try C.open(z("/proc/self/attr/current"), O_WRONLY | O_CLOEXEC, 0), "open the AppArmor setting")? }
+    if !is_on(fd, PROC) { fail fault(500, "/proc of the container is not the kernel's, so AppArmor cannot be used") }
+    must(try write_all(fd, "changeprofile ${name}"), "use the AppArmor profile ${name}")?
+    let _ = C.close(fd)
+}
+
+/// Loads the engine's own profile when it starts, unless there already is one to use. Returns why that failed.
+pub fn load_profile() -> str needs { C, std.sys.Fs } {
+    if !exists(LOADED) || confinement("") != "unconfined" { return "" }
+    // As in Docker: newer versions of AppArmor would read the rules for the network differently.
+    let abi = if exists("/etc/apparmor.d/abi/3.0") { "abi <abi/3.0>,\n" } else { "" }
+    let names = if exists("/etc/apparmor.d/tunables/global") { "#include <tunables/global>\n" } else { "@{PROC}=/proc/\n" }
+    let base = if exists("/etc/apparmor.d/abstractions/base") { "  #include <abstractions/base>\n" } else { "" }
+    let p = Pair { r: 0, w: 0 }
+    if (try C.pipe2(mut p, O_CLOEXEC)).is_err() { return "pipe" }
+    let pid = C.fork() ?? -1
+    if pid == 0 {
+        let _ = (try C.dup2(p.r, 0)).ok()
+        let env = own_env()
+        env.retain({ (e: str) -> bool => !e.starts_with("PATH=") })
+        env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+        C.exit_now(exec("/usr/bin/env", ["env", "apparmor_parser", "-Kr"], env))
+    }
+    let _ = C.close(p.r)
+    let _ = (try write_all(p.w, "${abi}${names}${RULES}${base}}\n")).ok()
+    let _ = C.close(p.w)
+    let code = finish(pid)
+    if code == 0 { "" } else { "AppArmor is active, but its profile for containers could not be loaded (apparmor_parser: exit ${code}). They run without one." }
+}

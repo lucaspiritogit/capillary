@@ -1,0 +1,175 @@
+/// `docker events`: a file with one line for everything that happens to containers, images, volumes and networks.
+/// The last full file is kept too, so there is always some history.
+namespace capillary
+
+const FULL: i64 = 1048576
+/// The last line of a full file: the events go on in a new one.
+const MOVED: str = "moved"
+
+@derive(std.Json) struct Actor { ID: str, Attributes: std.Map<str, str> }
+@derive(std.Json) struct Event { status: str, id: str, from: str, Type: str, Action: str, Actor: Actor, scope: str, time: i64, timeNano: i64 }
+
+fn events_path() -> str { "${ROOT}/events.log" }
+
+fn labels_of(s: Spec) -> std.Map<str, str> { std.json.decode<std.Map<str, str>>(s.labels) ?? Map.new<str, str>() }
+
+/// Records that something happened to an image, a volume or a network. The attributes should include a `name`
+/// if it has one besides its ID. An event that cannot be written is lost, but nothing else fails.
+pub fn emit(kind: str, action: str, id: str, about: Vec<(str, str)>) needs { C, std.sys.Fs } {
+    let all = Map.new<str, str>()
+    for a in about { all.insert(a.0.clone(), a.1.clone()) }
+    record("", kind, action, id, all)
+}
+
+pub fn emit_image(action: str, id: str, name: str) needs { C, std.sys.Fs } { emit("image", action, id, [("name", name.clone())]) }
+
+pub fn emit_container(s: Spec, action: str, about: Vec<(str, str)>) needs { C, std.sys.Fs } { about_container("", s, action, about) }
+
+/// The program can end before its start is recorded. Then the daemon does both, so this happens only once
+/// and always before the end.
+pub fn emit_start(s: Spec) needs { C, std.sys.Fs } { about_container("${cdir(s.id)}/unborn", s, "start", []) }
+
+fn about_container(claim: str, s: Spec, action: str, about: Vec<(str, str)>) needs { C, std.sys.Fs } {
+    // The steps of a build are containers too, but nobody needs to know.
+    if s.image_id.is_empty() { return }
+    let all = labels_of(s)
+    all.insert("image", s.image.clone())
+    all.insert("name", s.name.clone())
+    for a in about { all.insert(a.0.clone(), a.1.clone()) }
+    record(claim, "container", action, s.id, all)
+}
+
+/// Closing the result gives the lock back.
+fn lock_events() -> i32 needs { C } fails { std.os.Errno } {
+    let lock = C.open(z("${ROOT}/events.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384)?
+    let _ = C.flock(lock, 2)?
+    lock
+}
+
+/// With a `claim`, only whoever gets to delete that file records the event.
+fn record(claim: str, kind: str, action: str, id: str, about: std.Map<str, str>) needs { C, std.sys.Fs } {
+    let lock = lock_events() ?? -1
+    if lock < 0 { return }
+    defer { let _ = C.close(lock) }
+    if !claim.is_empty() && (try C.unlink(z(claim))).is_err() { return }
+    let now = now_ns()
+    let e = Event {
+        status: action.clone(), id: id.clone(), from: about.get("image") ?? "", Type: kind.clone(), Action: action.clone(),
+        Actor: Actor { ID: id.clone(), Attributes: about.clone() }, scope: "local", time: now / 1000000000, timeNano: now,
+    }
+    let path = events_path()
+    let fd = C.open(z(path), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384) ?? -1
+    let _ = (try write_all(fd, "${std.json.encode<Event>(e)}\n")).ok()
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.len.to_i64() > FULL {
+            let _ = (try std.sys.Fs.rename(path, "${path}.1")).ok()
+            let _ = C.close(C.open(z(path), O_WRONLY | O_CREAT | O_CLOEXEC, 384) ?? -1)
+            let _ = (try write_all(fd, "${MOVED}\n")).ok()
+        }
+    }
+    let _ = C.close(fd)
+}
+
+/// A time such as `1766500000` or `1766500000.123456789` in nanoseconds, or -1 if there is none.
+fn moment(text: str) -> i64 fails { Fault } {
+    if text.is_empty() { return -1 }
+    let f = text.split(".")
+    let part = if f.len() > 1 { sub("${f[1]}000000000", 0, 9) } else { "0" }
+    let s = std.num.parse_i64(f[0]) ?? -1
+    let ns = std.num.parse_i64(part) ?? -1
+    if f.len() > 2 || s < 0 || s > 9000000000 || ns < 0 { fail fault(400, "invalid time: ${text}. It must be in seconds since 1970") }
+    s * 1000000000 + ns
+}
+
+/// The filter `until`, in seconds since 1970: such a number, a date in UTC, or how long ago, such as `1h30m`.
+pub fn until_time(text: str) -> i64 needs { C } fails { Fault } {
+    if epoch(text) > 0 && (text.ends_with("Z") || text.len() == 19) { return epoch(text) }
+    let plain = std.num.parse_i64(text) ?? -1
+    if plain >= 0 { return plain }
+    let sum: i64 = 0
+    let n: i64 = -1
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_digit(b) && n < 100000000 { n = (if n < 0 { 0 } else { n * 10 }) + (b - 48).to_i64(); continue }
+        let unit: i64 = if b == 104 { 3600 } else if b == 109 { 60 } else if b == 115 { 1 } else { 0 }
+        if n < 0 || unit == 0 { fail fault(400, "invalid time in the filter until: ${text}. Use a time such as 24h, a date such as 2026-12-24T10:00:00Z, or seconds since 1970") }
+        sum = sum + n * unit
+        n = -1
+    }
+    if n >= 0 || text.is_empty() { fail fault(400, "invalid time in the filter until: ${text}") }
+    C.time(0) - sum
+}
+
+/// Several values of one filter mean any of them, except for labels, where all must match.
+fn matches(e: Event, want: Vec<(str, Vec<str>)>) -> bool {
+    let name = e.Actor.Attributes.get("name") ?? ""
+    for f in want {
+        let hit = f.0 == "label"
+        for v in f.1 {
+            if f.0 == "type" { if e.Type == v { hit = true }
+            } else if f.0 == "event" { if e.Action == v || e.Action.starts_with("${v}: ") { hit = true }
+            } else if f.0 == "label" { if !labelled(std.json.encode<std.Map<str, str>>(e.Actor.Attributes), v) { hit = false }
+            } else if f.0 == "scope" { if e.scope == v { hit = true }
+            } else if f.0 == "image" && e.Type == "container" { if refers(e.from, v) { hit = true }
+            } else if f.0 == e.Type { if name == v || e.Actor.ID == v || (f.0 != "volume" && !v.is_empty() && e.Actor.ID.starts_with(v)) || (f.0 == "image" && refers(name, v)) { hit = true } }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Sends events as they happen, and with `since` also those from before, until the time `until`.
+pub fn events(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
+    let want = filters(r)?
+    for f in want { if !" type event label scope container image volume network ".contains(" ${f.0} ") { fail fault(501, "capillary does not support the event filter ${f.0} yet") } }
+    let since = moment(param(r, "since"))?
+    let until = moment(param(r, "until"))?
+    let path = events_path()
+    let text = std.bytes.Bytes.new()
+    let lock = lock_events()?
+    let fd = C.open(z(path), O_RDONLY | O_CREAT | O_CLOEXEC, 384)?
+    if since < 0 { let _ = read_fd(fd) } else if (try C.open(z("${path}.1"), O_RDONLY | O_CLOEXEC, 0)) is .Ok(old) {
+        text = read_fd(old)
+        let _ = C.close(old)
+    }
+    let _ = C.close(lock)
+    begin_chunks(conn, "application/json")?
+    let ino = C.inotify_init(O_CLOEXEC)?
+    let _ = C.inotify_add(ino, z(path), 2)?
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        loop {
+            let n = C.read(fd, mut buf) ?? 0
+            if n <= 0 { break }
+            text.push_bytes(buf[0..n.to_u64()])
+        }
+        let at: u64 = 0
+        let next = false
+        let d = text.view_of()
+        loop {
+            let end = std.bytes.find_byte(d, at, d.len(), 10)
+            if end >= d.len() { break }
+            let line = std.text.from_utf8_lossy(d[at..end])
+            at = end + 1
+            // In the middle, it only separates the older file from this one.
+            if line == MOVED { next = at == d.len(); continue }
+            let .Ok(e) = (try std.json.decode<Event>(line)) else { continue }
+            if e.timeNano < since || !matches(e, want) { continue }
+            if until >= 0 && e.timeNano > until { break }
+            chunk(conn, "${line}\n")?
+        }
+        text.consume(at)
+        if next {
+            let _ = C.close(fd)
+            fd = C.open(z(path), O_RDONLY | O_CREAT | O_CLOEXEC, 384)?
+            let _ = C.inotify_add(ino, z(path), 2)?
+            continue
+        }
+        let left: i64 = if until < 0 { -1 } else { std.num.min<i64>((until - now_ns()) / 1000000 + 1, 2147483647) }
+        if until >= 0 && until <= now_ns() { break }
+        let set = PollSet { a: pollfd(ino), b: pollfd(conn), c: pollfd(-1) }
+        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
+        if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
+        if set.b.revents != 0 && (C.read(conn, mut buf) ?? 0) <= 0 { break }
+    }
+    end_chunks(conn)?
+}

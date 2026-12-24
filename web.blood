@@ -8,18 +8,33 @@ pub fn admit(conn: i32, r: Req, token: str) -> bool needs { C } fails { std.os.E
     let host = header(r.head, "host")
     let name = sub(host, 0, host.find(":") ?? host.len())
     if name != "127.0.0.1" && name != "localhost" {
-        send(conn, 403, "text/plain", "wrong host name\n")?
+        send_last(conn, 403, "text/plain", "wrong host name\n")?
+        return false
+    }
+    // Browsers say which page a call comes from. Nothing but the dashboard's own may make one.
+    let origin = header(r.head, "origin")
+    if !origin.is_empty() && origin != "http://${host}" {
+        send_last(conn, 403, "text/plain", "wrong origin\n")?
         return false
     }
     if r.method == "GET" && r.path == "/" {
-        write_all(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nContent-Length: ${PAGE.len()}\r\n\r\n${PAGE}")?
+        write_all(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nContent-Length: ${PAGE.len()}\r\n\r\n${PAGE}")?
         return false
     }
-    if token.is_empty() || header(r.head, "x-capillary-token") != token {
-        send(conn, 401, "application/json", "{\"message\":\"missing or wrong dashboard token\"}")?
+    if !knows(r.head, token) {
+        send_last(conn, 401, "application/json", "{\"message\":\"missing or wrong dashboard token\"}")?
         return false
     }
     true
+}
+
+pub fn knows(head: str, token: str) -> bool { !token.is_empty() && same(header(head, "x-capillary-token"), token) }
+
+/// Compares every byte, so that the time it takes says nothing about the token.
+fn same(a: str, b: str) -> bool {
+    let off: u8 = if a.len() == b.len() { 0 } else { 1 }
+    for i in 0..std.num.min<u64>(a.len(), b.len()) { off = off | (a.byte(i) ^ b.byte(i)) }
+    off == 0
 }
 
 /// The token is kept between restarts, so a saved link stays valid. Only root can read it.
@@ -36,42 +51,22 @@ pub fn token() -> str needs { C, std.sys.Fs } fails { Fault } {
 
 /// Memory and CPU time of every running container, and memory of the engine itself.
 pub fn stats(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
-    let mine = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
-    let ids: Vec<str> = []
-    let spaces: Vec<str> = []
-    let mem: Vec<u64> = []
-    let cpu: Vec<u64> = []
-    for s in all_specs() {
-        let pid = pid_of(s.id)
-        if pid <= 0 { continue }
-        let ns = std.sys.Fs.read_link("/proc/${pid}/ns/pid") ?? ""
-        if ns.is_empty() || ns == mine { continue }
-        ids.push(s.id.clone())
-        spaces.push(ns)
-        mem.push(0)
-        cpu.push(0)
-    }
-    let engine: u64 = 0
-    let entries = (try std.sys.Fs.list("/proc")).ok() ?? []
-    for e in entries {
-        if !std.text.is_ascii_digit(e.name.byte(0)) { continue }
-        let ns = std.sys.Fs.read_link("/proc/${e.name}/ns/pid") ?? ""
-        if ns.is_empty() { continue }
-        if ns == mine {
-            if (slurp("/proc/${e.name}/comm") ?? "").trim() == "capillary" { engine = engine + resident(e.name) }
-            continue
-        }
-        for i in 0..ids.len() {
-            if spaces[i] == ns {
-                mem[i] = mem[i] + resident(e.name)
-                cpu[i] = cpu[i] + ticks(e.name)
-            }
-        }
-    }
     let out: Vec<str> = []
-    for i in 0..ids.len() { out.push("${q(ids[i])}:{\"mem\":${mem[i]},\"cpu\":${cpu[i]}}") }
+    // CPU time is in hundredths of a second.
+    for s in all_specs() { if pid_of(s.id) > 0 { let u = use_of(s.id); out.push("${q(s.id)}:{\"mem\":${u.mem},\"cpu\":${u.cpu / 10000}}") } }
     let up = (slurp("/proc/uptime") ?? "0").split(" ")[0].replace(".", "")
-    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine},\"list\":{${std.text.join(out, ",")}}}")?
+    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine_memory()},\"list\":{${std.text.join(out, ",")}}}")?
+}
+
+/// The memory of the engine itself.
+fn engine_memory() -> u64 needs { C, std.sys.Fs } {
+    let mine = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
+    let sum: u64 = 0
+    for e in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+        if !std.text.is_ascii_digit(e.name.byte(0)) || (slurp("/proc/${e.name}/comm") ?? "").trim() != "capillary" { continue }
+        if (std.sys.Fs.read_link("/proc/${e.name}/ns/pid") ?? "") == mine { sum = sum + resident(e.name) }
+    }
+    sum
 }
 
 /// A process's share of memory in bytes, with shared pages divided between their users.

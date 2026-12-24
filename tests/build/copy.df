@@ -1,0 +1,18 @@
+FROM BASE
+COPY --exclude=*.md src /e1/
+COPY --exclude=**/*.md --exclude=logs src /e2/
+COPY --exclude=sub/c.txt src/ /e3/
+COPY --exclude=*.md root.* /e4/
+COPY --exclude=sub src /e5/
+COPY --parents src/a.txt src/sub/deep/d.md /p1/
+COPY --parents src/sub /p2/
+COPY --parents src/./sub/deep /p3/
+COPY --parents --exclude=**/deep src/sub /p4/
+COPY --parents src/*/c.txt /p5/
+COPY src/link /link
+COPY --chmod=640 src/sub /m/
+COPY --chown=5:6 --chmod=711 src/a.txt /q/r/s/
+COPY --chown=5:6 src/a.txt /q2/r/f
+COPY --chown=5:6 --chmod=711 src/sub /q3/r
+COPY --chown=5:6 src/sub /etc/apk/more/
+COPY --parents --chown=5:6 src/sub/c.txt /q4/r/

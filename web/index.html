@@ -111,7 +111,7 @@ body:has(.panel:not([hidden])) main{padding-right:max(var(--s5),var(--panel) + v
 .head{display:flex;align-items:center;justify-content:space-between;gap:var(--s3) var(--s5);flex-wrap:wrap;min-height:44px;margin-bottom:var(--s4)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r2);box-shadow:var(--e1);overflow:hidden}
 .stale .card:not(#off){filter:grayscale(1)}
-#pf{display:flex;gap:var(--s2);flex:0 1 380px}
+form.new{display:flex;gap:var(--s2);flex:0 1 380px}
 
 /* Summary tiles and history lines */
 .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--s3);margin:0 0 var(--s2)}
@@ -132,7 +132,7 @@ td .spark{height:26px;stroke-width:1.5}
 #tip{position:fixed;z-index:4;padding:var(--s1) var(--s2);transform:translate(-50%,-100%);pointer-events:none;white-space:nowrap;font-size:var(--t1);color:var(--dim);background:var(--card);border:1px solid var(--edge);border-radius:var(--r1);box-shadow:var(--e2)}
 #tip b{color:var(--ink);margin-right:6px}
 
-#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote{margin-top:var(--s2)}
+#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote,#nnote{margin-top:var(--s2)}
 
 /* Search and filters */
 .tools{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s2) var(--s3);margin-bottom:var(--s3)}
@@ -150,10 +150,10 @@ th{height:38px;padding:0 var(--s4);text-align:left;font-size:var(--t1);font-weig
 td{height:52px;padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover,tr.open{background:var(--hover)}
-tbody tr{cursor:pointer}
+tbody tr{cursor:pointer}:is(#vt,#nt) tbody tr{cursor:default}
 tr.open{box-shadow:inset 3px 0 var(--accent-ink)}
-#ct td{height:60px}
-#ct td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
+:is(#ct,#vt,#nt) td{height:60px}
+:is(#ct,#vt,#nt) td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
 .sort{gap:var(--s1);height:28px;margin:0 -7px;padding:0 6px;font-size:inherit;color:inherit;background:none;border-color:transparent}
 .sort:hover{color:var(--ink);background:var(--tint)}
 .sort svg{width:12px;height:12px;opacity:0}
@@ -162,19 +162,31 @@ tr.open{box-shadow:inset 3px 0 var(--accent-ink)}
 th small{float:right;line-height:28px;font-size:11px;font-weight:400;font-variant-numeric:tabular-nums}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 .name{font-weight:600}.name a{color:inherit;text-decoration:none}.name a:hover{text-decoration:underline}
-.ports{padding-right:0;white-space:normal}.ports a,dd a{margin-right:var(--s3);white-space:nowrap}
-td code+.icon{width:28px;height:28px;margin-left:2px;vertical-align:middle}
+.ports{padding-right:0;white-space:normal}.ports a,.ports span:not(.dim),dd a,dd a~span{display:inline-block;margin-right:var(--s3);white-space:nowrap}
+dd a,dd a~span{white-space:normal!important}
+td code+.icon,td .icon:has(+code){width:28px;height:28px;margin-left:2px;vertical-align:middle}
+td .icon:has(+code){margin:0 2px 0 -8px}td .icon+code{vertical-align:middle}
 .uses a{margin-right:var(--s2);color:inherit}
+/* Compose projects: a heading row, and its containers a step to the right. */
+#ct tr.group td{height:56px;background:var(--bg)}
+tr.group:not(:has(button)){cursor:default}
+#ct tr.group:not(:has(button)) td{height:36px;font-size:var(--t1);font-weight:550;color:var(--dim)}
+tr.in td:first-child{padding-left:38px}
+.fold{gap:6px;max-width:100%;height:22px;margin-left:-6px;padding:0 6px 0 2px;font-weight:650;background:none;border-color:transparent}
+.fold:hover{background:var(--tint)}
+.fold span{overflow:hidden;text-overflow:ellipsis}
+.fold svg{transition:transform .12s}.fold[aria-expanded=false] svg{transform:rotate(-90deg)}
+tr.group .name small{padding-left:20px}
 .acts{padding-left:0;text-align:right;overflow:visible}
 .acts button{vertical-align:middle;margin-left:2px}
 .acts .icon:hover{background:var(--tint)}.acts .danger:hover,.acts .danger.armed{background:var(--bad-bg)}
 
 /* Status badge */
 .badge{display:inline-flex;align-items:center;vertical-align:middle;gap:6px;margin-right:var(--s2);padding:0 9px 0 var(--s2);border-radius:var(--round);background:var(--tint);color:var(--dim);font-size:var(--t1);font-weight:600;line-height:22px}
-.badge+span{vertical-align:middle}
+.badge+span{vertical-align:middle}td .badge{margin:0}
 .badge[data-s=on]{color:var(--good);background:var(--good-bg)}.badge[data-s=on] i{background:currentColor}
 .badge[data-s=bad]{color:var(--bad);background:var(--bad-bg)}
-.badge[data-s=busy]{color:var(--warn);background:var(--warn-bg)}
+.badge[data-s=warn],.badge[data-s=busy]{color:var(--warn);background:var(--warn-bg)}
 .badge[data-s=busy] i,.spin{border:2px solid;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
 
 /* Empty states and skeletons */
@@ -210,7 +222,10 @@ dt{padding-right:var(--s4);color:var(--dim)}
 dd{display:flex;align-items:flex-start;gap:var(--s2);min-height:33px;white-space:pre-wrap}
 dd .icon{width:24px;height:24px;margin:-2px 0}
 .code{font:13px/1.6 var(--mono);max-height:160px;overflow:auto}
+#nets,#mounts,#health{grid-template-columns:fit-content(45%) minmax(0,1fr)}#nets dt,#mounts dt,#health dt{min-width:110px}
 .pairs{grid-template-columns:minmax(0,2fr) minmax(0,3fr);font:13px/1.6 var(--mono)}
+.info dd small{color:var(--dim)}
+.info dd pre{margin:var(--s1) 0 0;padding:var(--s2) var(--s3);max-height:110px;border-radius:var(--r1);background:var(--sunk);white-space:pre-wrap}
 .sub{display:flex;align-items:center;justify-content:space-between;min-height:32px;margin:var(--s5) 0 var(--s1)}
 
 /* Logs */
@@ -224,6 +239,7 @@ dd .icon{width:24px;height:24px;margin:-2px 0}
 .box{position:relative;flex:1;min-height:0;background:var(--log);color:var(--log-ink)}
 #lp{position:absolute;inset:0;padding:var(--s3) 0;overflow:auto;font:13px/20px var(--mono)}
 #lp div{min-height:20px;padding:0 var(--s4) 0 13px;border-left:3px solid transparent;white-space:pre-wrap;overflow-wrap:anywhere}
+#lp.times div::before{content:attr(data-t);margin-right:var(--s3);color:#b5a9ac}
 #lp.long div{width:max-content;min-width:100%;white-space:pre}
 #lp .err,#lk i{border-left:3px solid #ff7b86}
 #lp .err{background:#ff7b8614}
@@ -240,7 +256,7 @@ dd .icon{width:24px;height:24px;margin:-2px 0}
 /* Dialog */
 dialog{width:min(520px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:hidden;padding:0;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:var(--r3);box-shadow:var(--e2)}
 dialog::backdrop{background:#1208088c}
-dialog[open],#rf{display:flex;flex-direction:column;min-height:0}
+dialog[open],dialog form{display:flex;flex-direction:column;min-height:0}
 #rd{width:min(720px,calc(100vw - 32px))}
 dialog .top{padding:var(--s4) var(--s4) 0 var(--s5)}
 .body{display:grid;grid-template-columns:1fr 1fr;gap:var(--s4);padding:var(--s4) var(--s5) var(--s5);overflow:auto}
@@ -261,22 +277,22 @@ dialog .top{padding:var(--s4) var(--s4) 0 var(--s5)}
 .row{display:grid;gap:var(--s1) var(--s2);align-items:center;margin-bottom:var(--s2)}
 .row>.line{grid-column:1/-1}
 .cols{margin:0;font-size:var(--t1);color:var(--dim)}
-#g-ports .row{grid-template-columns:1.2fr 1fr 1fr 32px}
+#g-ports .row{grid-template-columns:1.2fr 1fr 1fr 80px 32px}
 #g-env .row{grid-template-columns:2fr 3fr 32px}
 #g-vols .row{grid-template-columns:1fr 1fr 96px 32px}
 .row .check{white-space:nowrap}
-.field+.check{padding-top:25px}
 fieldset:disabled .row{opacity:.5}
 .line{display:flex;align-items:center;flex-wrap:wrap;gap:0 var(--s2);min-width:0}
 .line:not(:has(button:not([hidden]))):has(.why:empty){display:none}
 .why{min-width:0;font-size:var(--t1);color:var(--dim);overflow-wrap:anywhere}
 .why[data-s=bad]{color:var(--bad)!important}.why[data-s=warn]{color:var(--warn)!important}
 .fix{height:24px;padding:0 var(--s2);font-size:var(--t1)}
-.two{display:grid;grid-template-columns:1fr 84px;gap:var(--s2)}
+.two{display:grid;grid-template-columns:1fr 84px;gap:var(--s2)}.two.one{grid-template-columns:1fr}
 summary{width:max-content;padding:var(--s1) 0;font-weight:550;cursor:pointer}
 details>.body{padding:var(--s3) 0 0;overflow:visible}
 #rl{margin:0;padding:var(--s3);border-radius:var(--r1);background:var(--sunk);white-space:pre-wrap;overflow-wrap:anywhere}
-#cl{margin:0;padding-left:var(--s5);max-height:200px;overflow:auto}
+#cl{margin:0;padding-left:var(--s5);max-height:200px;overflow:auto;overflow-wrap:anywhere}
+#cl:has(input){padding:var(--s1);list-style:none}#cl .check{padding:2px 0}#cl .check span{min-width:0}
 
 /* Shortcuts */
 kbd{display:inline-block;min-width:26px;padding:1px 7px;font:var(--t1)/1.6 var(--mono);text-align:center;color:var(--ink);background:var(--sunk);border:1px solid var(--field);border-radius:4px}
@@ -309,25 +325,33 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 @keyframes rise{from{opacity:0;transform:translateY(8px)}}
 /* Tables lose their least important columns first. All of it is in the details as well. */
 @container (min-width:870px) and (max-width:1140px){#ct :is(col,th,td):nth-child(6),#it :is(col,th,td):nth-child(3){display:none}}
+@container (min-width:870px) and (max-width:1060px){#vt :is(col,th,td):nth-child(3),#nt :is(col,th,td):nth-child(4){display:none}}
 @container (min-width:870px) and (max-width:1000px){#ct :is(col,th,td):nth-child(3),#it :is(col,th,td):nth-child(4){display:none}}
 /* With little room, every row is a card with all of its values, and the headings become a list of sort buttons. */
 @container (max-width:869px){
   table,thead,tbody{display:block}
   colgroup{display:none}
   thead tr{display:flex;flex-wrap:wrap;gap:0 var(--s2);padding:var(--s1) var(--s4);border-bottom:1px solid var(--line)}
-  #ct thead th,#it thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
-  #ct thead th:not([data-sort]),#it thead th:not([data-sort]){display:none}
+  :is(#ct,#it,#vt,#nt) thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
+  :is(#ct,#it,#vt,#nt) thead th:not([data-sort]){display:none}
   .sort{height:32px;margin:0 0 0 -6px}
   tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2) var(--s4);padding:var(--s3) var(--s4);border-bottom:1px solid var(--line)}
   tbody tr:last-child{border-bottom:0}
-  #ct tbody td,#it tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
+  :is(#ct,#it,#vt,#nt) tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
   td[data-label]::before{content:attr(data-label);display:block;font-size:var(--t1);color:var(--dim)}
   tbody .name{grid-column:span 2}
   td[data-label=Tag] code{display:block;overflow:hidden;text-overflow:ellipsis}
   tbody .name a{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t3)}
   .num{text-align:left}
-  #ct tbody .acts,#it tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
+  :is(#ct,#it,#vt,#nt) tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
   .acts button{flex:none;min-width:40px;height:40px}
+  tr.in{padding-left:30px;box-shadow:inset 14px 0 var(--bg)}
+  tr.in.open{box-shadow:inset 14px 0 var(--bg),inset 17px 0 var(--accent-ink)}
+  tr.in td:first-child{padding-left:0!important}
+  tr.group{background:var(--bg)}tr.group .meter{display:block}
+  tbody td:empty{display:none!important}
+  td[data-label=Path]{grid-column:span 2;white-space:normal!important;overflow-wrap:anywhere}
+  .acts>span{margin-right:8px}
 }
 @container (min-width:560px) and (max-width:869px){tbody tr{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @container (max-width:780px){.tiles{grid-template-columns:1fr 1fr}}
@@ -335,6 +359,12 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   .tiles .card{grid-template-columns:1fr;padding:var(--s3)}
   .tiles .spark{height:28px;margin:var(--s1) 0}
 }
+@media (max-width:1100px){
+  #conn span,#new span{position:absolute;width:1px;overflow:hidden;clip-path:inset(50%)}
+  #new{width:36px;padding:0}
+}
+@media (max-width:900px){nav .count{display:none}}
+@media (min-width:441px) and (max-width:820px){nav .count{display:block}}
 @media (max-width:820px){
   html{scroll-padding-top:112px}
   .wrap{padding:0 var(--s4)}
@@ -355,17 +385,17 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   .pull>div,#banner{flex-wrap:wrap;justify-content:flex-end}
   .pull p,#banner p{flex:1 1 calc(100% - 40px)}
   dialog .top,.foot{padding-left:var(--s4);padding-right:var(--s4)}
-  #conn span,#new span{position:absolute;width:1px;overflow:hidden;clip-path:inset(50%)}
-  #new{width:36px;padding:0}
   .body>.half{grid-column:1/-1}
-  #g-ports .row,#g-vols .row{grid-template-columns:1fr 1fr 32px}
+  #g-ports .row{grid-template-columns:1fr 1fr 80px 32px}#g-vols .row{grid-template-columns:1fr 1fr 32px}
   #g-ports .row>:first-child,#g-vols .row>input{grid-column:1/-1}
   #g-vols .check{grid-column:span 2}
   .cols{display:none!important}
   #lt .gap{margin-left:0}
-  #pf,.find{flex-basis:100%}
+  form.new,.find{flex-basis:100%}
+  nav{justify-content:space-between;gap:var(--s2)}nav a{gap:var(--s1)}
 }
-@media (max-width:350px){.brand{font-size:0}}
+@media (max-width:440px){nav .count{display:none}}
+@media (max-width:350px){nav{font-size:13px}.brand{font-size:0}}
 @media (prefers-reduced-motion:reduce){*{animation-duration:0s!important;transition:none!important}}
 </style>
 
@@ -374,6 +404,8 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
 <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+<symbol id="pause" viewBox="0 0 24 24"><path d="M8.5 5v14M15.5 5v14"/></symbol>
+<symbol id="fold" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
 <symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
 <symbol id="restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8L20 8.5M20 3.5v5h-5"/></symbol>
 <symbol id="trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
@@ -396,6 +428,8 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <nav aria-label="Views">
 <a href="#containers">Containers <span class="count" id="n-containers"></span></a>
 <a href="#images">Images <span class="count" id="n-images"></span><i class="spin" id="n-pull" role="img" aria-label="Downloading" title="Downloading" hidden></i></a>
+<a href="#volumes">Volumes <span class="count" id="n-volumes"></span></a>
+<a href="#networks">Networks <span class="count" id="n-networks"></span></a>
 </nav>
 <div id="conn"><i></i><span>Connecting…</span></div>
 <fieldset id="theme" class="seg"><legend class="sr">Theme</legend>
@@ -420,14 +454,14 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 </div>
 <p class="note">Lines go back 2 minutes at most, and only to when this page was opened. A gap means that nothing was measured.</p>
 <div class="tools" id="tools" hidden>
-<div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="q" placeholder="Search name, image or port" aria-label="Search containers by name, image or port" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="q" placeholder="Search name, project, image or port" aria-label="Search containers by name, Compose project, image or port" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
 <fieldset class="seg"><legend class="sr">Show</legend>
 <label><input class="sr" type="radio" name="only" value="all" checked>All <b id="c-all"></b></label>
 <label><input class="sr" type="radio" name="only" value="running">Running <b id="c-running"></b></label>
 <label><input class="sr" type="radio" name="only" value="stopped">Stopped <b id="c-stopped"></b></label>
 </fieldset><p id="held" hidden>Order is on hold while you use a row</p></div>
 <div class="card"><table id="ct" aria-labelledby="hc" aria-busy="true">
-<colgroup><col><col style="width:152px"><col style="width:124px"><col style="width:184px"><col style="width:184px"><col style="width:148px"><col style="width:170px"></colgroup>
+<colgroup><col><col style="width:162px"><col style="width:134px"><col style="width:184px"><col style="width:184px"><col style="width:148px"><col style="width:170px"></colgroup>
 <thead><tr><th data-sort="name">Name<th data-sort="status">Status<th>Ports<th data-sort="cpu">CPU<th data-sort="mem">Memory<th data-sort="created">Created<th><span class="sr">Actions</span></thead><tbody></tbody></table>
 <div class="empty" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>No containers yet</h2><p>Run an image and its container shows up here.</p><button id="new2">Run a container</button></div>
 <div class="empty" id="none" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button id="clear">Clear search and filter</button></div></div>
@@ -435,7 +469,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 
 <section id="v-images" aria-labelledby="hi" hidden>
 <div class="head"><h1 id="hi" tabindex="-1">Images</h1>
-<form id="pf"><input id="pi" placeholder="nginx:alpine" aria-label="Image to pull" autocomplete="off" autocapitalize="none" spellcheck="false" required><button>Pull</button></form></div>
+<form id="pf" class="new"><input id="pi" placeholder="nginx:alpine" aria-label="Image to pull" autocomplete="off" autocapitalize="none" spellcheck="false" required><button>Pull</button></form></div>
 <div id="pulls" role="region" aria-label="Downloads"></div>
 <div class="tools" id="itools" hidden>
 <div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="iq" placeholder="Search name, tag or ID" aria-label="Search images by name, tag or ID" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
@@ -448,6 +482,32 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <p class="note" id="inote" hidden>Pulled layers count with their compressed download size, so they take more room on disk.<span> The total is approximate, because layers that images share are counted once for each image.</span></p>
 </section>
 
+<section id="v-volumes" aria-labelledby="hv" hidden>
+<div class="head"><h1 id="hv" tabindex="-1">Volumes</h1>
+<form id="vf" class="new"><input id="vi" placeholder="my-data" aria-label="Name of a new volume" autocomplete="off" autocapitalize="none" spellcheck="false" required><button>Create</button></form></div>
+<div class="tools" id="vtools" hidden>
+<div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="vq" placeholder="Search name or project" aria-label="Search volumes by name or Compose project" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<button class="small" id="vu"></button><p id="vheld" hidden>Order is on hold while you use a row</p></div>
+<div class="card"><table id="vt" aria-labelledby="hv" aria-busy="true">
+<colgroup><col><col style="width:250px"><col style="width:400px"><col style="width:148px"><col style="width:80px"></colgroup>
+<thead><tr><th data-sort="name">Name<th data-sort="used">Used by<th>Path<th data-sort="created">Created<th><span class="sr">Actions</span></thead><tbody></tbody></table>
+<div class="empty" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>No volumes yet</h2><p>A volume keeps its data when a container is removed. Create one here, or name one when you run a container.</p></div>
+<div class="empty" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button>Clear search</button></div></div>
+</section>
+
+<section id="v-networks" aria-labelledby="hw" hidden>
+<div class="head"><h1 id="hw" tabindex="-1">Networks</h1><button id="nc"><svg aria-hidden="true"><use href="#plus"/></svg>Create a network</button></div>
+<div class="tools" id="ntools" hidden>
+<div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="nq" placeholder="Search name, project or address" aria-label="Search networks by name, Compose project or address" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<button class="small" id="nu"></button><p id="nheld" hidden>Order is on hold while you use a row</p></div>
+<div class="card"><table id="nt" aria-labelledby="hw" aria-busy="true">
+<colgroup><col><col style="width:290px"><col style="width:220px"><col style="width:148px"><col style="width:110px"></colgroup>
+<thead><tr><th data-sort="name">Name<th data-sort="used">Used by<th>Addresses<th data-sort="created">Created<th><span class="sr">Actions</span></thead><tbody></tbody></table>
+<div class="empty" hidden></div>
+<div class="empty" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button>Clear search</button></div></div>
+<p class="note" id="nnote">Containers on a network that you create reach each other by name. On <b>bridge</b> they only do by address.</p>
+</section>
+
 <div class="card empty" id="off" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>Not connected</h2><p>Your containers and images appear here once this page reaches Capillary.</p></div>
 </main>
 
@@ -456,6 +516,9 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <div class="bar" id="pt"><div role="tablist" aria-label="Details"><button role="tab" id="t-info" aria-controls="p-info">Overview</button><button role="tab" id="t-logs" aria-controls="p-logs">Logs</button></div><div class="does" id="pa"></div></div>
 <div class="empty" id="px" hidden><h2>No such container</h2><p>It may have been removed.</p></div>
 <div class="info" role="tabpanel" id="p-info" aria-labelledby="t-info" tabindex="0"><div class="charts"></div><div id="pd"><dl id="facts"></dl>
+<div class="sub"><h3>Networks</h3></div><dl id="nets"></dl>
+<div class="sub"><h3>Mounts</h3></div><dl id="mounts"></dl>
+<div id="ph"><div class="sub"><h3>Health check</h3></div><dl id="health"></dl></div>
 <div class="sub"><h3>Environment</h3><button class="small" id="rv"></button></div><dl class="pairs" id="env"></dl>
 <div class="sub"><h3>Labels</h3></div><dl class="pairs" id="labels"></dl></div></div>
 <div role="tabpanel" id="p-logs" aria-labelledby="t-logs">
@@ -476,9 +539,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 
 <dialog id="rd" aria-labelledby="hr"><form id="rf" novalidate>
 <div class="top"><h2 id="hr">Run a container</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
-<div class="body" id="rb"><datalist id="known"></datalist><datalist id="ips"><option value="127.0.0.1">This computer only</option><option value="0.0.0.0">Every address</option></datalist>
-<div class="field" id="g-net"><fieldset class="seg"><legend class="sr">Network</legend>
-<label><input class="sr" type="radio" name="net" value="bridge" checked>Bridge</label><label><input class="sr" type="radio" name="net" value="host">Host</label><label><input class="sr" type="radio" name="net" value="none">None</label></fieldset><small id="nw"></small></div>
+<div class="body" id="rb"><datalist id="known"></datalist><datalist id="vols"></datalist><datalist id="ips"><option value="127.0.0.1">This computer only</option><option value="0.0.0.0">Every address</option></datalist>
 <fieldset id="g-ports"><legend class="sr">Ports</legend></fieldset><fieldset id="g-env"><legend class="sr">Environment</legend></fieldset><fieldset id="g-vols"><legend class="sr">Volumes</legend></fieldset>
 <label class="check half" id="g-rm"><input type="checkbox" id="r-rm"><span>Remove it when it exits <small>with its log</small></span></label>
 <details><summary>More options<span class="dim" id="mn"></span></summary><div class="body" id="rm">
@@ -489,9 +550,22 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <div class="foot"><p class="error" id="rw" role="alert"></p><button type="button" class="quiet" id="rz">Clear</button><button type="button" class="quiet shut">Cancel</button><button class="primary" id="rg"><span>Run</span></button></div>
 </form></dialog>
 
-<dialog id="cd" aria-labelledby="hu"><div class="top"><h2 id="hu">Clean up untagged images?</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
-<div class="body"><p id="cm"></p><ul id="cl"></ul><p class="dim">Builds that reuse their steps have to run those steps again.</p></div>
-<div class="foot"><p class="error" id="cw" role="alert"></p><button class="quiet shut" autofocus>Cancel</button><button class="primary" id="cg">Remove</button></div></dialog>
+<dialog id="cd" aria-labelledby="hu"><div class="top"><h2 id="hu"></h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="body"><p id="cm"></p><ul id="cl"></ul><label class="check" id="ck"><input type="checkbox"><span></span></label><p id="cn"></p></div>
+<div class="foot"><p class="error" id="cw" role="alert"></p><button class="quiet shut" autofocus>Cancel</button><button class="primary" id="cg"><span></span></button></div></dialog>
+
+<dialog id="nd" aria-labelledby="hn"><form id="nf" novalidate><div class="top"><h2 id="hn">Create a network</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="body"><div class="field"><label for="nn">Name</label><input id="nn" placeholder="backend" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label for="ns">Subnet <small>optional</small></label><input id="ns" placeholder="picked for you, such as 10.214.5.0/24" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<label class="check"><input type="checkbox" id="n6"><span>IPv6 as well <small>with addresses of its own</small></span></label>
+<label class="check"><input type="checkbox" id="no"><span>Internal <small>no way out to the internet, and no published ports</small></span></label></div>
+<div class="foot"><p class="error" id="ne" role="alert"></p><button type="button" class="quiet shut">Cancel</button><button class="primary" id="ng">Create</button></div></form></dialog>
+
+<dialog id="ld" aria-labelledby="hl"><form id="lf" novalidate><div class="top"><h2 id="hl"></h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+<div class="body"><div class="field"><label for="lu">User name</label><input id="lu" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label for="lw">Password or access token</label><input id="lw" type="password" autocomplete="off"></div>
+<p class="dim" id="lh"></p></div>
+<div class="foot"><p class="error" id="lx" role="alert"></p><button type="button" class="quiet shut">Cancel</button><button class="primary" id="lg">Sign in</button></div></form></dialog>
 
 <dialog id="kd" aria-labelledby="hk2"><div class="top"><h2 id="hk2">Keyboard shortcuts</h2><button type="button" class="icon shut" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
 <div class="body"><dl id="keys">
@@ -512,17 +586,30 @@ function take_token(){
   if(!location.hash.startsWith('#token='))return false;
   const t=location.hash.slice(7);if(t)sessionStorage.setItem('token',token=t);
   history.replaceState(null,'','/');return true}
+// The views, with the heading and the table of each.
+const VIEWS={containers:['hc','ct'],images:['hi','it'],volumes:['hv','vt'],networks:['hw','nt']};
+let view='containers';
 function route(){
-  const[at,id,t]=location.hash.slice(1).split('/'),v=at=='images'?at:'containers';let ref='';
-  if(v==at&&v=='images'&&id&&!off)try{ref=decodeURIComponent(id)}catch{}
+  const[at,id,t]=location.hash.slice(1).split('/'),v=VIEWS[at]?at:'containers';let ref='';
+  if(v!='containers'&&id&&!off)try{ref=decodeURIComponent(id)}catch{}
   if(v!='images')for(const p of pulls.values())if(p.end=='good')forget(p);
-  for(const n of['containers','images']){
+  view=v;
+  for(const n in VIEWS){
     $('v-'+n).hidden=n!=v||off;
     const a=$('n-'+n).parentNode;n==v?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current')}
-  document.title=(v=='images'?'Images':'Containers')+' · Capillary';
+  document.title=v[0].toUpperCase()+v.slice(1)+' · Capillary';
   // The one that closes goes first, so that the focus ends up in the one that opens.
-  if(!ref)picture('');
-  panel(v=='containers'&&!off&&/^[0-9a-f]+$/.test(id)?id:'',t);if(ref)picture(ref)}
+  const image=v=='images'?ref:'';if(!image)picture('');
+  panel(v=='containers'&&!off&&/^[0-9a-f]+$/.test(id)?id:'',t);if(image)picture(image);
+  aim(image?'':ref&&VIEWS[v][1],ref)}
+// Volumes and networks have no panel. A link to one, such as #volumes/data, marks its row and goes there.
+let aimed={table:'',key:'',seen:true};
+function aim(table,key){
+  if(table==aimed.table&&key==aimed.key)return;
+  aimed={table,key,seen:!table};if(table)$(lists[table].q).value='';if(containers)paint()}
+function arrive(){
+  const row=!aimed.seen&&rows[aimed.table].get(aimed.key);if(!row)return;
+  aimed.seen=true;row.tr.scrollIntoView({block:'center'});row.tr.querySelector('[tabindex]').focus({preventScroll:true})}
 addEventListener('hashchange',()=>{const t=take_token();route();if(t)refresh()});
 
 for(const r of document.getElementsByName('theme')){
@@ -544,7 +631,7 @@ function tell(text){
 function toast(kind,text){
   const words=el('div','',text),more=el('small'),x=el('button','icon',icon('close')),t=el('div','toast');let timer;
   x.setAttribute('aria-label','Dismiss');
-  x.onclick=()=>{const had=t.contains(document.activeElement);t.remove();if(had)($('toasts').querySelector('button')||(shown?$('pn'):pic?$('in'):$(location.hash.startsWith('#images')?'hi':'hc'))).focus()};
+  x.onclick=()=>{const had=t.contains(document.activeElement);t.remove();if(had)($('toasts').querySelector('button')||(shown?$('pn'):pic?$('in'):$(VIEWS[view][0]))).focus()};
   const me={
     more(s){more.textContent=s},
     set(k,s){
@@ -562,11 +649,11 @@ document.querySelector('main').addEventListener('focusin',e=>{
   const t=$('toasts').getBoundingClientRect(),r=e.target.getBoundingClientRect();
   if(t.height&&r.bottom>t.top&&r.top<t.bottom&&r.right>t.left&&r.left<t.right)scrollBy(0,r.bottom-t.top+12)});
 
-async function call(method,path,body,signal){
+async function call(method,path,body,signal,more){
   let r;
-  try{r=await fetch(path,{method,signal,headers:{'X-Capillary-Token':token,...(body?{'Content-Type':'application/json'}:{})},body:body&&JSON.stringify(body)})}
+  try{r=await fetch(path,{method,signal,headers:{'X-Capillary-Token':token,...(body?{'Content-Type':'application/json'}:{}),...more},body:body&&JSON.stringify(body)})}
   catch(e){if(e.name=='AbortError')throw e;throw Error('Capillary is not answering. Is it still running?')}
-  if(!r.ok){let m='Request failed';try{m=(await r.json()).message}catch{}const e=Error(m);e.status=r.status;throw e}
+  if(!r.ok&&r.status!=304){let m='Request failed';try{m=(await r.json()).message}catch{}const e=Error(m);e.status=r.status;throw e}
   return r}
 const get=async p=>(await call('GET',p,null,AbortSignal.timeout(15000))).json();
 function size(n){if(n<1e3)return n+' B';for(const u of['KB','MB','GB']){n/=1e3;if(n<1e3||u=='GB')return(n<10?n.toFixed(1):Math.round(n))+' '+u}}
@@ -584,7 +671,7 @@ function words(s){
   if(w!=null)out.push(w);return q?null:out}
 
 // Rows stay in the page and are updated in place. make(item) returns {tr, paint(item)}.
-const rows={ct:new Map,it:new Map};
+const rows={ct:new Map,it:new Map,vt:new Map,nt:new Map};
 function sync(id,items,key,make){
   const table=$(id),body=table.tBodies[0],have=rows[id],keys=new Set(items.map(key)),focus=document.activeElement;
   for(const b of body.querySelectorAll('.loading'))b.remove();
@@ -602,6 +689,16 @@ function sync(id,items,key,make){
   else if(focus!=document.activeElement&&body.contains(focus))focus.focus({preventScroll:true})}
 for(const id in rows)for(let n=0;n<3;n++){const tr=$(id).tBodies[0].insertRow();tr.className='loading';for(const _ of $(id).rows[0].cells)tr.insertCell().append(el('i','bone'))}
 
+// A paused container and one that waits for its restart have not ended.
+const alive=c=>/running|paused|restarting/.test(c.State);
+const failed=c=>/^Exited \((?!0\)|137\)|143\))/.test(c.Status);
+// 137 and 143 are how a program ends when it is told to stop.
+const health=c=>/\((?:health: )?(starting|healthy|unhealthy)\)$/.exec(c.Status)?.[1]||'';
+const name_of=c=>c.Names[0].slice(1);
+// Docker Compose writes into labels what a container, a volume or a network belongs to.
+const label=(x,k)=>x.Labels?.['com.docker.compose.'+k]||'',project=x=>label(x,'project'),members=p=>containers.filter(c=>project(c)==p);
+const plural=(n,what)=>n+' '+what+(n==1?'':'s');
+
 // The engine keeps no history, so this page does, and only while it is open: up to 60 samples per
 // container. A sample is {t, c: CPU percent or null, m: memory, b: true if the line must break before it}.
 const SPAN=120000,SVG='http://www.w3.org/2000/svg',hist=new Map(),total={s:[]},engine={s:[]};
@@ -617,7 +714,7 @@ function sample(){
   let c=null,m=0,live=0;
   for(const x of containers){
     const now=stats.list[x.Id];let h=hist.get(x.Id);if(!h)hist.set(x.Id,h={s:[]});
-    if(x.State!='running'||!now){h.cpu=h.known=null;continue}
+    if(!alive(x)||!now){h.cpu=h.known=null;continue}
     // An uptime that did not grow with the clock shows a restart that CPU time alone can hide.
     // It is in whole seconds at first and in minutes later, so allow for the rounding.
     const up=+/^Up (\d+) second/.exec(x.Status)?.[1],b=gap||h.cpu==null||up<h.up+dt/1000-2.2;
@@ -672,8 +769,8 @@ document.documentElement.addEventListener('pointerleave',()=>over&&unpoint());ad
 const tiles={cpu:spark('Container CPU','c',pct),mem:spark('Container memory','m',size),eng:spark('Engine memory','m',size)};
 for(const n in tiles)$('f-'+n).after(tiles[n]);
 function paint_tiles(){
-  const run=containers.filter(c=>c.State=='running').length,stopped=containers.length-run;
-  put($('f-run'),run+'');put($('f-stop'),stopped+' stopped');
+  const run=containers.filter(alive).length,stopped=containers.length-run,odd=(n,f)=>{const k=containers.filter(f).length;return k?' · '+k+' '+n:''};
+  put($('f-run'),run+'');put($('f-stop'),stopped+' stopped'+odd('unhealthy',c=>health(c)=='unhealthy')+odd('restarting',c=>c.State=='restarting'));
   put($('c-all'),containers.length+'');put($('c-running'),run+'');put($('c-stopped'),stopped+'');
   const m=containers.reduce((a,c)=>a+(stats.list[c.Id]?.mem||0),0),pc=peak(total,'c'),pm=peak(total,'m');
   put($('f-cpu'),pct(total.s.at(-1)?.c));put($('f-mem'),size(m));put($('f-eng'),size(stats.engine));
@@ -682,21 +779,25 @@ function paint_tiles(){
 
 // Search and order of both tables. `up` names the columns that start in ascending order.
 let only='all',tops={cpu:10,mem:1e7};
-const names=new Intl.Collator('en',{numeric:true}),failed=c=>/^Exited \((?!0\)|137\)|143\))/.test(c.Status);
-// 137 and 143 are how a program ends when it is told to stop.
+const names=new Intl.Collator('en',{numeric:true});
 const lists={
-  ct:{q:'q',held:'held',by:'status',dir:1,order:[],up:/name|status/,key:c=>c.Id,
-    text:c=>[c.Names[0].slice(1),c.Image,...c.Ports.map(p=>p.PublicPort+':'+p.PrivatePort)],
+  ct:{noun:'container',all:()=>containers,q:'q',held:'held',by:'status',dir:1,order:[],up:/name|status/,key:c=>c.Id,
+    text:c=>[name_of(c),project(c),c.Image,...c.Ports.map(p=>p.PublicPort+':'+p.PrivatePort)],
     sorts:{
       name:c=>c.Names[0],
-      status:c=>c.State=='running'?0:failed(c)?1:c.State=='created'?3:2,
+      status:c=>alive(c)?0:failed(c)?1:c.State=='created'?3:2,
       cpu:c=>{const k=hist.get(c.Id)?.known;return k==null?null:Math.round(k*10)},
       // As coarse as what is shown, so that rows showing the same number do not trade places.
       mem:c=>{const m=stats.list[c.Id]?.mem;return m==null?null:+m.toPrecision(String(Math.round(m)).length%3?2:3)},
       created:c=>c.Created}},
-  it:{q:'iq',held:'iheld',by:'name',dir:1,order:[],up:/name|tag/,key:i=>image_key(i),
+  it:{noun:'image',all:()=>images,q:'iq',held:'iheld',by:'name',dir:1,order:[],up:/name|tag/,key:i=>image_key(i),
     text:i=>[i.RepoTags[0]||'untagged',i.Id],
-    sorts:{name:i=>split_ref(i)[0]||null,tag:i=>split_ref(i)[1]||null,created:i=>i.Created||null,size:i=>i.Size,used:i=>users(i).length}}};
+    sorts:{name:i=>split_ref(i)[0]||null,tag:i=>split_ref(i)[1]||null,created:i=>i.Created||null,size:i=>i.Size,used:i=>users(i).length}},
+  // Those without a name of their own come last.
+  vt:{noun:'volume',all:()=>volumes,q:'vq',held:'vheld',by:'name',dir:1,order:[],up:/name/,key:v=>v.Name,text:v=>[v.Name,project(v)],
+    sorts:{name:v=>nameless(v)?null:v.Name,used:v=>mounters(v).length,created:v=>v.Created||null}},
+  nt:{noun:'network',all:()=>networks,q:'nq',held:'nheld',by:'name',dir:1,order:[],up:/name/,key:n=>n.Name,text:n=>[n.Name,project(n),...ranges(n)],
+    sorts:{name:n=>BUILTIN[n.Name]?null:n.Name,used:n=>joined(n).length,created:n=>n.Created||null}}};
 function compare(l,a,b){
   const x=l.sorts[l.by](a),y=l.sorts[l.by](b);
   // What has no value, such as the CPU of a stopped container, comes last either way.
@@ -711,11 +812,12 @@ function chosen(id,all){
   if(hold){const at=new Map(l.order.map((k,i)=>[k,i]));list.sort((a,b)=>(at.get(l.key(a))??1e9)-(at.get(l.key(b))??1e9))}
   l.order=list.map(l.key);$(l.held).hidden=l.order.join()==want;
   return list}
-function filtered(id){paint();const n=lists[id].order.length,w=id=='ct'?' container':' image';tell(n?n+w+(n==1?'':'s')+' shown':'Nothing matches')}
-$('q').oninput=()=>containers&&filtered('ct');$('iq').oninput=()=>images&&filtered('it');
+function filtered(id){paint();const n=lists[id].order.length;tell(n?plural(n,lists[id].noun)+' shown':'Nothing matches')}
+for(const id in lists)$(lists[id].q).oninput=()=>containers&&filtered(id);
 for(const r of document.getElementsByName('only'))r.onchange=()=>{only=r.value;filtered('ct')};
 $('clear').onclick=()=>{$('q').value='';only='all';document.getElementsByName('only')[0].checked=true;filtered('ct');$('q').focus()};
 $('iclear').onclick=()=>{$('iq').value='';filtered('it');$('iq').focus()};
+for(const id of['vt','nt'])$(id).parentNode.querySelector('.empty button').onclick=()=>{const q=$(lists[id].q);q.value='';filtered(id);q.focus()};
 for(const id in lists){
   const l=lists[id],all=document.querySelectorAll('#'+id+' [data-sort]');
   const heads=()=>{for(const th of all)if(th.dataset.sort==l.by)th.setAttribute('aria-sort',l.dir>0?'ascending':'descending');else th.removeAttribute('aria-sort')};
@@ -748,25 +850,38 @@ function bin(b,k,name,busy,text){const a=is_armed(k);b.classList.toggle('armed',
 // The status badge, the action buttons and the port links are the same in a row and in the panel.
 function badge(){
   const tag=el('span'),b=el('span','badge',el('i'),tag);
-  b.draw=(c,busy,gone)=>{
-    const on=c.State=='running',x=/^Exited \((\d+)\)/.exec(c.Status);
-    b.dataset.s=gone?'':busy?'busy':on?'on':failed(c)?'bad':'';
-    put(tag,gone?'Removed':busy?busy+'…':on?'Running':x?'Exited ('+x[1]+')':'Created')};
+  b.show=(s,text)=>{b.dataset.s=s;put(tag,text)};
+  b.draw=(c,busy,gone)=>b.show(...gone?['','Removed']:busy?['busy',busy+'…']:look(c));
   return b}
+function look(c){
+  const h=health(c),code=/^Exited (\(\d+\))/.exec(c.Status)?.[1];
+  if(c.State=='running')return h=='healthy'?['on','Healthy']:h=='unhealthy'?['bad','Unhealthy']:h?['busy','Starting']:['on','Running'];
+  if(c.State=='paused')return['warn','Paused'];if(c.State=='restarting')return['busy','Restarting'];
+  return[failed(c)?'bad':'',code?'Exited '+code:c.State[0].toUpperCase()+c.State.slice(1)]}
 function controls(id,name,text){
-  const u='/containers/'+id,cls=text?'small':'icon',word=w=>text?w:'';let on;
+  const u='/containers/'+id,cls=text?'small':'icon',word=w=>text?w:'';let on,still;
+  const hold=button(cls,()=>still?act(id,'Unpausing','Unpaused '+name,()=>call('POST',u+'/unpause')):act(id,'Pausing','Paused '+name,()=>call('POST',u+'/pause')));
   const flip=button(cls,()=>on?act(id,'Stopping','Stopped '+name,()=>call('POST',u+'/stop?t=5')):act(id,'Starting','Started '+name,()=>call('POST',u+'/start')));
   const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart?t=5')));
   const del=button(cls+' danger',()=>{if(sure(id,name))act(id,'Removing','Removed '+name,async()=>{await call('DELETE',u);if(shown==id)close_panel()})});
-  return{all:[flip,again,del],paint(c,busy){
-    on=c.State=='running';const f=document.activeElement,w=on?'Stop':'Start';
+  return{all:[hold,flip,again,del],paint(c,busy){
+    on=alive(c);still=c.State=='paused';const f=document.activeElement,w=on?'Stop':'Start',h=still?'Unpause':'Pause';
+    face(hold,still?'play':'pause',h,name,word(h),busy);hold.hidden=!on||c.State=='restarting';
     face(flip,on?'stop':'play',w,name,word(w),busy);face(again,'restart','Restart',name,word('Restart'),busy);again.hidden=!on;
     bin(del,id,name,busy,text);del.hidden=on;
-    if(f==again&&!on||f==del&&on)flip.focus()}}}
-function ports(e,list){
-  const k=list.map(p=>[p.IP,p.PublicPort,p.PrivatePort].join()).join(' ');if(e.dataset.k==k)return;e.dataset.k=k;
+    if((f==again||f==hold||f==del)&&f.hidden)flip.focus()}}}
+// A port on every address is there once for IPv4 and once for IPv6, and is shown once. UDP has nothing to open.
+const merged=list=>list.filter(p=>p.IP!='::'||!list.some(o=>o.IP=='0.0.0.0'&&o.PublicPort==p.PublicPort&&o.PrivatePort==p.PrivatePort&&o.Type==p.Type));
+// These programs do not talk to a browser: ssh, mail, DNS, databases and queues.
+const MUTE=new Set([22,25,53,1433,1521,3306,5432,5672,6379,11211,27017]),SAFE=new Set([443,8443,9443]);
+const host_of=p=>(p.IP=='0.0.0.0'||p.IP=='::'?'localhost':p.IP.includes(':')?'['+p.IP+']':p.IP)+':'+p.PublicPort;
+function ports(e,list,long){
+  list=merged(list);
+  const k=list.map(p=>[p.IP,p.PublicPort,p.PrivatePort,p.Type].join()).join(' ');if(e.dataset.k==k)return;e.dataset.k=k;
   e.replaceChildren(...list.map(p=>{
-    const a=el('a','',p.PublicPort+' → '+p.PrivatePort);a.href='http://'+(p.IP=='0.0.0.0'?'localhost':p.IP)+':'+p.PublicPort;a.target='_blank';a.rel='noreferrer';return a}));
+    const udp=p.Type=='udp',to=' → '+p.PrivatePort+(udp?'/udp':''),url=(SAFE.has(p.PrivatePort)?'https':'http')+'://'+host_of(p);
+    if(udp||MUTE.has(p.PrivatePort))return el('span','',(long?host_of(p):p.PublicPort)+to);
+    const a=el('a','',(long?url:p.PublicPort)+to);a.href=url;a.title='Open '+url;a.target='_blank';a.rel='noreferrer';return a}));
   if(!k)e.append(el('span','dim','–'))}
 
 // The whole row opens the panel, except while text is being selected.
@@ -778,7 +893,7 @@ function opens(tr,to,where){tr.onclick=e=>{
 // The label is shown when the row is a card. The roles matter there too, as the layout is no longer a table's.
 const cells=tr=>(tr.setAttribute('role','row'),(cls,label)=>{const td=el('td',cls);td.setAttribute('role','cell');if(label)td.dataset.label=label;tr.append(td);return td});
 function container_row(c){
-  const id=c.Id,name=c.Names[0].slice(1),tr=el('tr'),to=el('a','',name);
+  const id=c.Id,name=name_of(c),tr=el('tr'),to=el('a','',name);
   const cell=cells(tr);
   const nm=cell('name'),st=cell(),pt=cell('ports','Ports'),cp=cell('num','CPU'),mm=cell('num','Memory'),cr=cell('','Created'),ac=cell('acts');
   const mark=badge(),since=el('small');st.append(mark,since);
@@ -790,38 +905,139 @@ function container_row(c){
   // An open panel keeps its tab.
   opens(tr,to,()=>address(id,shown&&tab));
   return{tr,paint(c){
-    const on=c.State=='running',s=stats.list[id],h=hist.get(id)||{s:[]},busy=doing.get(id);
+    const on=alive(c),s=stats.list[id],h=hist.get(id)||{s:[]},busy=doing.get(id),p=project(c);tr.classList.toggle('in',!!p);
     mark.draw(c,busy);tr.classList.toggle('open',id==shown);id==shown?to.setAttribute('aria-current','true'):to.removeAttribute('aria-current');
-    put(since,on?'for '+c.Status.replace(/^Up /,''):c.State=='created'?'Never started':c.Status.replace(/^.*?\) /,''));put(cr,age(c.Created));
+    put(since,c.State=='restarting'?c.Status.replace(/^Restarting (\(\d+\)).*/,'Exited $1'):on?'for '+c.Status.replace(/^Up | \(.*$/g,''):c.State=='created'?'Never started':c.Status.replace(/^.*?\) /,''));put(cr,age(c.Created));
     ports(pt,c.Ports);
-    put(cpu,on?pct(h.s.at(-1)?.c):'–');put(mem,on&&s?size(s.mem):'–');
-    cs.draw(h,tops.cpu);ms.draw(h,tops.mem);does.paint(c,busy)}}}
+    put(cpu,on&&s?pct(h.s.at(-1)?.c):'–');put(mem,on&&s?size(s.mem):'–');
+    cs.draw(h,tops.cpu);ms.draw(h,tops.mem);does.paint(c,busy||doing.get('p:'+p))}}}
+
+// The heading above the containers of one Compose project, or with no name above those that belong to none.
+let folded;try{folded=new Set(JSON.parse(localStorage.getItem('folded')))}catch{folded=new Set}
+function project_row(g){
+  const p=g.project,tr=el('tr','group'),cell=cells(tr),nm=cell('name');
+  if(!p){nm.colSpan=7;nm.append('Not in a project');return{tr,paint(){}}}
+  const st=cell(),mark=badge(),odd=el('small');st.append(mark,odd);cell();
+  const cpu=el('span'),mem=el('span'),cp=cell('num','CPU'),mm=cell('num','Memory');cell();const ac=cell('acts');
+  cp.append(el('div','meter',el('span'),cpu));mm.append(el('div','meter',el('span'),mem));
+  const fold=button('fold',()=>{folded.has(p)?folded.delete(p):folded.add(p);localStorage.setItem('folded',JSON.stringify([...folded]));paint()}),where=el('small');
+  fold.append(icon('fold'),el('span','',p));nm.append(fold,where);
+  const does=project_controls(p);ac.append(...does.all);
+  tr.onclick=e=>{if(!e.composedPath().some(n=>n.tagName=='BUTTON')&&!(getSelection()+''))fold.onclick()};
+  return{tr,paint(g){
+    const all=members(p),live=all.filter(alive),n=live.length,busy=doing.get('p:'+p),dir=all.map(c=>label(c,'project.working_dir')).find(Boolean)||'';
+    fold.setAttribute('aria-expanded',g.open);fold.setAttribute('aria-label','Project '+p);fold.setAttribute('aria-disabled',!!g.found);fold.title=g.found?'Open while you search':g.open?'Fold':'Unfold';
+    put(where,dir||'Compose project');where.title=dir;
+    // A single job that has done its work is no reason to worry, but one that failed is.
+    const some=[['unhealthy',c=>health(c)=='unhealthy'],['failed',failed],['restarting',c=>c.State=='restarting'],['paused',c=>c.State=='paused']].map(([w,f])=>[all.filter(f).length,w]).filter(x=>x[0]);
+    if(busy)mark.show('busy',busy+'…');else mark.show(some.length?some[0][1]=='paused'?'warn':'bad':n?'on':'',!n?'Stopped':(n==all.length?n:n+' of '+all.length)+' running');
+    put(odd,some.map(x=>x.join(' ')).join(', ')||plural(all.length,'container'));
+    const cs=live.map(c=>stats.list[c.Id]&&hist.get(c.Id)?.s.at(-1)?.c).filter(x=>x!=null);
+    put(cpu,cs.length?pct(cs.reduce((a,x)=>a+x,0)):'–');put(mem,n?size(live.reduce((a,c)=>a+(stats.list[c.Id]?.mem||0),0)):'–');
+    does.paint(all,busy)}}}
+// The rows of the container table: projects first, in the order of their first container, and then the rest.
+function grouped(list){
+  const by=new Map,rest=[],found=!!$('q').value.trim();
+  for(const c of list){const p=project(c);if(!p)rest.push(c);else by.has(p)?by.get(p).push(c):by.set(p,[c])}
+  if(!by.size)return rest;
+  const out=[];
+  for(const[p,cs]of by){const open=found||!folded.has(p);out.push({Id:'p:'+p,project:p,open,found});if(open)out.push(...cs)}
+  if(rest.length)out.push({Id:'p:',project:''},...rest);
+  return out}
+
+// What a project needs to go up and down as with Compose. A label says which services one waits for, such as
+// db:service_healthy:false,cache:service_started:true. Containers of `compose run` are only stopped and removed.
+const needs=c=>label(c,'depends_on').split(',').filter(Boolean).map(d=>d.split(':'));
+const serves=(all,name)=>all.filter(c=>label(c,'service')==name);
+// Two at once, because each holds a connection, and a browser allows this page only six.
+const gate={free:2,queue:[]};
+async function pass(fn){
+  if(gate.free)gate.free--;else await new Promise(go=>gate.queue.push(go));
+  try{return await fn()}finally{if(gate.queue.length)gate.queue.shift()();else gate.free++}}
+// Runs `go` for all of them, and for each only after those that `first` names. What needs itself in a circle does not wait.
+function in_order(all,first,go){
+  const jobs=new Map,run=(c,above)=>{
+    if(above.includes(c))return;
+    if(!jobs.has(c))jobs.set(c,(async()=>{await Promise.all(first(c).map(b=>run(b,[...above,c])));await go(c)})());
+    return jobs.get(c)};
+  return Promise.allSettled(all.map(c=>run(c,[])))}
+// Waits until a container is as far as another one needs it to be.
+async function met(c,how){
+  if(!/healthy|completed/.test(how))return;
+  for(const end=Date.now()+3e5;;){
+    const s=(await get('/containers/'+c.Id+'/json')).State,h=s.Health?.Status;
+    if(/completed/.test(how)){if(!s.Running){if(s.ExitCode)throw Error(name_of(c)+' ended with exit code '+s.ExitCode);return}}
+    else{if(!s.Running)throw Error(name_of(c)+' stopped before it was healthy');if(!h||h=='healthy')return;if(h=='unhealthy')throw Error(name_of(c)+' is unhealthy')}
+    if(Date.now()>end)throw Error(name_of(c)+' is still not ready after 5 minutes');
+    await new Promise(go=>setTimeout(go,500))}}
+async function project_act(p,verb,done,fn){
+  const k='p:'+p;if(doing.has(k))return;
+  doing.set(k,verb);tell(verb+' project '+p);paint();
+  try{
+    const bad=new Set((await fn(async(c,word,what,path)=>{
+      doing.set(c.Id,word);paint();
+      try{await pass(()=>call(what,'/containers/'+c.Id+path))}catch(e){if(!(e.status==404&&/^(Stop|Remov)/.test(word)))throw Error(name_of(c)+': '+e.message)}finally{doing.delete(c.Id)}}))
+      .filter(x=>x.status=='rejected').map(x=>x.reason.message));
+    if(bad.size)toast('bad',[...bad].join('\n'));else toast('good',done+' project '+p)
+  }catch(e){toast('bad',e.message)}
+  doing.delete(k);await refresh()}
+const go_up=(p,again)=>project_act(p,again?'Restarting':'Starting',again?'Restarted':'Started',one=>{
+  const all=members(p).filter(c=>label(c,'oneoff')!='True');
+  return in_order(all,c=>needs(c).flatMap(n=>serves(all,n[0])),async c=>{
+    await Promise.all(needs(c).flatMap(([name,how])=>serves(all,name).map(d=>met(d,how))));
+    if(again)await one(c,'Restarting','POST','/restart');
+    else if(c.State=='paused')await one(c,'Unpausing','POST','/unpause');
+    else if(!alive(c))await one(c,'Starting','POST','/start')})});
+// Whoever needs a service stops before it does. Without a time, each container gets the one that it was made with.
+const go_down=(all,one)=>in_order(all,c=>all.filter(o=>needs(o).some(n=>n[0]==label(c,'service'))),c=>alive(c)&&one(c,'Stopping','POST','/stop'));
+function project_controls(p){
+  const start=button('icon',()=>go_up(p)),stop=button('icon',()=>project_act(p,'Stopping','Stopped',one=>go_down(members(p),one)));
+  const again=button('icon',()=>go_up(p,true)),del=button('icon danger',()=>drop_project(p));
+  return{all:[start,stop,again,del],paint(all,busy){
+    const f=document.activeElement,what='project '+p,on=all.some(alive);
+    face(start,'play','Start',what,'',busy);start.hidden=all.every(c=>alive(c)&&c.State!='paused');
+    face(stop,'stop','Stop',what,'',busy);stop.hidden=!on;face(again,'restart','Restart',what,'',busy);again.hidden=!on;face(del,'trash','Remove',what,'',busy);
+    if((f==start||f==stop||f==again)&&f.hidden)[start,stop].find(b=>!b.hidden).focus()}}}
+function drop_project(p){
+  const all=members(p),nets=networks.filter(n=>project(n)==p),vols=volumes.filter(v=>project(v)==p);
+  ask({title:'Remove project '+p+'?',go:'Remove project',
+    text:'This stops and removes '+plural(all.length,'container')+(nets.length?' and '+plural(nets.length,'network'):'')+'. Compose can create them again from its file.',
+    list:[...all.map(name_of),...nets.map(n=>'Network '+n.Name)],
+    check:vols.length&&'Also remove '+(vols.length>1?'its '+vols.length+' volumes':'its volume')+': '+vols.map(v=>v.Name).join(', '),
+    note:on=>!vols.length?'':on?'The data in '+(vols.length>1?'these volumes':'this volume')+' is lost for good.':'Without this, the data in '+(vols.length>1?'its volumes':'its volume')+' stays.',
+    run(on){project_act(p,'Removing','Removed',async one=>{
+      const down=await go_down(all,one),gone=await in_order(all,()=>[],c=>one(c,'Removing','DELETE','?force=1'+(on?'&v=1':'')));
+      // What containers still use would only give errors that hide the first one.
+      if(gone.some(x=>x.status=='rejected'))return[...down,...gone];
+      return[...gone,...await Promise.allSettled([...nets.map(n=>'/networks/'+n.Name),...on?vols.map(v=>'/volumes/'+v.Name):[]].map(u=>pass(()=>call('DELETE',u))))]})}})}
 
 const image_key=i=>(i.RepoTags[0]||'')+' '+i.Id,image_ref=i=>i.RepoTags[0]||i.Id,short=i=>i.Id.slice(7,19);
 const image_name=i=>i.RepoTags[0]||'untagged image '+short(i),image_address=i=>'#images/'+encodeURIComponent(image_ref(i));
 // The name and the tag of an image. A name can hold a port, as in localhost:5000/app:1.
 const split_ref=i=>/^(.*?)[:@](sha256:\w+|[^:\/@]+)$/.exec(i.RepoTags[0]||'')?.slice(1)||[i.RepoTags[0]||'',''];
 const users=i=>containers.filter(c=>c.ImageID==i.Id),twin=i=>!i.RepoTags[0]&&images.some(o=>o.Id==i.Id&&o.RepoTags[0]);
-// Why an image cannot be removed now, or ''.
+// Why something that containers use cannot be removed now, or ''.
+function taken(u){const n=u.length;return n?'In use by '+(n>3?n+' containers':u.map(name_of).join(', '))+'. Remove '+(n>1?'those containers':'that container')+' first.':''}
+// The same for an image.
 function kept(i){
-  const u=users(i).map(c=>c.Names[0].slice(1)),n=u.length;
-  if(n)return'In use by '+(n>3?n+' containers':u.join(', '))+'. Remove '+(n>1?'those containers':'that container')+' first.';
+  const by=taken(users(i));if(by)return by;
   // The engine looks images up by ID here, and would take the tagged one.
   return twin(i)?'A tagged image has the same ID. Use “Clean up untagged” to remove only this one.':''}
 function image_controls(i,text){
   const k=image_key(i),n=image_name(i),cls=text?'small':'icon';let why='';
   const run=button('small quiet',()=>open_run(image_ref(i)));
-  const del=button(cls+' danger',()=>{if(sure(k,n))act(k,'Removing','Removed '+n,async()=>{await call('DELETE','/images/'+image_ref(i));if(pic==image_ref(i))close_panel()})}),go=del.onclick;
   // It stays clickable, to give the reason on screens without a pointer.
+  const del=button(cls+' danger',()=>{if(sure(k,n))act(k,'Removing','Removed '+n,async()=>{await call('DELETE','/images/'+image_ref(i));if(pic==image_ref(i))close_panel()})}),go=del.onclick;
   del.onclick=()=>why?toast('warn',n+': '+why):go();
   return{all:[run,del],paint(){
     const busy=doing.has(k);why=busy?'':kept(i);if(why)armed.delete(k);
     face(run,'play','Run',n,'Run',busy);bin(del,k,n,busy,text);
-    if(why){del.title=why;del.setAttribute('aria-label','Remove '+n+'. '+why);del.setAttribute('aria-disabled',true)}}}}
-function used_by(e,i,most){
-  const u=users(i),k=u.map(c=>c.Id+c.Names[0]).join();if(e.dataset.k==k)return;e.dataset.k=k;
-  e.title=most&&u.length?u.map(c=>c.Names[0].slice(1)).join('\n'):'';
-  e.replaceChildren(...u.slice(0,most||1e9).map(c=>{const a=el('a','',c.Names[0].slice(1));a.href=address(c.Id);return[a,' ']}).flat());
+    if(why)bar(del,n,why)}}}
+function bar(b,what,why){b.title=why;b.setAttribute('aria-label','Remove '+what+'. '+why);b.setAttribute('aria-disabled',true)}
+function used_by(e,u,most,more){
+  const k=u.map(c=>c.Id+c.Names[0]+(more?more(c):'')).join();if(e.dataset.k==k)return;e.dataset.k=k;
+  e.title=most&&u.length?u.map(c=>name_of(c)+(more?more(c):'')).join('\n'):'';
+  e.replaceChildren(...u.slice(0,most||1e9).map(c=>{const a=el('a','',name_of(c));a.href=address(c.Id);return[a,' ']}).flat());
   if(most&&u.length>most)e.append(el('span','dim','+'+(u.length-most)));if(!k)e.append(el('span','dim','–'))}
 function image_row(i){
   const[repo,tag]=split_ref(i),tr=el('tr'),to=el('a','',repo||'Untagged'),cell=cells(tr);
@@ -833,22 +1049,95 @@ function image_row(i){
   ac.append(...does.all);opens(tr,to,()=>image_address(i));
   return{tr,ref:image_ref(i),paint(i){
     const on=pic==image_ref(i);tr.classList.toggle('open',on);on?to.setAttribute('aria-current','true'):to.removeAttribute('aria-current');
-    put(cr,i.Created?age(i.Created):'–');put(sz,size(i.Size));used_by(us,i,2);does.paint()}}}
+    put(cr,i.Created?age(i.Created):'–');put(sz,size(i.Size));used_by(us,users(i),2);does.paint()}}}
+
+// Volumes and networks: a row for each, and what can be done to them.
+const nameless=v=>/^[0-9a-f]{64}$/.test(v.Name),volume_name=v=>nameless(v)?v.Name.slice(0,12):v.Name;
+const mounters=v=>containers.filter(c=>c.Mounts.some(m=>m.Type=='volume'&&m.Name==v.Name));
+const BUILTIN={bridge:'Where containers go that name no network',host:'This computer’s own network',none:'No network at all'};
+const joined=n=>containers.filter(c=>c.NetworkSettings.Networks[n.Name]),ranges=n=>(n.IPAM?.Config||[]).map(c=>c.Subnet);
+const place=(c,n)=>{const a=c.NetworkSettings.Networks[n.Name];return a.IPAddress?' '+a.IPAddress+(a.GlobalIPv6Address?' '+a.GlobalIPv6Address:''):''};
+function mark_row(id,key,tr,to){const on=aimed.table==id&&aimed.key==key;tr.classList.toggle('open',on);on?to.setAttribute('aria-current','true'):to.removeAttribute('aria-current')}
+function removal(k,what,go){
+  let why='';const b=button('icon danger',go),on=b.onclick;
+  b.onclick=()=>why?toast('warn',what+': '+why):on();
+  b.draw=w=>{const busy=doing.has(k);why=busy?'':w;if(why)armed.delete(k);bin(b,k,what,busy);if(why)bar(b,what,why)};
+  return b}
+function volume_row(v){
+  const k='v:'+v.Name,n=volume_name(v),odd=nameless(v),tr=el('tr'),cell=cells(tr),to=el('span','',n),from=el('small','',odd?'Made for a container, without a name':project(v)?'Project '+project(v):'');
+  const nm=cell(odd?'name dim':'name'),us=cell('uses','Used by'),at=cell('dim','Path'),cr=cell('','Created'),ac=cell('acts'),del=removal(k,n,()=>drop_volume(v));
+  to.tabIndex=-1;nm.append(to,from);nm.title=v.Name;at.title=v.Mountpoint;
+  at.append(copier('the path of '+n,()=>v.Mountpoint),el('code','',v.Mountpoint.replace(/[0-9a-f]{52}$/,'…')));cr.title=v.Created?new Date(v.Created*1000).toLocaleString():'';ac.append(del);
+  return{tr,paint(v){mark_row('vt',v.Name,tr,to);used_by(us,mounters(v),2);put(cr,v.Created?age(v.Created):'–');del.draw(taken(mounters(v)))}}}
+function drop_volume(v){
+  const n=volume_name(v);
+  ask({title:'Remove volume '+n+'?',text:'All data in it is lost for good. No container uses it now.',go:'Remove volume',
+    run:()=>act('v:'+v.Name,'Removing','Removed volume '+n,()=>call('DELETE','/volumes/'+v.Name))})}
+function network_row(n){
+  const k='n:'+n.Name,own=!BUILTIN[n.Name],tr=el('tr'),cell=cells(tr),to=el('span','',n.Name),tags=[own&&project(n)&&'Project '+project(n),n.Internal&&'Internal: no way out',n.EnableIPv6&&'IPv6'].filter(Boolean).join(' · ');
+  const nm=cell('name'),us=cell('uses','Used by'),at=cell('dim','Addresses'),cr=cell('','Created'),ac=cell('acts');
+  to.tabIndex=-1;nm.append(to,el('small','',tags||BUILTIN[n.Name]||''));nm.title=n.Name;
+  ranges(n).forEach((r,i)=>at.append(el(i?'small':'code','',r)));if(!ranges(n).length)at.append('–');at.title=ranges(n).join('\n');cr.title=n.Created?new Date(n.Created*1000).toLocaleString():'';
+  const del=own&&removal(k,n.Name,()=>{if(sure(k,'network '+n.Name))act(k,'Removing','Removed network '+n.Name,()=>call('DELETE','/networks/'+n.Name))});
+  ac.append(del||el('span','dim','Always there'));
+  return{tr,paint(n){mark_row('nt',n.Name,tr,to);used_by(us,joined(n),2,c=>place(c,n));put(cr,n.Created?age(n.Created):'–');if(del)del.draw(taken(joined(n)))}}}
+
+$('vf').onsubmit=async e=>{
+  e.preventDefault();const i=$('vi'),n=i.value.trim(),b=i.nextSibling;if(!n||b.disabled)return;
+  if(volumes?.some(v=>v.Name==n))return toast('warn','There is a volume '+n+' already.');
+  b.disabled=true;
+  try{await call('POST','/volumes/create',{Name:n});i.value='';toast('good','Created volume '+n)}catch(x){toast('bad',x.message)}
+  b.disabled=false;refresh()};
+// Each one is named and removed by itself, so that what came in the meantime stays. Those with a name have to be picked,
+// because somebody wanted to keep them.
+$('vu').onclick=()=>{
+  const l=volumes.filter(v=>!mounters(v).length).sort((a,b)=>nameless(b)-nameless(a)||names.compare(a.Name,b.Name));
+  if(!l.length)return toast('warn','A container uses every volume.');
+  const boxes=l.map(v=>{const i=el('input');i.type='checkbox';i.checked=nameless(v);i.onchange=ask.draw;return i}),picked=()=>l.filter((_,k)=>boxes[k].checked);
+  ask({title:'Remove unused volumes?',text:'No container uses these. All data in the ones you pick is lost for good.',
+    list:l.map((v,k)=>el('label','check',boxes[k],el('span','',volume_name(v)+' ',el('small','',[nameless(v)?'without a name':project(v)&&'project '+project(v),v.Created&&age(v.Created)].filter(Boolean).join(' · '))))),
+    go:()=>{const n=picked().length;return n?'Remove '+plural(n,'volume'):'Pick a volume'},ready:()=>picked().length,
+    wait:true,async run(){let n=0;const p=picked();for(const v of p){await call('DELETE','/volumes/'+v.Name);n++}toast('good','Removed '+plural(n,'volume'))}})};
+const idle=()=>networks.filter(n=>!BUILTIN[n.Name]&&!joined(n).length);
+$('nu').onclick=()=>{
+  const l=idle();if(!l.length)return toast('warn','A container uses every network.');
+  ask({title:'Remove unused networks?',text:'No container is on '+(l.length>1?'these networks':'this network')+'. They hold no data, and can be created again.',list:l.map(n=>n.Name+(ranges(n)[0]?' · '+ranges(n)[0]:'')),go:'Remove '+plural(l.length,'network'),
+    wait:true,async run(){for(const n of l)await call('DELETE','/networks/'+n.Name);toast('good','Removed '+plural(l.length,'network'))}})};
+$('nc').onclick=()=>{$('nf').reset();$('ne').textContent='';$('nd').showModal();$('nn').focus()};
+$('nf').onsubmit=async e=>{
+  e.preventDefault();const b=$('ng'),n=$('nn').value.trim(),sub=$('ns').value.trim(),bad=(t,i)=>{$('ne').textContent=t;$('nn').setAttribute('aria-invalid',i==$('nn'));$('ns').setAttribute('aria-invalid',i==$('ns'));i?.focus()};
+  if(b.disabled)return;
+  if(!/^[\w-][\w.-]*$/.test(n))return bad(n?'A name has only letters, digits, “-”, “_” and “.”.':'What should it be called?',$('nn'));
+  bad('');b.disabled=true;
+  try{
+    await call('POST','/networks/create',{Name:n,Internal:$('no').checked,EnableIPv6:$('n6').checked,...(sub?{IPAM:{Config:[{Subnet:sub}]}}:{})});
+    $('nd').close();toast('good','Created network '+n)}
+  catch(x){bad(x.message,/subnet/i.test(x.message)&&sub?$('ns'):/name|exists/.test(x.message)?$('nn'):null)}
+  b.disabled=false;refresh()};
+
+// Asks before something is lost. `list` holds what it is about, `check` is a choice, `note` a sentence that can depend on it,
+// `go` the words on the button. run(checked) does it. With `wait`, the dialog stays until then, and says why if that fails.
+function ask(q){
+  const box=$('ck').firstChild,v=x=>typeof x=='function'?x(box.checked):x;
+  box.checked=false;put($('hu'),q.title);put($('cm'),q.text);$('cl').replaceChildren(...(q.list||[]).map(x=>el('li','',x)));$('cl').hidden=!q.list?.length;
+  $('ck').hidden=!q.check;put($('ck').lastChild,q.check||'');$('cw').textContent='';
+  ask.draw=()=>{const t=v(q.note)||'';$('cn').textContent=t;$('cn').hidden=!t;put($('cg').firstChild,v(q.go));$('cg').setAttribute('aria-disabled',q.ready?!q.ready():false)};
+  box.onchange=ask.draw;ask.draw();
+  $('cg').onclick=async()=>{
+    const b=$('cg');if(b.disabled||b.getAttribute('aria-disabled')=='true')return;b.disabled=true;$('cw').textContent='';
+    try{const w=q.run(box.checked);if(q.wait)await w;$('cd').close()}catch(e){$('cw').textContent=e.message}
+    b.disabled=false;refresh()};
+  $('cd').showModal()}
 
 // Pruning takes the untagged images that no container uses.
 const loose=()=>images.filter(i=>!i.RepoTags[0]&&!users(i).length);
 $('cu').onclick=()=>{
-  const l=loose();if(!l.length)return toast('warn','Every untagged image is used by a container.');
-  put($('cm'),(l.length==1?'This image has':'These '+l.length+' images have')+' no name, and no container uses '+(l.length==1?'it':'them')+'. They are left over from builds without a tag.');
-  $('cl').replaceChildren(...l.map(i=>el('li','',el('code','',short(i)),' · '+size(i.Size)+(i.Created?' · '+age(i.Created):''))));
-  $('cw').textContent='';$('cd').showModal()};
-$('cg').onclick=async()=>{
-  const b=$('cg');if(b.disabled)return;b.disabled=true;$('cw').textContent='';
-  try{const n=(await(await call('POST','/images/prune')).json()).ImagesDeleted.length;$('cd').close();toast('good','Removed '+n+' untagged image'+(n==1?'':'s'))}
-  catch(e){$('cw').textContent=e.message}
-  b.disabled=false;refresh()};
+  const l=loose(),n=l.length;if(!n)return toast('warn','Every untagged image is used by a container.');
+  ask({title:'Clean up untagged images?',text:(n==1?'This image has':'These '+n+' images have')+' no name, and no container uses '+(n==1?'it':'them')+'. They are left over from builds without a tag.',
+    list:l.map(i=>el('span','',el('code','',short(i)),' · '+size(i.Size)+(i.Created?' · '+age(i.Created):''))),note:'Builds that reuse their steps have to run those steps again.',go:'Remove',
+    wait:true,async run(){const n=(await(await call('POST','/images/prune')).json()).ImagesDeleted.length;toast('good','Removed '+plural(n,'untagged image'))}})};
 
-let containers,images,stats,off=false;
+let containers,images,volumes,networks,stats,off=false;
 function paint(){
   if(!containers)return;
   // Every row has the same scale, given in the column heading, so that lines can be compared.
@@ -856,10 +1145,10 @@ function paint(){
   tops={cpu:cpu_top(c),mem:mem_top(m)};
   put(document.querySelector('[data-sort=cpu] small'),'0–'+tops.cpu+'%');put(document.querySelector('[data-sort=mem] small'),'0–'+size(tops.mem));
   paint_tiles();
-  const list=chosen('ct',containers.filter(c=>only=='all'||(only=='running')==(c.State=='running'))),any=containers.length>0,none=any&&!list.length;
+  const list=chosen('ct',containers.filter(c=>only=='all'||(only=='running')==alive(c))),any=containers.length>0,none=any&&!list.length;
   $('tools').hidden=!any;$('ct').nextElementSibling.hidden=any;$('none').hidden=!none;
-  if(none){const q=$('q').value.trim();put($('none').querySelector('p'),'No '+(only=='all'?'':only+' ')+'container'+(q?' has a name, image or port with “'+q+'”.':' right now.'))}
-  sync('ct',list,c=>c.Id,container_row);
+  if(none){const q=$('q').value.trim();put($('none').querySelector('p'),'No '+(only=='all'?'':only+' ')+'container'+(q?' has a name, project, image or port with “'+q+'”.':' right now.'))}
+  sync('ct',grouped(list),c=>c.Id,c=>c.Names?container_row(c):project_row(c));
   if(over&&!over.s.isConnected)unpoint();
   paint_panel();
   const shows=chosen('it',images),some=images.length>0,odd=images.filter(i=>!i.RepoTags[0]).length,ids=new Map(images.map(i=>[i.Id,i.Size]));
@@ -867,7 +1156,15 @@ function paint(){
   if(some&&!shows.length)put($('inone').querySelector('p'),'No image has a name, tag or ID with “'+$('iq').value.trim()+'”.');
   put($('isum'),(ids.size>1?'About ':'')+size([...ids.values()].reduce((a,n)=>a+n,0))+' in total');$('inote').lastChild.hidden=ids.size<2;
   $('cu').hidden=!odd;put($('cu'),'Clean up untagged ('+loose().length+')');$('cu').setAttribute('aria-disabled',!loose().length);
-  sync('it',shows,image_key,image_row);paint_picture();if($('rd').open)audit()}
+  sync('it',shows,image_key,image_row);paint_picture();
+  for(const[id,row]of[['vt',volume_row],['nt',network_row]]){
+    const l=lists[id],all=l.all(),list=chosen(id,all),none=all.length&&!list.length,[first,nothing]=$(id).parentNode.querySelectorAll('.empty');
+    $(id[0]+'tools').hidden=!all.length;first.hidden=all.length>0;nothing.hidden=!none;
+    if(none)put(nothing.querySelector('p'),'No '+l.noun+' matches “'+$(l.q).value.trim()+'”.');
+    sync(id,list,l.key,row)}
+  arrive();
+  for(const[b,n]of[['vu',volumes.filter(v=>!mounters(v).length).length],['nu',idle().length]]){put($(b),'Remove unused ('+n+')');$(b).setAttribute('aria-disabled',!n)}
+  if($('rd').open)audit()}
 function state(s,text,problem){
   $('conn').dataset.s=s;put($('conn').lastChild,text);$('conn').title=text;
   const p=$('banner').querySelector('p');if(p.textContent!=(problem||''))p.textContent=problem||'';
@@ -875,19 +1172,21 @@ function state(s,text,problem){
   document.querySelector('main').classList.toggle('stale',!!problem);route()}
 for(const t of document.querySelectorAll('table')){t.setAttribute('role','table');for(const g of t.querySelectorAll('thead,tbody'))g.setAttribute('role','rowgroup');t.rows[0].setAttribute('role','row');for(const h of t.rows[0].cells)h.setAttribute('role','columnheader')}
 let timer,busy=false,more=false,list_at=0;
+const both=async(a,b)=>[await get(a),await get(b)];
 async function refresh(){
   if(busy){more=true;return}
   busy=true;more=false;clearTimeout(timer);let wait=2000;
   const at=performance.now(),id=shown;
   try{
-    const[cs,is,st]=await Promise.all([get('/containers/json?all=1'),get('/images/json'),get('/capillary/stats')]);
+    // Three at once and the rest after them, because the engine has a process for each connection.
+    const[[cs,vs],[is,ns],st]=await Promise.all([both('/containers/json?all=1','/volumes'),both('/images/json','/networks'),get('/capillary/stats')]);
     // Not along with the others: the browser would keep a connection for it, and so an engine process.
     const then=performance.now(),one=id&&await get('/containers/'+id+'/json').catch(()=>null);
     if(one&&id==shown){info=one;info_at=then}list_at=at;
     const tags=is.map(i=>i.RepoTags[0]).filter(Boolean).sort();
     containers=cs;stats=st;sample();
-    images=is;
-    put($('n-containers'),cs.length+'');put($('n-images'),is.length+'');
+    images=is;volumes=vs.Volumes;networks=ns;for(const x of[...volumes,...networks])x.Created=Date.parse(x.CreatedAt??x.Created)/1e3||0;
+    for(const n in VIEWS)put($('n-'+n),lists[VIEWS[n][1]].all().length+'');fill_form();
     if($('known').dataset.k!=tags.join()){$('known').dataset.k=tags.join();$('known').replaceChildren(...tags.map(t=>new Option(t)))}
     if($('conn').dataset.s=='retry')tell('Connected again');paint();state('on','Connected')
   }catch(e){
@@ -905,7 +1204,7 @@ document.addEventListener('visibilitychange',()=>{cut=true;document.hidden?clear
 let shown='',tab='info',seen,info,info_at=0,opened=0,reveal=false,does;
 const mark=badge(),narrow=matchMedia('(max-width:820px)');
 const address=(id,t)=>'#containers/'+id+(t=='logs'?'/logs':'');
-const close_panel=()=>location.hash=pic?'images':'containers';
+const close_panel=()=>location.hash=view;
 // On a narrow window the panel covers everything, so nothing behind it may take the focus.
 const cover=()=>{
   for(const e of document.querySelectorAll('header,main'))e.inert=!!(shown||pic)&&narrow.matches;
@@ -922,7 +1221,7 @@ addEventListener('keydown',e=>{
   if(e.ctrlKey||e.altKey||e.metaKey||e.repeat||e.isComposing||e.defaultPrevented||!$('ko').checked||document.querySelector('dialog[open]')
     ||e.target.closest?.('select,textarea,input:not([type=checkbox],[type=radio])'))return;
   const search=()=>{
-    const f=shown&&tab=='logs'?$('lq'):$('v-images').hidden?$('q'):$('iq');
+    const f=shown&&tab=='logs'?$('lq'):$(lists[VIEWS[view][1]].q);
     if(f.checkVisibility()&&!f.closest('[inert]')){f.focus();f.select()}};
   const on={'/':search,n:()=>open_run(),'?':()=>$('kd').showModal()}[e.key];
   if(on){e.preventDefault();on()}});
@@ -956,11 +1255,35 @@ function sheet(dl,list,id){
   const f={};
   for(const n of list){
     const v=f[n]=el('span',/^(Comm|Entry)/.test(n)?'code':''),dd=el('dd','',v);
-    if(/^(ID|Command|Entrypoint|IP address)$/.test(n))dd.append(copier(n,()=>n=='ID'?id():v.textContent));
+    if(/^(ID|Command|Entrypoint)$/.test(n))dd.append(copier(n,()=>n=='ID'?id():v.textContent));
     dl.append(el('dt','',n),dd)}
   return f}
 const fact=(e,v)=>{put(e,v||'–');const b=e.nextSibling;if(b)b.hidden=!v};
-const facts=sheet($('facts'),['Image','ID','Command','Created','Started','Finished','Exit code','IP address','Ports','Network','Working directory','User'],()=>shown);
+const facts=sheet($('facts'),['Image','ID','Project','Command','Created','Started','Finished','Exit code','Restart policy','Ports','Working directory','User'],()=>shown);
+// A list whose rows are [name, value]. It is made again only when `k`, which stands for all of it, has changed.
+function table(dl,k,make){if(dl.k==k)return;dl.k=k;const l=make();dl.replaceChildren(...l.flatMap(([a,b])=>[el('dt','',a),el('dd','',b)]));if(!l.length)dl.append(el('dd','dim','None'))}
+const link=(text,to)=>{const a=el('a','',text);a.href=to;return a};
+const RESTARTS={no:'Does not restart',always:'Always restarts','unless-stopped':'Restarts unless someone stopped it','on-failure':'Restarts after a failure'};
+const span_of=ns=>ns<1e9?Math.round(ns/1e6)+' ms':ns<6e10?+(ns/1e9).toFixed(1)+' s':+(ns/6e10).toFixed(1)+' min';
+function paint_nets(i){
+  const nets=Object.entries(i.NetworkSettings.Networks),mode=i.HostConfig.NetworkMode,other=/^container:(\w+)/.exec(mode)?.[1],o=other&&containers.find(c=>c.Id==other);
+  table($('nets'),JSON.stringify([nets,mode,o?.Names]),()=>other?[['Shared',el('span','','Uses the network of ',o?link(name_of(o),address(other)):other.slice(0,12))]]:nets.map(([n,x])=>{
+    // The engine knows a container by its ID too, but nobody types that.
+    const also=(x.DNSNames||[]).filter(a=>a!=name_of(seen)&&!i.Id.startsWith(a)),want=x.IPAMConfig?.IPv4Address,box=el('div'),one=ip=>{const c=copier('the address '+ip,()=>ip),s=el('span','line',el('code','',ip),c);return s};
+    if(x.IPAddress){box.append(one(x.IPAddress));if(x.GlobalIPv6Address)box.append(one(x.GlobalIPv6Address))}
+    else box.append(BUILTIN[n]&&n!='bridge'?BUILTIN[n]:want?want+' while it runs':'Gets an address when it runs');
+    if(also.length)box.append(el('small','','Also reached as '+also.join(', ')));
+    return[link(n,'#networks/'+encodeURIComponent(n)),box]}))}
+function paint_mounts(i){
+  table($('mounts'),JSON.stringify([i.Mounts,i.HostConfig.Tmpfs]),()=>i.Mounts.map(m=>[m.Destination,el('div','',
+    m.Type=='volume'?el('span','','Volume ',link(m.Name.replace(/^([0-9a-f]{12})[0-9a-f]{52}$/,'$1…'),'#volumes/'+m.Name)):m.Type=='tmpfs'?'In memory, gone when it stops':el('span','','Folder ',el('code','',m.Source)),m.RW?'':el('small','',' · read only'))]))}
+function paint_health(i){
+  const t=i.Config.Healthcheck,h=i.State.Health,on=t?.Test?.length&&t.Test[0]!='NONE';$('ph').hidden=!on;if(!on)return;
+  table($('health'),JSON.stringify([t,h]),()=>{
+    const n=h?.FailingStreak,s={healthy:'Healthy',unhealthy:'Unhealthy',starting:'Starting: not checked often enough yet'}[h?.Status]||'Not checked yet';
+    return[['Result',!i.State.Running?'Not running':s+(n?', failed '+(n>1?n+' times in a row':'once'):'')],['Command',el('span','code',t.Test[0]=='CMD-SHELL'?t.Test[1]:t.Test.slice(1).map(quote).join(' '))],
+      ['How often','Every '+span_of(t.Interval||3e10)+', at most '+span_of(t.Timeout||3e10)+' long. Unhealthy after '+plural(t.Retries||3,'failure')+' in a row'],
+      ...(h?.Log||[]).slice(-3).reverse().map(l=>[new Date(l.Start).toLocaleTimeString(),el('div','',(l.ExitCode?'Failed with exit code '+l.ExitCode:'Passed')+' after '+span_of((Date.parse(l.End)-Date.parse(l.Start))*1e6),l.Output.trim()?el('pre','code',l.Output.trim().slice(0,2000)):'')])]})}
 $('rv').onclick=()=>{reveal=!reveal;paint_panel()};
 function pairs(dl,list,hide){
   const k=JSON.stringify([list,hide]);if(dl.k==k)return;dl.k=k;
@@ -975,23 +1298,25 @@ function paint_panel(){
   put($('pn'),name||(gone?'Not found':'Loading…'));mark.hidden=!s;$('px').hidden=!missing;$('pt').hidden=missing;
   if(missing)for(const n of['info','logs'])$('p-'+n).hidden=true;
   if(s){
-    const busy=doing.get(shown),h=hist.get(shown)||{s:[]},x=c?.State=='running'&&h.s.at(-1);
+    const busy=doing.get(shown),h=hist.get(shown)||{s:[]},x=c&&alive(c)&&stats.list[shown]&&h.s.at(-1);
     if(!does){does=controls(shown,name,true);$('pa').append(...does.all)}
-    mark.draw(s,busy,gone);does.paint(s,busy);$('pa').hidden=gone;
+    mark.draw(s,busy,gone);does.paint(s,busy||doing.get('p:'+project(s)));$('pa').hidden=gone;
     charts[0]({s:h.s,now:x?.c});charts[1]({s:h.s,now:x?.m})}
   $('pd').hidden=!info;
   if(info&&s){
-    const i=info,g=i.Config,t=i.State,n=Object.keys(i.NetworkSettings.Networks)[0],never=t.Status=='created',set=(k,v)=>fact(facts[k],v);
+    const i=info,g=i.Config,t=i.State,rp=i.HostConfig.RestartPolicy,n=i.HostConfig.NetworkMode,never=t.Status=='created',live=t.Running&&!t.Restarting,set=(k,v)=>fact(facts[k],v);
     set('Image',g.Image);set('ID',i.Id.slice(0,12));set('Command',[i.Path,...i.Args].map(quote).join(' '));
-    set('Created',when(i.Created));set('Started',never?'Never':when(t.StartedAt));set('Finished',never?'':t.Running?gone?'':'Still running':when(t.FinishedAt));
-    set('Exit code',never||t.Running?'':t.ExitCode+(EXITS[t.ExitCode]?' ('+EXITS[t.ExitCode]+')':''));
-    set('IP address',i.NetworkSettings.IPAddress);set('Network',n);set('Working directory',g.WorkingDir||'/');set('User',g.User||'root (default)');
+    set('Created',when(i.Created));set('Started',never?'Never':when(t.StartedAt));set('Finished',never?'':live?gone?'':'Still running':when(t.FinishedAt));
+    set('Exit code',never||live?'':t.ExitCode+(EXITS[t.ExitCode]?' ('+EXITS[t.ExitCode]+')':''));
+    const p=project(s);set('Project',p&&p+(label(s,'service')?', service '+label(s,'service'):''));for(const e of[facts.Project.parentNode,facts.Project.parentNode.previousSibling])e.hidden=!p;
+    set('Restart policy',(RESTARTS[rp.Name]||RESTARTS.no)+(rp.MaximumRetryCount?', '+(rp.MaximumRetryCount>1?rp.MaximumRetryCount+' times':'once')+' at most':'')+(i.RestartCount?'. Did so '+(i.RestartCount>1?i.RestartCount+' times':'once')+' since it was started':''));
+    set('Working directory',g.WorkingDir||'/');set('User',g.User||'root (default)');
     // A stopped container has no ports. Say which ones it asks for when it starts.
-    const want=n=='host'||n=='none'?[]:Object.entries(i.HostConfig.PortBindings).flatMap(([k,l])=>l.map(b=>(b.HostPort||'any')+' → '+k.split('/')[0]));
-    if(t.Running||!want.length)ports(facts.Ports,s.Ports);else{facts.Ports.dataset.k='-';facts.Ports.textContent=want.join(', ')+' while it runs'}
+    const want=n=='host'||n=='none'?[]:Object.entries(i.HostConfig.PortBindings).flatMap(([k,l])=>l.map(b=>(b.HostPort||'any')+' → '+k.replace('/tcp','')));
+    if(live||!want.length)ports(facts.Ports,s.Ports,true);else{facts.Ports.dataset.k='-';facts.Ports.textContent=want.join(', ')+' while it runs'}
     put($('rv'),reveal?'Hide values':'Show values');$('rv').hidden=!g.Env.length;
     pairs($('env'),g.Env.map(e=>{const at=e.indexOf('=');return at<0?[e,'']:[e.slice(0,at),e.slice(at+1)]}),!reveal);
-    pairs($('labels'),Object.entries(g.Labels||{}))}
+    pairs($('labels'),Object.entries(g.Labels||{}));paint_nets(i);paint_mounts(i);paint_health(i)}
   if(!log)return;
   if(gone&&log.ctl){log.ctl.abort();log.ctl=null;log.state='ended'}
   // Only an answer asked for after the stream ended can say whether the container runs again.
@@ -1018,7 +1343,7 @@ async function paint_picture(){
   put($('in'),i?image_name(i):images?'Not found':'Loading…');$('ix').hidden=!images||!!i;$('ii').hidden=!i;$('ia').hidden=!i;
   if(!i)return;
   if(pic_does?.id!=i.Id){pic_does=image_controls(i,true);pic_does.id=i.Id;$('ia').replaceChildren(...pic_does.all)}
-  pic_does.paint();put($('ir'),kept(i));used_by(ifacts['Used by'],i);
+  pic_does.paint();put($('ir'),kept(i));used_by(ifacts['Used by'],users(i));
   $('ifacts').hidden=$('ienv').hidden=!about;
   if(about?.Id==i.Id||asking==i.Id)return;
   asking=i.Id;
@@ -1048,19 +1373,20 @@ function wipe(g){
 async function connect(g){
   const me=g.ctl=new AbortController();g.state='loading';g.ran=null;log_paint();
   try{
-    const r=await call('GET','/containers/'+g.id+'/logs?stdout=1&stderr=1&follow=1&tail=1000',null,me.signal);
+    const r=await call('GET','/containers/'+g.id+'/logs?stdout=1&stderr=1&follow=1&timestamps=1&tail=1000',null,me.signal);
     const rd=r.body.getReader(),tty=/raw/.test(r.headers.get('content-type'));
     // The engine sends the last 1000 lines again, so start over instead of showing them twice.
     wipe(g);g.from={};g.state='live';log_paint();
-    let head=[],left=0,which=1,frames=0,t=performance.now();
+    let head=[],left=0,which=1,t=performance.now();const start=t;
     for(;;){
       const{done,value}=await rd.read();if(done||me.signal.aborted)break;
-      if(tty){feed(g,1,value);if(!frames++)g.older=g.lines.length>=1000}
+      if(tty)feed(g,1,value);
       // Without a terminal, output comes in frames: stream, three zeros, length, data.
       else for(let i=0;i<value.length;){
         if(!left){head.push(value[i++]);if(head.length==8){which=head[0];left=head[4]*2**24+head[5]*65536+head[6]*256+head[7];head=[]}continue}
-        const n=Math.min(left,value.length-i);feed(g,which,value.subarray(i,i+n));i+=n;left-=n;
-        if(!left&&frames++<2&&g.lines.length>=1000)g.older=true}
+        const n=Math.min(left,value.length-i);feed(g,which,value.subarray(i,i+n));i+=n;left-=n}
+      // What was there before comes at once. If that is as much as was asked for, there is probably more.
+      if(!g.older&&g.lines.length>=1000&&performance.now()-start<500)g.older=true;
       // Lines that the user is reading must not go away. If too many come in meanwhile, stop listening.
       if(g.follow)trim(g);else if(g.lines.length>KEEP*3||g.size>ROOM*3){me.abort();g.ctl=null;g.state='full';flush(g);return}
       soon(g);
@@ -1102,7 +1428,15 @@ function feed(g,n,bytes){
   const cut=t.search(/\x1b(\[[0-?]*[ -\/]*|\][^\x07\x1b]*\x1b?|[ -\/]*)$/);s.rest='';
   if(cut>=0){if(t.length-cut<4096)s.rest=t.slice(cut);t=t.slice(0,cut)}
   for(let[m]of t.matchAll(/\x1b(\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[ -\/]*[0-Z\\^-~])|[\r\n\x1b]|[^\r\n\x1b]+/g)){
-    if(m=='\n'){if(!s.line)add(g,s,n,'');s.line=null;s.cr=false}
+    // Every line begins with the time that the engine put there. It can come in pieces.
+    if(!s.said){
+      const ends=/^[\r\n\x1b]/.test(m);
+      if(!ends||s.at){
+        const at=s.at=(s.at||'')+(ends?'':m);if(!ends&&at.length<31&&/^[\dT:.Z-]*$/.test(at))continue;
+        const x=/^(\d{4}-\d\d-\d\dT[\d:]{8}\.\d{9}Z) /.exec(at),text=x?at.slice(31):at;s.said=true;s.at='';s.time=x?.[1];
+        if(!ends)m=text;else if(text)add(g,s,n,text);
+        if(!m)continue}}
+    if(m=='\n'){if(!s.line)add(g,s,n,'');s.line=null;s.cr=s.said=false;s.time=''}
     else if(m=='\r')s.cr=true;
     else if(m[0]=='\x1b'){if(/^\x1b\[[\d;:]*m$/.test(m))s.style=sgr(s.style,m.slice(2,-1))}
     else if(m=m.replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g,'')){
@@ -1111,7 +1445,7 @@ function feed(g,n,bytes){
       s.cr=false;for(let i=0;i<m.length;i+=WIDE)add(g,s,n,m.slice(i,i+WIDE))}}}
 function add(g,s,n,text){
   let l=s.line;const full=l&&l.n>=WIDE;
-  if(!l||l.gone||full){g.lines.push(l=s.line={parts:[],n:0,err:n==2,join:full});if(l.err)g.err=true}
+  if(!l||l.gone||full){g.lines.push(l=s.line={parts:[],n:0,err:n==2,join:full,t:full?'':s.time});if(l.err)g.err=true}
   if(text){const p=l.parts.at(-1);if(p&&p[1]==s.style)p[0]+=text;else l.parts.push([text,s.style]);l.n+=text.length;g.size+=text.length}
   l.rx=0;if(!l.dirty){l.dirty=true;g.dirty.push(l)}}
 // Drops the oldest lines.
@@ -1127,7 +1461,7 @@ function flush(g){
   const top=!g.follow&&g.drop.length&&g.lines.find(l=>l.el)?.el,at=top?top.offsetTop:0;
   for(const e of g.drop)e.remove();
   if(top)g.top-=at-top.offsetTop;
-  for(const l of g.dirty){l.dirty=false;if(l.gone)continue;if(!l.el)fresh.push(l.el=el('div',l.err?'err':''));l.el.replaceChildren(...l.parts.map(piece))}
+  for(const l of g.dirty){l.dirty=false;if(l.gone)continue;if(!l.el){fresh.push(l.el=el('div',l.err?'err':''));l.el.dataset.t=clock(l.t)}l.el.replaceChildren(...l.parts.map(piece))}
   g.drop=[];g.dirty=[];p.append(...fresh);settle();log_paint();g.cost=performance.now()-t}
 function settle(){const p=$('lp');if(!log||!p.clientHeight)return;p.scrollTop=log.follow?1e9:log.top;log.top=p.scrollTop}
 // Scrolling up stops following, and scrolling back to the end resumes it, unless the button stopped it.
@@ -1140,8 +1474,14 @@ function moved(){
 $('lp').onscroll=()=>{moved();log_paint()};
 new ResizeObserver(()=>{if(log?.follow)settle();light()}).observe($('lp'));
 
+// The time of a line in the zone of this computer. The day is only there if it was another one.
+function clock(t){
+  if(!t)return'';const d=new Date(t),two=n=>String(n).padStart(2,'0'),now=new Date;
+  const day=d.toDateString()==now.toDateString()?'':(d.getFullYear()==now.getFullYear()?'':d.getFullYear()+'-')+two(d.getMonth()+1)+'-'+two(d.getDate())+' ';
+  return day+[d.getHours(),d.getMinutes(),d.getSeconds()].map(two).join(':')+'.'+t.slice(20,23)}
 const text_of=l=>l.parts.map(p=>p[0]).join('');
-const log_text=()=>log.lines.map((l,i)=>(l.join||!i?'':'\n')+text_of(l)).join('')+'\n';
+// With the times shown, a copy has them too, in full.
+const log_text=()=>log.lines.map((l,i)=>(l.join||!i?'':'\n')+(l.t&&$('lp').classList.contains('times')?l.t+' ':'')+text_of(l)).join('')+'\n';
 const hits=l=>{if(l.rx!==find){l.rx=find;l.hit=find?[...text_of(l).matchAll(find)].map(m=>[m.index,m[0].length]):[]}return l.hit};
 function range(l,[at,n]){
   const r=new Range;let i=0;
@@ -1176,12 +1516,14 @@ const tool=(ic,label,on,cls)=>{const b=button('icon '+(cls||''),on);face(b,ic,la
 const flag=(name,label,on)=>{const b=button('small',on);b.append(name);b.title=label;return b};
 const follow=on=>{log.follow=on;log.auto=false;settle();log_paint()};
 const wrap=flag('Wrap','Wrap long lines',()=>{wrap.setAttribute('aria-pressed',!$('lp').classList.toggle('long'));settle();light()});
+const stamps=flag('Times','Show when each line was printed',()=>{const on=$('lp').classList.toggle('times');stamps.setAttribute('aria-pressed',on);localStorage.setItem('times',on?'on':'off');settle();light()});
+stamps.setAttribute('aria-pressed',$('lp').classList.toggle('times',localStorage.getItem('times')=='on'));
 const chase=flag('Follow','Keep the newest line in view',()=>follow(!log.follow));
 const prev=tool('up','Previous match (Shift+Enter)',()=>seek(-1)),next=tool('up','Next match (Enter)',()=>seek(1),'down');
 const save=[copier('the log',()=>log_text()),tool('down','Download the log shown here',()=>{
-  const a=el('a');a.href=URL.createObjectURL(new Blob([log_text()],{type:'text/plain'}));a.download=seen.Names[0].slice(1)+'.log';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}),
+  const a=el('a');a.href=URL.createObjectURL(new Blob([log_text()],{type:'text/plain'}));a.download=name_of(seen)+'.log';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}),
   tool('wipe','Clear this view. The log itself is kept',()=>{wipe(log);log.cleared=true;log_paint()})];
-wrap.classList.add('gap');wrap.setAttribute('aria-pressed',true);$('lt').append(prev,next,wrap,chase,...save);
+stamps.classList.add('gap');wrap.setAttribute('aria-pressed',true);$('lt').append(prev,next,stamps,wrap,chase,...save);
 $('lj').onclick=()=>{follow(true);$('lp').focus()};
 function log_paint(){
   const g=log;if(!g)return;
@@ -1208,6 +1550,23 @@ const pulls=new Map(),queue=[];let slots=3;
 // The name as the engine writes it: nginx means nginx:latest.
 const full=n=>{n=n.trim().replace(/^docker\.io\//,'').replace(/^library\/(?=[^\/]+$)/,'').replace(/:[^:\/@]+@/,'@');return/[:@][^\/]*$/.test(n)?n:n+':latest'};
 const local=n=>images?.find(i=>i.RepoTags[0]==full(n)||i.Id==n||n.length>11&&i.Id.slice(7).startsWith(n));
+// Logins for private images. They stay in this page's memory until it is closed, and go along with downloads from their registry.
+const logins=new Map,closed=e=>/needs a login|wants a login|unauthorized/i.test(e);
+const registry=n=>{const f=full(n).split('/');return f.length>1&&/[.:]|^localhost$/.test(f[0])?f[0]:'docker.io'};
+const login_for=n=>{const l=logins.get(registry(n));return l?{'X-Registry-Auth':btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(l))))}:{}};
+let signed;
+function sign_in(reg,then){
+  $('lf').reset();$('lx').textContent='';put($('hl'),'Sign in to '+(reg=='docker.io'?'Docker Hub':reg));signed={reg,then};
+  put($('lh'),(reg=='docker.io'?'Docker Hub':reg)+' gets this with downloads from this page. It is not saved, and is forgotten when you close or reload the page.');$('ld').showModal();$('lu').focus()}
+$('lf').onsubmit=async e=>{
+  e.preventDefault();const b=$('lg'),username=$('lu').value.trim(),password=$('lw').value,{reg,then}=signed;if(b.disabled)return;
+  if(!username||!password){$('lx').textContent='Enter a user name and a password.';return(username?$('lw'):$('lu')).focus()}
+  b.disabled=true;$('lx').textContent='';
+  try{
+    const l={username,password,serveraddress:reg=='docker.io'?'https://index.docker.io/v1/':reg};await call('POST','/auth',l);
+    logins.set(reg,l);$('lf').reset();$('ld').close();tell('Signed in to '+reg);if($('rd').open)audit();then?.()}
+  catch(x){$('lx').textContent=x.message}
+  b.disabled=false};
 function forget(p){p.el.remove();if(pulls.get(p.name)==p)pulls.delete(p.name)}
 // Resolves when the image is here. `watch` is told how far it is.
 function pull(name,watch){
@@ -1218,8 +1577,9 @@ function pull(name,watch){
   p.mark=el('i','spin');p.say=el('span');p.list=el('ul');
   p.run=b('small quiet',()=>open_run(name));face(p.run,'play','Run',name,'Run');
   p.again=b('small',()=>start_pull(name));face(p.again,'','Try again to download',name,'Try again');
+  p.sign=b('small',()=>sign_in(registry(name),()=>start_pull(name)));face(p.sign,'','Sign in to download',name,'Sign in');
   p.x=b('icon',()=>forget(p));face(p.x,'close','Dismiss',name,'');
-  p.el=el('div','card pull',el('div','',p.mark,el('p','',el('b','',name),p.say),p.run,p.again,p.x),p.list);
+  p.el=el('div','card pull',el('div','',p.mark,el('p','',el('b','',name),p.say),p.run,p.sign,p.again,p.x),p.list);
   pulls.set(name,p);$('pulls').prepend(p.el);tell('Downloading '+name);
   return p.work=work_pull(p)}
 async function work_pull(p){
@@ -1227,7 +1587,7 @@ async function work_pull(p){
   if(slots)slots--;else await new Promise(go=>queue.push(go));
   p.text='Contacting the registry';draw_pull(p);
   try{
-    const rd=(await call('POST','/images/create?fromImage='+encodeURIComponent(p.name))).body.getReader(),dec=new TextDecoder();let buf='',done=false;
+    const rd=(await call('POST','/images/create?fromImage='+encodeURIComponent(p.name),null,null,login_for(p.name))).body.getReader(),dec=new TextDecoder();let buf='',done=false;
     // Errors come inside the answer, as its status was sent before the download began.
     const take=l=>{
       if(!l.trim())return;
@@ -1249,7 +1609,7 @@ function draw_pull(p){
   const all=[...p.layers],done=all.filter(l=>l[1]!='Pulling fs layer').length,bad=p.end=='bad';
   if(!p.end&&all.length)p.text=done+' of '+all.length+(all.length==1?' layer':' layers')+' done';
   put(p.say,p.text);p.el.dataset.s=p.end;if(!p.end)p.watch?.(p.text);
-  if(p.end&&p.mark.tagName=='I'){const i=icon(bad?'alert':'check');p.mark.replaceWith(i);p.mark=i;p.x.hidden=false;p.again.hidden=!bad;p.run.hidden=bad}
+  if(p.end&&p.mark.tagName=='I'){const i=icon(bad?'alert':'check');p.mark.replaceWith(i);p.mark=i;p.x.hidden=false;p.again.hidden=!bad;p.sign.hidden=!bad||!closed(p.text);p.run.hidden=bad}
   p.list.hidden=!all.length||p.end=='good';
   const k=JSON.stringify([all,p.end]);
   if(p.k!=k){p.k=k;p.list.replaceChildren(...all.map(([id,s])=>{
@@ -1262,7 +1622,7 @@ $('pf').onsubmit=e=>{e.preventDefault();const n=$('pi').value.trim();if(n){$('pi
 // The run form. It is made of parts: some inputs and a line below them. test() returns what the line
 // says: {bad: wrong as typed, miss: still missing, tip: a remark, warn: true for a warning, fix: [label, do], at: input}.
 let uid=0,running=false,twice={};
-const R=k=>$('r-'+k),val=k=>R(k).value.trim(),net=()=>$('rf').elements.net.value;
+const R=k=>$('r-'+k),val=k=>R(k).value.trim(),net=()=>R('net').value;
 function part(box,ins,test){
   const w=el('small','why'),b=el('button','fix');b.type='button';b.hidden=true;b.onclick=()=>{b.fix();audit();ins[0].focus()};
   w.id='why'+ ++uid;for(const i of ins)i.setAttribute('aria-describedby',w.id);
@@ -1276,8 +1636,7 @@ function field(key,label,note,hold,test,half,more){
 // `all` also marks what is missing where the user has not been yet.
 function audit(all){
   let first=null;twice={};
-  const n=net(),off=n!='bridge';
-  $('g-ports').disabled=off;put($('nw'),n=='host'?'It shares this computer’s network. Its ports are open here without publishing, so the ports below are not used.':n=='none'?'It has no network at all, so the ports below are not used.':'It gets its own address and can reach the internet. Publish a port to reach it from outside.');
+  $('g-ports').disabled=!publishes(net());
   for(const box of $('rf').querySelectorAll('.part')){
     const p=box.bit,skip=box.closest('fieldset:disabled'),t=skip?{}:p.test()||{},e=t.bad||((all||p.left)&&t.miss)||'';
     put(p.w,e||t.tip||'');p.w.dataset.s=e?'bad':t.warn?'warn':'';
@@ -1286,14 +1645,15 @@ function audit(all){
     if((t.bad||t.miss)&&!first)first=t.at||p.ins[0]}
   for(const g of['ports','env','vols'])$('g-'+g).cols.hidden=!$('g-'+g).querySelector('.row.part');
   const set=['user','cwd','entry','host','pids'].filter(k=>val(k)).length+R('tty').checked+R('ro').checked;put($('mn'),set?' ('+set+' set)':'');
-  put($('rl'),first?'Shown once every field is filled in correctly.':'cap-docker '+plan().args.map(quote).join(' '));
+  put($('rl'),first?'Shown once every field is filled in correctly.':commands());
   $('rl').classList.toggle('dim',!!first);copy_run.setAttribute('aria-disabled',!!first);
   defaults();return first}
 
+const commands=()=>{const p=plan();return[p.first,p.args].filter(Boolean).map(a=>'cap-docker '+a.map(quote).join(' ')).join('\n')};
 const image_ok=v=>/^[a-zA-Z0-9][\w.\/:@-]*$/.test(v)&&!/\.\.|\/\//.test(v);
 const port_ok=v=>/^\d{1,5}$/.test(v)&&+v>0&&+v<65536;
 const ip_ok=v=>/^\d{1,3}(\.\d{1,3}){3}$/.test(v)&&v.split('.').every(n=>n<256);
-const every=ip=>!ip||ip=='0.0.0.0',meet=(a,b)=>every(a)||every(b)||a==b;
+const every=ip=>!ip||ip=='0.0.0.0'||ip=='::',meet=(a,b)=>every(a)||every(b)||a==b;
 const once=(kind,k)=>{const s=twice[kind]??=new Set;return s.has(k)||!s.add(k)};
 const clean=p=>'/'+p.split('/').filter(x=>x&&x!='.').join('/');
 
@@ -1309,19 +1669,20 @@ function group(id,title,note,add,cols,make){
 const small=t=>el('small','dim',t);
 const lines=id=>$('g-'+id).disabled?[]:[...$('g-'+id).querySelectorAll('.row.part')].map(r=>r.read()).filter(Boolean);
 
-group('ports','Ports','','Add port',['Address','Computer port','Container port'],(row,x,[ip='127.0.0.1',host='',to=''])=>{
+group('ports','Ports','','Add port',['Address','Computer port','Container port','Kind'],(row,x,[ip='127.0.0.1',host='',to=''])=>{
+  const u=el('select','',new Option('TCP',''),new Option('UDP','udp'));u.setAttribute('aria-label','Kind of port');
   const a=input('Address on this computer','every address',{value:ip}),h=input('Computer port','any free one',{value:host,inputMode:'numeric'}),c=input('Container port','80',{value:to,inputMode:'numeric'}),v=()=>[a,h,c].map(i=>i.value.trim());
-  a.setAttribute('list','ips');row.append(a,h,c,x);
-  row.read=()=>{const[ip,host,to]=v();return host||to?{ip,host,to}:null};
+  a.setAttribute('list','ips');row.append(a,h,c,u,x);
+  row.read=()=>{const[ip,host,to]=v();return host||to?{ip,host,to,udp:!!u.value}:null};
   part(row,[a,h,c],()=>{
     const[ip,host,to]=v();
     if(ip&&!ip_ok(ip))return{[/^[\d.]+$/.test(ip)?'miss':'bad']:'The address must be an IPv4 address, such as 127.0.0.1.',at:a};
     if(host&&!port_ok(host))return{bad:'A port is a number from 1 to 65535.',at:h};
     if(to&&!port_ok(to))return{bad:'A port is a number from 1 to 65535.',at:c};
     if(!to)return{...(host||ip!='127.0.0.1'?{miss:'Which port does the program in the container use?'}:{tip:'An empty row is left out.'}),at:c};
-    const seen=twice.ports??=[];if(host&&seen.some(s=>+s[1]==+host&&meet(s[0],ip)))return{bad:'Computer port '+host+' is already used in this form.',at:h};
-    seen.push([ip,host]);
-    const taken=host&&containers?.find(c=>c.Ports.some(p=>p.PublicPort==host&&meet(p.IP,ip))),open=!ip.startsWith('127.');
+    const seen=twice.ports??=[];if(host&&seen.some(s=>+s[1]==+host&&s[2]==u.value&&meet(s[0],ip)))return{bad:'Computer port '+host+' is already used in this form.',at:h};
+    seen.push([ip,host,u.value]);
+    const taken=host&&containers?.find(c=>c.Ports.some(p=>p.PublicPort==host&&(p.Type=='udp')==!!u.value&&meet(p.IP,ip))),open=!ip.startsWith('127.');
     return{tip:[taken?taken.Names[0].slice(1)+' uses computer port '+host+' right now.':'',open?'Other computers can reach this port.':'',host?'':'A free computer port is picked at the start.'].filter(Boolean).join(' '),
       warn:taken||open,fix:open&&['Use 127.0.0.1',()=>a.value='127.0.0.1']}})});
 
@@ -1350,31 +1711,58 @@ function say_env(t,bad){put(env_note,t);env_note.dataset.s=bad?'bad':''}
 
 group('vols','Volumes','','Add volume',['Volume name or folder','Path in the container'],(row,x)=>{
   const s=input('Volume name or folder on this computer','data or /srv/data'),d=input('Path in the container','/data'),ro=el('input'),v=()=>[s,d].map(i=>i.value.trim());ro.type='checkbox';
-  row.append(s,d,el('label','check',ro,'Read only'),x);
+  s.setAttribute('list','vols');row.append(s,d,el('label','check',ro,'Read only'),x);
   row.read=()=>{const[from,to]=v();return from||to?{from,to,ro:ro.checked}:null};
   part(row,[s,d],()=>{
     const[from,to]=v(),dir=from[0]=='/';
     if(/:/.test(from))return{bad:'A “:” is not possible here.'};
-    if(from&&!dir&&!/^[\w-]+$/.test(from))return{bad:'Start with “/” for a folder. A volume name has only letters, digits, “-” and “_”.'};
+    if(from&&!dir&&!/^[\w-][\w.-]*$/.test(from))return{bad:'Start with “/” for a folder. A volume name has only letters, digits, “-”, “_” and “.”.'};
     if(to&&to[0]!='/'||/:/.test(to))return{bad:'The path in the container must start with “/” and cannot hold “:”.',at:d};
     if(!from&&!to)return{tip:'An empty row is left out.'};
     if(!from)return{miss:'Which volume or folder?'};
     if(from.length<2&&!dir)return{miss:'A volume name needs two characters or more.'};
     if(!to||/^[\/.]+$/.test(to))return{miss:'Where should it appear in the container? “/” itself is not possible.',at:d};
     if(once('vols',clean(to)))return{bad:to+' is already used above.',at:d};
-    return{tip:dir?'A folder on this computer. It is created if it is missing.':'A named volume. It keeps its data when the container is removed.'}})});
+    return{tip:dir?'A folder on this computer. It is created if it is missing.':volumes?.some(v=>v.Name==from)?'This volume is here already, and its data is kept.':'A new volume. It keeps its data when the container is removed.'}})});
 
-$('rb').prepend(field('image','Image','','nginx:alpine',v=>!v?{miss:'Which image?'}:!image_ok(v)?{bad:'This is not an image name.'}:!images||local(v)?{}:{tip:'Not on this computer yet, so it is downloaded first.'}));
+$('rb').prepend(field('image','Image','','nginx:alpine',v=>{
+  if(!v)return{miss:'Which image?'};if(!image_ok(v))return{bad:'This is not an image name.'};if(!images||local(v))return{};
+  const reg=registry(v),l=logins.get(reg),hub=reg=='docker.io'?'Docker Hub':reg;
+  return l?{tip:'Not on this computer yet, so it is downloaded first, as '+l.username+' on '+hub+'.',fix:['Sign out',()=>logins.delete(reg)]}
+    :{tip:'Not on this computer yet, so it is downloaded first. A private image needs a login.',fix:['Sign in to '+hub,()=>sign_in(reg)]}}));
 R('image').setAttribute('list','known');
-$('g-net').before(field('name','Name','optional','picked for you',v=>/[^\w.-]/.test(v)?{bad:'Use letters, digits, “-”, “_” and “.” only.'}:v&&containers?.some(c=>c.Names[0]=='/'+v)?{bad:'Another container has this name.'}:{},true));
-$('g-net').classList.add('half');$('g-net').prepend(el('span','','Network'));
-$('g-net').after(field('cmd','Command','optional','',v=>{
+$('g-ports').before(field('name','Name','optional','picked for you',v=>/[^\w.-]/.test(v)?{bad:'Use letters, digits, “-”, “_” and “.” only.'}:v&&containers?.some(c=>c.Names[0]=='/'+v)?{bad:'Another container has this name.'}:{},true));
+// A choice from a list, as a part of the form like the others.
+function choice(key,name,options,test,more){
+  const i=el('select','',...options),l=el('label','',name),box=el('div','field half',l,more?el('div','two',i,more):i);i.id='r-'+key;l.htmlFor=i.id;
+  part(box,more?[i,more]:[i],()=>test(i.value));return box}
+const inside=n=>networks?.find(x=>x.Name==n)?.Internal,publishes=n=>n!='host'&&n!='none'&&!inside(n);
+$('g-ports').before(choice('net','Network',[new Option('Bridge','bridge',true)],n=>
+  n=='host'?{tip:'It shares this computer’s network. Its ports are open here without publishing, so the ports below are not used.'}
+  :n=='none'?{tip:'It has no network at all, so the ports below are not used.'}
+  :n=='bridge'?{tip:'It gets its own address and can reach the internet. Publish a port to reach it from outside.'}
+  :!networks||networks.some(x=>x.Name==n)?{tip:inside(n)?'It only reaches the containers on this network. The ports below are not used.':'It and the others on this network reach each other by name.'}
+  :{bad:'This network was removed.'}));
+// The networks and volumes to choose from. What is chosen stays, also if it is gone, so that the form can say so.
+function fill_form(){
+  const s=R('net'),own=networks.map(n=>n.Name).filter(n=>!BUILTIN[n]).sort(names.compare),k=own.join(),was=s.value,vols=volumes.filter(v=>!nameless(v)).map(v=>v.Name),kv=vols.join();
+  if(s.dataset.k!==k){
+    s.dataset.k=k;if(was&&!BUILTIN[was]&&!own.includes(was))own.push(was);
+    s.replaceChildren(new Option('Bridge','bridge',true),...own.map(n=>new Option(n,n)),new Option('Host','host'),new Option('None','none'));s.value=was||'bridge'}
+  if($('vols').dataset.k!==kv){$('vols').dataset.k=kv;$('vols').replaceChildren(...vols.map(n=>new Option(n)))}}
+$('g-ports').before(field('cmd','Command','optional','',v=>{
   const w=words(v);if(!w)return{miss:'A quote or a backslash is left open.'};
   return w.some(a=>/^(\|\|?|&&?|;|>>?|<)$/.test(a))&&{warn:true,tip:'No shell reads this, so “|”, “&&” and “>” are plain words. Use sh -c \'…\' for them.'}}));
 const units={m:2**20,g:2**30},unit=el('select','',new Option('MiB','m'),new Option('GiB','g'));unit.id='r-unit';unit.setAttribute('aria-label','Unit');
 const bytes=()=>Math.floor(val('mem')*units[unit.value]);
 $('g-rm').before(field('mem','Memory limit','optional, swap is not limited','no limit',v=>!v?{}:!/^\d+(\.\d+)?$/.test(v)?{bad:'Enter a number, such as 512.'}:!(bytes()>0)?{miss:'The limit must be more than 0.'}:bytes()>2**50?{bad:'That is too much.'}:bytes()<6*2**20?{warn:true,tip:'Most programs cannot start with this little.'}:{},true,{inputMode:'decimal'}));
 {const i=R('mem'),t=el('div','two');i.replaceWith(t);t.append(i,unit)}
+{const tries=input('Restarts at most','no limit',{inputMode:'numeric',id:'r-tries'});
+$('g-rm').before(choice('restart','When it exits',[new Option('Leave it stopped',''),new Option('Restart after a failure','on-failure'),new Option('Restart unless stopped','unless-stopped'),new Option('Always restart','always')],v=>{
+  tries.hidden=v!='on-failure';tries.parentNode.classList.toggle('one',tries.hidden);
+  if(v&&R('rm').checked)return{bad:'A container that is removed when it exits cannot restart.',fix:['Do not remove it',()=>R('rm').checked=false]};
+  if(v=='on-failure'&&!/^([1-9]\d{0,5})?$/.test(tries.value.trim()))return{bad:'Enter how often it may restart, or leave it empty.',at:tries};
+  return{tip:{'on-failure':'If its exit code is not 0. The number says how often at most.','unless-stopped':'Also after the engine starts again, unless you stopped it.',always:'Also after the engine starts again, even if you stopped it.'}[v]}},tries))}
 $('rm').prepend(
   field('user','User','name or number, and group','',v=>v&&!/^[^\s:]+(:[^\s:]+)?$/.test(v)?{bad:'Use a name or number, such as 1000 or 1000:1000.'}:{},true),
   field('cwd','Working directory','','',v=>v&&v[0]!='/'?{bad:'The path must start with “/”.'}:{},true),
@@ -1393,11 +1781,12 @@ async function defaults(){
 
 // What to send, and the same as a command. Both are made here together, so that they cannot differ.
 function plan(){
-  const host={},body={Image:val('image'),HostConfig:host},args=['run','-d'],n=net(),name=val('name'),add=(...a)=>args.push(...a);
+  const host={},body={Image:val('image'),HostConfig:host},args=['run','-d'],n=net(),name=val('name'),again=val('restart'),tries=+val('tries'),add=(...a)=>args.push(...a);
   if(name)add('--name',name);
   if(R('rm').checked){host.AutoRemove=true;add('--rm')}
-  if(n!='bridge'){host.NetworkMode=n;add('--network',n)}
-  for(const{ip,host:h,to}of lines('ports')){((host.PortBindings??={})[+to+'/tcp']??=[]).push({HostIp:ip,HostPort:h&&+h+''});add('-p',(ip?ip+':'+(h&&+h)+':':h?+h+':':'')+ +to)}
+  if(again){host.RestartPolicy={Name:again,MaximumRetryCount:again=='on-failure'?tries:0};add('--restart',again+(again=='on-failure'&&tries?':'+tries:''))}
+  if(n&&n!='bridge'){host.NetworkMode=n;add('--network',n)}
+  for(const{ip,host:h,to,udp}of lines('ports')){((host.PortBindings??={})[+to+(udp?'/udp':'/tcp')]??=[]).push({HostIp:ip,HostPort:h&&+h+''});add('-p',(ip?ip+':'+(h&&+h)+':':h?+h+':':'')+ +to+(udp?'/udp':''))}
   for(const[k,v]of lines('env')){(body.Env??=[]).push(k+'='+v);add('-e',k+'='+v)}
   for(const{from,to,ro}of lines('vols')){const b=from+':'+to+(ro?':ro':'');(host.Binds??=[]).push(b);add('-v',b)}
   if(val('mem')){host.Memory=bytes();add('-m',Number.isInteger(+val('mem'))?+val('mem')+unit.value:bytes()%units.m?bytes()+'b':bytes()/units.m+'m')}
@@ -1409,7 +1798,9 @@ function plan(){
   if(R('ro').checked){host.ReadonlyRootfs=true;add('--read-only')}
   if(val('entry')){body.Entrypoint=[val('entry')];add('--entrypoint',val('entry'))}
   const cmd=words(val('cmd'));if(cmd.length)body.Cmd=cmd;add(body.Image,...cmd);
-  return{name,body,args}}
+  // The command line asks for the password itself.
+  const reg=registry(body.Image),l=!local(body.Image)&&logins.get(reg),first=l?['login','-u',l.username,...(reg=='docker.io'?[]:[reg])]:null;
+  return{name,body,args,first}}
 
 function clear_run(){
   $('rf').reset();for(const r of $('rf').querySelectorAll('.row.part'))r.remove();
@@ -1442,7 +1833,7 @@ $('rf').onsubmit=async e=>{
     const gone=body.HostConfig.AutoRemove&&await get('/containers/'+id+'/json').then(()=>false,x=>x.status==404),here=$('rd').open;
     toast('good',gone?what+' has finished and was removed':'Started '+what);for(const w of warn)toast('warn',w);
     clear_run();$('rd').close();if(here&&!gone)location.hash=address(id)
-  }catch(x){$('rw').textContent=x.message;if(!$('rd').open)toast('bad',(name||body.Image)+' was not started: '+x.message)}
+  }catch(x){$('rw').textContent=x.message+(closed(x.message)&&!local(body.Image)?'\nIf it is private, sign in below its name.':'');if(closed(x.message))$('rb').scrollTop=0;if(!$('rd').open)toast('bad',(name||body.Image)+' was not started: '+x.message)}
   running=$('rb').inert=false;g.setAttribute('aria-disabled',false);say('Run');audit();refresh()};
 
 take_token();route();refresh();

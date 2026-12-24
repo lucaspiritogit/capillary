@@ -1,0 +1,145 @@
+/// Keeps a port of this Mac open for every port that containers publish. Only programs on this Mac can use it, unless
+/// the port was published on 0.0.0.0 by name. This is a process of its
+/// own, which cannot reach the VM, so it hands new connections to the program that has the VM.
+namespace vm
+
+const LOOPBACK: u32 = 2130706433
+const EADDRINUSE: i32 = 48
+const EMFILE: i32 = 24
+/// Added to a port that is for UDP.
+pub const UDP: u32 = 65536
+
+/// `port` can have `UDP` in it. Other computers may use one that is `public`.
+@derive(Copy) struct Door { port: u32, fd: i32, public: bool }
+
+/// The guest sends all published ports over `list` after every change. New connections go to `out`.
+pub fn keep_ports(list: i32, out: i32, notes: str) needs { C, std.os.Libc } {
+    let block = C.calloc(1, 128)
+    let doors: Vec<Door> = []
+    let flows: Vec<Flow> = []
+    // Every port takes a descriptor, and macOS starts programs with 256.
+    let limits: [u64; 2] = [0; 2]
+    let _ = (try C.getrlimit(8, mut limits)).ok()
+    limits[0] = std.num.min<u64>(limits[1], 10240)
+    let _ = (try C.setrlimit(8, limits)).ok()
+    // Clients that were handed over. macOS can cut off a connection that is closed here before the
+    // other process has received it, so that process answers with a byte for each one.
+    let given: Vec<i32> = []
+    let got = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let wait: Vec<PollFd> = [pollfd(list), pollfd(out)]
+        for d in doors { wait.push(pollfd(d.fd)) }
+        for f in flows { wait.push(flow_poll(f)) }
+        let fixed = doors.len() + 2
+        let _ = (try C.poll(mut wait, if flows.is_empty() { -1 } else { 5000 })).ok()
+        if wait[1].revents != 0 {
+            let n = C.read(out, mut buf) ?? 0
+            if n <= 0 { return }
+            for i in 0..n.to_u64() { let _ = C.close(given[i]) }
+            given = given.slice(n.to_u64(), given.len())
+        }
+        // From the last one, because one that ends goes from the list.
+        for back in 0..flows.len() {
+            let i = flows.len() - 1 - back
+            if wait[fixed + i].revents != 0 && !move_on(mut flows[i]) { forget(mut flows, i) }
+        }
+        for i in 0..doors.len() {
+            if wait[i + 2].revents == 0 { continue }
+            if doors[i].port >= UDP {
+                for its in hear(mut flows, doors[i].fd, doors[i].public) { give(block, out, its, doors[i].port); given.push(its) }
+                continue
+            }
+            let client = C.accept(doors[i].fd, 0, 0) ?? -1
+            if client < 0 { continue }
+            if !doors[i].public && !local(client) { let _ = C.close(client); continue }
+            give(block, out, client, doors[i].port)
+            given.push(client)
+        }
+        if !flows.is_empty() { tidy(mut flows, [d.fd for d in doors]) }
+        if wait[0].revents == 0 { continue }
+        let n = C.read(list, mut buf) ?? 0
+        if n <= 0 { return }
+        got.push_bytes(buf[0..n.to_u64()])
+        loop {
+            let d = got.view_of()
+            let end = std.bytes.find(d, 0, d.len(), "\0")
+            if end == d.len() { break }
+            let text = std.text.from_utf8_lossy(d[0..end])
+            got.consume(end + 1)
+            update(mut doors, text, notes)
+            tidy(mut flows, [d.fd for d in doors])
+        }
+    }
+}
+
+/// Opens and closes ports to match the guest's list. What cannot be opened goes into the file `notes`.
+fn update(mut doors: Vec<Door>, text: str, notes: str) needs { C, std.os.Libc } {
+    let published = [l.split(" ") for l in text.lines() if l != ""]
+    let ports = [(std.num.parse_u16(p[0]) ?? 0).to_u32() + (if p[1] == "udp" { UDP } else { 0 }) for p in published]
+    let stays = [ports.find_index({ p => p == d.port }) is .Some(i) && (published[i][2] == "0.0.0.0") == d.public for d in doors]
+    let kept: Vec<Door> = []
+    for i in 0..doors.len() { if stays[i] { kept.push(doors[i]) } else { let _ = C.close(doors[i].fd) } }
+    doors = kept
+    let problems = ""
+    for i in 0..ports.len() {
+        let port = ports[i]
+        let why = ""
+        let public = published[i][2] == "0.0.0.0"
+        if !public && published[i][2] != "127.0.0.1" {
+            why = "only 127.0.0.1 and 0.0.0.0 work as addresses here, not ${published[i][2]}"
+        } else if ports.find_index({ p => p == port }) != .Some(i) {
+            why = "another container publishes it too"
+        } else if doors.find_index({ d => d.port == port }).is_none() {
+            let number = (port % UDP).to_u16()
+            match (try { if port >= UDP { open_datagrams(number, public)? } else { open_port(number, public)? } }) {
+                .Ok(fd) => doors.push(Door { port, fd, public })
+                .Err(e) => why = if e.code == EMFILE { "so many ports cannot be open at a time" } else if e.code == EADDRINUSE { "another program on this Mac uses it. Stop that program, then restart the container" } else { "errno ${e.code}" }
+            }
+        }
+        if why != "" { problems.push("Port ${port % UDP}${if port >= UDP { "/udp" } else { "" }} of ${published[i][3]} is not open: $why.\n") }
+    }
+    if problems != "" { say(problems.trim()) }
+    write_file(notes, problems)
+}
+
+fn open_port(port: u16, public: bool) -> i32 needs { C, std.os.Libc } fails { std.os.Errno } {
+    // macOS lets two programs listen on one port if only one of them does so on all addresses.
+    if (try std.os.tcp_connect(LOOPBACK, port, .None)) is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: EADDRINUSE }
+    }
+    // Without root, macOS opens the ports below 1024 only on all addresses. `local` then keeps other
+    // computers out.
+    std.os.into_raw(std.os.tcp_listen(if public || port < 1024 { 0 } else { LOOPBACK }, port, 512)?)
+}
+
+/// Whether a client connected to 127.0.0.1, which only programs on this Mac can do.
+fn local(client: i32) -> bool needs { C } {
+    let at: [u8; 16] = [0; 16]
+    let len: [u32; 1] = [16]
+    let _ = (try C.getsockname(client, mut at, mut len)).ok()
+    at[4] == 127
+}
+
+/// The memory of a message that carries a port and, next to it, a descriptor: a `msghdr`, the place
+/// it says the data is, the data, and a `cmsghdr`.
+fn message(block: Obj, port: u32, fd: i32) -> [u64; 11] {
+    [0, 0, block.raw + 48, 1, block.raw + 72, 16, block.raw + 64, 8, port.to_u64(), 0xffff_0000_0010, (fd.to_u64() << 32) + 1]
+}
+
+/// Sends a copy of descriptor `client` to another process.
+fn give(block: Obj, out: i32, client: i32, port: u32) needs { C } {
+    C.store(block, message(block, port, client), 88)
+    let _ = (try C.sendmsg(out, block, 0)).ok()
+}
+
+/// Receives what `give` sent, and says so: the descriptor and the port. None if the other process has ended.
+pub fn take(block: Obj, from: i32) -> Option<(i32, u32)> needs { C } {
+    let m = message(block, 0, 0)
+    C.store(block, m, 88)
+    if (C.recvmsg(from, block, 0) ?? 0) != 8 { return .None }
+    C.load(mut m, block, 88)
+    let _ = (try C.write(from, [0u8])).ok()
+    .Some(((m[10] >> 32).to_i32(), (m[8] & 0xffff_ffff).to_u32()))
+}
