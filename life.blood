@@ -11,6 +11,8 @@ namespace capillary
 
 /// While this is there, containers that end stay down. The Mac app's VM uses it to shut down.
 pub const STOPPING: str = "/run/capillary.stopping"
+/// Is there if the Mac app's VM had only stopped because nothing ran, and was needed again.
+const WOKEN: str = "/run/capillary.woken"
 
 /// A time in a file, in nanoseconds since 1970, or 0. Older engines wrote seconds.
 fn time_in(path: str) -> i64 needs { C } { let t = count_in(path); if t < 1000000000000 { t * 1000000000 } else { t } }
@@ -86,11 +88,11 @@ pub fn ended(s: Spec, again: Option<i64>) needs { C, std.sys.Fs } {
 }
 
 /// Lets the restart policy start a container again after the engine itself started.
-/// As in Docker, only `always` overrules that someone stopped it.
+/// As in Docker, only `always` overrules that someone stopped it. On a Mac, nothing is to start just because the VM slept.
 pub fn resume(s: Spec) needs { C, std.sys.Fs } {
     let dir = cdir(s.id)
     let _ = (try C.unlink(z("${dir}/restarting"))).ok()
-    if !exists("${dir}/started") || !wants(s, exit_of(s.id) ?? 0) || (s.restart != "always" && exists("${dir}/manual")) { return }
+    if exists(WOKEN) || !exists("${dir}/started") || !wants(s, exit_of(s.id) ?? 0) || (s.restart != "always" && exists("${dir}/manual")) { return }
     for f in ["manual", "delay"] { let _ = (try C.unlink(z("${dir}/${f}"))).ok() }
     let _ = (try { spit("${dir}/restarting", "1")?; plan("start", s.id, 0)? }).ok()
 }

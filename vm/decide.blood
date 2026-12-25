@@ -1,5 +1,4 @@
-/// What the program decides, without doing it: its options, when the VM sleeps, and how much memory it has. Nothing here
-/// needs a Mac, so `blood test` checks it anywhere.
+/// The options of the program. Nothing here needs a Mac, so `blood test` checks it anywhere.
 namespace vm
 
 /// Memory and disk are in MB, `sleep` in seconds. A `disk` of 0 leaves it as it is, and a `sleep` of 0 never sleeps.
@@ -74,64 +73,3 @@ pub fn disk_size(now: u64, want: u64) -> Option<u64> {
     if now == 0 { return .Some(if want == 0 { NEW_DISK } else { want }) }
     if want == 0 { .Some(now) } else if want < now { .None } else { .Some(want) }
 }
-
-/// What the guest said in a record that begins with `now`: see `guest/memory.blood`. Memory is in MB.
-@derive(Copy) pub struct Report { running: u64, due: u64, changes: u64, back: u64, used: u64, stall: u64 }
-
-pub fn read_report(line: str) -> Option<Report> {
-    let n: Vec<u64> = []
-    let words = line.trim().split(" ")
-    if words.len() != 7 || words[0] != "now" { return .None }
-    for w in words.slice(1, 7) {
-        let v: Option<u64> = try std.num.parse_u64(w)
-        if v is .Some(x) { n.push(x) } else { return .None }
-    }
-    .Some(Report { running: n[0], due: n[1], changes: n[2], back: n[3], used: n[4], stall: n[5] })
-}
-
-/// How large the guest's memory should be, in MB, if it can do without `back`. Whatever it says, it keeps enough to run.
-pub fn target(size: u64, back: u64) -> u64 { std.num.max<u64>(if back < size { size - back } else { 0 }, std.num.min<u64>(size, 256)) }
-
-/// `Settling`: the guest gets ready for its pause. `Pausing` and `Waking` last until the system has done it.
-@derive(Copy, Eq) pub enum Mood { Awake, Settling, Pausing, Asleep, Waking }
-
-@derive(Copy) pub enum Event {
-    /// From time to time. `idle` if nothing has happened for long enough.
-    Tick { idle: bool }
-    /// Somebody wants to connect.
-    Client
-    /// The guest's answer: whether it may be paused.
-    Rested { yes: bool }
-    Paused { ok: bool }
-    Resumed
-    /// The guest's clock is right again, or it took too long to say so.
-    ClockSet
-    /// This program was asked to end.
-    Stop
-}
-
-/// What to do about an event: ask the guest to get `ready`, `pause` or `resume` the VM, tell the guest that it is awake
-/// (`greet`), or ask it to shut down (`off`).
-@derive(Copy) pub struct Step { mood: Mood, ready: bool = false, pause: bool = false, resume: bool = false, greet: bool = false, off: bool = false }
-
-pub fn step(mood: Mood, stopping: bool, event: Event) -> Step {
-    let same = Step { mood }
-    match event {
-        .Tick { idle } => if mood == .Awake && idle && !stopping { Step { mood: .Settling, ready: true } } else { same }
-        // While it only gets ready, whoever connects is passed on at once.
-        .Client => if mood == .Settling { Step { mood: .Awake, greet: true } } else if mood == .Asleep && !stopping { Step { mood: .Waking, resume: true } } else { same }
-        .Rested { yes } => if mood != .Settling { same } else if yes && !stopping { Step { mood: .Pausing, pause: true } } else { Step { mood: .Awake, greet: yes } }
-        .Paused { ok } => if mood != .Pausing { same } else if !ok { Step { mood: .Awake, greet: !stopping, off: stopping } } else if stopping { Step { mood: .Waking, resume: true } } else { Step { mood: .Asleep } }
-        .Resumed => if mood != .Waking { same } else if stopping { Step { mood: .Awake, off: true } } else { Step { mood, greet: true } }
-        .ClockSet => if mood == .Waking { Step { mood: .Awake, off: stopping } } else { same }
-        // A guest that is paused cannot shut down.
-        .Stop => if mood == .Asleep { Step { mood: .Waking, resume: true } } else if mood == .Awake || mood == .Settling { Step { mood, off: true } } else { same }
-    }
-}
-
-/// Which doors nobody watches in a mood: 1 for the engine's socket, 2 for published ports and 4 for the window's own socket.
-/// Clients then wait in the system's queue. The window only looks, so it wakes nobody.
-pub fn shut(mood: Mood) -> u64 { if mood == .Awake || mood == .Settling { 0 } else if mood == .Asleep { 4 } else { 7 } }
-
-/// Whether the VM may sleep, `quiet` seconds after something happened last.
-pub fn is_idle(limit: u64, quiet: u64, report: Report, connected: bool) -> bool { limit > 0 && quiet >= limit && !connected && report.running == 0 && report.due == 0 }

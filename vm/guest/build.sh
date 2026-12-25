@@ -59,7 +59,7 @@ install -m 755 init out/root/init
 
 # Kernel modules, each after the ones it depends on.
 mods=$(echo out/alpine/lib/modules/*)
-for m in virtio_blk ext4 overlay binfmt_misc virtio_net af_packet virtiofs vmw_vsock_virtio_transport virtio_balloon virtio-rng gpio-pl061 \
+for m in virtio_blk ext4 overlay binfmt_misc virtio_net af_packet virtiofs vmw_vsock_virtio_transport virtio-rng gpio-pl061 \
     bridge veth nft_compat nft_chain_nat xt_conntrack xt_MASQUERADE \
     xt_nat xt_tcpudp xt_addrtype nf_conntrack_netlink; do
     awk -v m="/$m.ko.gz:" 'index($1, m) { for (i = NF; i > 1; i--) print $i; sub(":", "", $1); print $1; ok = 1 } END { exit !ok }' \

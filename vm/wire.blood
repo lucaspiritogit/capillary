@@ -1,0 +1,342 @@
+/// The VM's second network card. Its other end is a socket of this program, where every message is one frame, so nothing here
+/// needs macOS's permission for the local network. Every client of a published port, or of the engine, becomes a connection that
+/// this side opens to the guest: its kernel does the rest, and leads it to a container by itself.
+///
+/// This speaks just enough IP and TCP for that. Frames hardly ever get lost here, so if one does, this sends everything again from the
+/// last byte that has arrived. But some from the guest overtake others, because it has several processors.
+namespace vm
+
+/// The guest's own address, where the engine is. Published ports are on 127.0.0.1, as for programs inside of the guest. Nobody
+/// else has an address like this: they are only for examples.
+const GUEST: u32 = 0xc000_0202
+/// The guest's hardware address on this card. The network card has the same one.
+pub const CARD: str = "02:00:00:00:00:02"
+const HEAD: u64 = 34
+/// The largest packet, and the most data in one of TCP.
+pub const MTU: u64 = 65535
+const MOST: u64 = 65495
+/// What a connection holds in each direction. The guest never sends more than fits, and all of it has to fit into `BUFFER` too.
+const ROOM: u64 = 1_048_576
+pub const BUFFER: i32 = 4_194_304
+/// Windows are counted in steps of 256 bytes.
+const SHIFT: u32 = 8
+/// How long to wait for an answer before sending again, in nanoseconds, and how often. The wait doubles each time.
+const PATIENCE: u64 = 200_000_000
+const TRIES: u32 = 8
+const FIN: u8 = 1
+const SYN: u8 = 2
+const RST: u8 = 4
+const ACK: u8 = 16
+
+/// `out` and `got` have room for a frame each. `full` says that a frame did not go out.
+pub struct Wire { fd: i32, out: std.bytes.Bytes, got: std.bytes.Bytes, full: bool = false }
+
+/// Bytes that wait. To take some from the front moves the others only now and then.
+struct Queue { bytes: std.bytes.Bytes, at: u64 = 0 }
+
+fn Queue.len(q: Queue) -> u64 { q.bytes.len() - q.at }
+fn Queue.view(q: Queue) -> [u8] { q.bytes.view_of()[q.at..q.bytes.len()] }
+fn Queue.drop(mut q: Queue, n: u64) {
+    q.at += n
+    if q.at == q.bytes.len() || q.at >= ROOM { q.bytes.consume(q.at); q.at = 0 }
+}
+
+/// What came from the guest too early. `last` says that it is the end.
+struct Part { number: u32, last: bool, bytes: std.bytes.Bytes }
+/// So many can wait.
+const EARLY: u64 = 64
+
+/// A client and its connection to the guest. `id` stands for this side's address and port there.
+pub struct Conn {
+    client: i32, id: u32, to: u32, port: u16
+    /// Whether it keeps the VM from resting.
+    counts: bool
+    open: bool = false
+    over: bool = false
+    /// What the client sent and the guest does not have yet. It begins at number `una`, and `next` is the first one not sent.
+    out: Queue, una: u32, next: u32
+    /// How much the guest takes, and how much of it in one packet.
+    window: u64 = 0, shift: u32 = 0, most: u64 = 536
+    /// The client has finished, the guest was told, and it knows.
+    eof: bool = false, fin: bool = false, done: bool = false
+    /// What the guest sent and the client did not take yet. `seen` is the number that comes next, and `edge` how far the guest may go.
+    into: Queue, seen: u32 = 0, edge: u32 = 0, later: Vec<Part> = []
+    /// The guest has finished, and the client was told.
+    ended: bool = false, shut: bool = false
+    /// The guest waits to hear what has arrived.
+    owes: bool = false
+    /// The same answer so many times, when to send again or 0, and how often that was in vain.
+    same: u32 = 0, due: u64 = 0, tries: u32 = 0
+}
+
+pub fn Wire.new(fd: i32) -> Wire { Wire { fd, out: std.bytes.Bytes.zeroed(HEAD + MTU), got: std.bytes.Bytes.zeroed(HEAD + MTU) } }
+
+/// Starts a connection to the engine, or to a published port if there is one.
+pub fn Conn.new(client: i32, id: u32, port: u16, counts: bool, now: u64) -> Conn {
+    let first = (now / 1024 & 0xffff_ffff).to_u32()
+    let empty = Queue { bytes: std.bytes.Bytes.new() }
+    Conn { client, id, to: if port == 0 { GUEST } else { LOOPBACK }, port: if port == 0 { 1 } else { port }, counts, out: Queue { bytes: std.bytes.Bytes.new() }, una: first, next: first, into: move empty }
+}
+
+/// The number after `id`. The same one comes again after 14 million others, when the guest has long forgotten it.
+fn next_id(id: u32) -> u32 { (id + 1) % (230 * 64000) }
+fn port_of(id: u32) -> u16 { (1024 + id % 64000).to_u16() }
+
+/// How far number `a` is ahead of `b`. They start again after the last one.
+@overflow(wrap)
+fn ahead(a: u32, b: u32) -> u64 { (a - b).to_u64() }
+@overflow(wrap)
+fn plus(a: u32, n: u64) -> u32 { a + (n & 0xffff_ffff).to_u32() }
+
+/// The sum that IP and TCP check, before the last step.
+@overflow(wrap)
+fn sum(b: [u8], start: u64) -> u64 {
+    let s = start
+    let i: u64 = 0
+    while i + 8 <= b.len {
+        let w = std.bytes.load_u64_le(b, i)
+        s += w
+        if s < w { s += 1 }
+        i += 8
+    }
+    let last: u64 = 0
+    let by: u64 = 0
+    while i < b.len { last |= b[i].to_u64() << by; by += 8; i += 1 }
+    s += last
+    if s < last { s + 1 } else { s }
+}
+
+fn seal(mut b: std.bytes.Bytes, at: u64, s: u64) {
+    let r = (s >> 32) + (s & 0xffff_ffff)
+    for _ in 0..3u32 { r = (r >> 16) + (r & 0xffff) }
+    b.put_u16_le(at, (0xffff - r).to_u16())
+}
+
+/// Sends the packet whose content is in `out` behind the first `HEAD` bytes, which this fills in. False if there is no room for it now.
+fn Wire.send(mut w: Wire, id: u32, to: u32, proto: u8, size: u64) -> bool needs { C } {
+    let hard: [u8; 14] = [2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 8, 0]
+    for i in 0..14u64 { w.out.set(i, hard[i]) }
+    w.out.put_u16_be(14, 0x4500)
+    w.out.put_u16_be(16, (size + 20).to_u16())
+    w.out.put_u32_be(18, 0x4000) // It is never cut into pieces.
+    w.out.put_u16_be(22, 0x4000 + proto.to_u16())
+    w.out.put_u16_be(24, 0)
+    w.out.put_u32_be(26, 0xc000_0210 + id / 64000)
+    w.out.put_u32_be(30, to)
+    let s = sum(w.out.view_range(14, HEAD), 0)
+    seal(mut w.out, 24, s)
+    if proto == 6 {
+        let pseudo: [u8; 4] = [0, 6, (size / 256).to_u8(), (size % 256).to_u8()]
+        let t = sum(w.out.view_range(26, HEAD + size), sum(pseudo, 0))
+        seal(mut w.out, HEAD + 16, t)
+    }
+    let ok = (try C.write(w.fd, w.out.view_range(0, HEAD + size))).is_ok()
+    if !ok { w.full = true }
+    ok
+}
+
+/// Sends `n` bytes of what waits, from `from` on, with the state of the connection.
+fn Conn.send(mut c: Conn, mut w: Wire, flags: u8, number: u32, from: u64, n: u64) -> bool needs { C } {
+    let head: u64 = if flags & SYN != 0 { 28 } else { 20 }
+    let room = if c.into.len() < ROOM { ROOM - c.into.len() } else { 0 }
+    w.out.put_u16_be(HEAD, port_of(c.id))
+    w.out.put_u16_be(HEAD + 2, c.port)
+    w.out.put_u32_be(HEAD + 4, number)
+    w.out.put_u32_be(HEAD + 8, c.seen)
+    w.out.set(HEAD + 12, (head * 4).to_u8())
+    w.out.set(HEAD + 13, flags)
+    w.out.put_u16_be(HEAD + 14, (room >> SHIFT).to_u16())
+    w.out.put_u32_be(HEAD + 16, 0)
+    // How large packets may be, and the steps of the window.
+    if head > 20 { w.out.put_u32_be(HEAD + 20, 0x0204_0000 + MOST.to_u32()); w.out.put_u32_be(HEAD + 24, 0x0103_0300 + SHIFT) }
+    if n > 0 { w.out.copy_from_slice(HEAD + head, c.out.view(), from, n) }
+    if !w.send(c.id, c.to, 6, head + n) { return false }
+    c.edge = plus(c.seen, room)
+    c.owes = false
+    true
+}
+
+/// Sends what the guest has room for.
+fn Conn.push(mut c: Conn, mut w: Wire, now: u64) needs { C } {
+    if !c.open {
+        if c.una == c.next && c.send(mut w, SYN, c.una, 0, 0) { c.next = plus(c.una, 1) }
+    } else {
+        while !c.fin {
+            let (sent, have) = (ahead(c.next, c.una), c.out.len())
+            let room = if c.window > sent { c.window - sent } else { 0 }
+            let n = std.num.min<u64>(std.num.min<u64>(have - sent, c.most), room)
+            let end = c.eof && sent + n == have
+            // A small part would only be more work, unless nothing else is on the way.
+            if !end && (n == 0 || (n == room && n < c.most && sent > 0)) { break }
+            if !c.send(mut w, if end { ACK | FIN } else { ACK }, c.next, sent, n) { break }
+            c.next = plus(c.next, if end { n + 1 } else { n })
+            c.fin = end
+        }
+        if c.owes { let _ = c.send(mut w, ACK, c.next, 0, 0) }
+    }
+    if c.due == 0 && (c.next != c.una || c.out.len() > 0) { c.due = now + (PATIENCE << c.tries) }
+}
+
+/// No answer came in time: starts again after the last byte that has arrived.
+fn Conn.again(mut c: Conn, mut w: Wire) needs { C } {
+    c.due = 0
+    c.tries += 1
+    if c.tries > TRIES { c.reset(mut w); return }
+    // Without room there, this asks for news with a number that is too old.
+    if c.open && c.window == 0 { let _ = c.send(mut w, ACK, plus(c.una, 0xffff_ffff), 0, 0) }
+    c.next = c.una
+    c.fin = false
+}
+
+/// Ends it at once. The guest hears it only here, so this waits for room.
+fn Conn.reset(mut c: Conn, mut w: Wire) needs { C } {
+    let none: [PollFd; 0] = []
+    for _ in 0..100u32 { if c.send(mut w, RST | ACK, c.next, 0, 0) { break }; let _ = (try C.poll(mut none, 1)).ok() }
+    c.over = true
+}
+
+/// Takes in the TCP packet from `at` to `end` of the frame that came.
+fn Conn.hear(mut c: Conn, mut w: Wire, at: u64, end: u64) needs { C } {
+    let b = w.got.view_of()
+    let flags = b[at + 13]
+    let data = at + (b[at + 12] / 16).to_u64() * 4
+    if data < at + 20 || data > end { return }
+    if flags & RST != 0 { c.over = true; return }
+    let (number, answer) = (std.bytes.load_u32_be(b, at + 4), std.bytes.load_u32_be(b, at + 8))
+    let window = std.bytes.load_u16_be(b, at + 14).to_u64()
+    if !c.open {
+        if flags & (SYN | ACK) != SYN | ACK || answer != c.next { return }
+        let i = at + 20
+        while i + 1 < data && b[i] != 0 {
+            if b[i] == 1 { i += 1; continue }
+            if b[i] == 2 && i + 4 <= data { c.most = std.num.clamp<u64>(std.bytes.load_u16_be(b, i + 2).to_u64(), 64, MOST) }
+            if b[i] == 3 && i + 3 <= data { c.shift = std.num.min<u32>(b[i + 2].to_u32(), 14) }
+            i += std.num.max<u64>(b[i + 1].to_u64(), 2)
+        }
+        c.seen = plus(number, 1)
+        c.una = answer
+        c.window = window
+        c.open = true
+        c.owes = true
+        c.due = 0
+        c.tries = 0
+        return
+    }
+    let got = ahead(answer, c.una)
+    let most = c.out.len() + (if c.eof { 1 } else { 0 })
+    if flags & ACK != 0 && got <= most {
+        c.tries = 0
+        if got > 0 {
+            if got > c.out.len() { c.done = true }
+            c.out.drop(std.num.min<u64>(got, c.out.len()))
+            if got > ahead(c.next, c.una) { c.next = answer; c.fin = c.done }
+            c.una = answer
+            c.same = 0
+            c.due = 0
+        } else if end == data && window << c.shift == c.window && c.next != c.una {
+            c.same += 1
+            // The guest got something after a gap.
+            if c.same == 3 { c.next = c.una; c.fin = false }
+        }
+        c.window = window << c.shift
+    }
+    let size = end - data
+    let last = flags & FIN != 0
+    // Without data, an old number only asks whether this side is still there.
+    if size == 0 && !last { if number != c.seen && ahead(c.seen, number) < ROOM { let _ = c.send(mut w, ACK, c.next, 0, 0) }; return }
+    // If this is too early or too old, the guest hears where to go on.
+    let early = ahead(number, c.seen)
+    if early > 0 && early < ROOM && c.later.len() < EARLY {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(b[data..end])
+        c.later.push(Part { number, last, bytes: move bytes })
+    }
+    if early > 0 && ahead(c.seen, number) >= size + (if last { 1 } else { 0 }) { let _ = c.send(mut w, ACK, c.next, 0, 0); return }
+    c.owes = true
+    let ok = c.take(number, last, b[data..end])
+    while ok && c.later.find_index({ p => ahead(p.number, c.seen) == 0 || ahead(p.number, c.seen) >= ROOM }) is .Some(i) {
+        let p = c.later.remove(i) ?? break
+        ok = c.take(p.number, p.last, p.bytes.view_of())
+    }
+    if !ok { c.reset(mut w) }
+}
+
+/// Takes in what begins at `number` or before it. What this has already is skipped. False if the client is gone.
+fn Conn.take(mut c: Conn, number: u32, last: bool, bytes: [u8]) -> bool needs { C } {
+    let old = ahead(c.seen, number)
+    if old >= bytes.len + (if last { 1 } else { 0 }) { return true }
+    c.seen = plus(c.seen, bytes.len - old + (if last { 1 } else { 0 }))
+    if last { c.ended = true }
+    old == bytes.len || c.deliver(bytes[old..bytes.len])
+}
+
+/// Passes on what the guest sent. What the client does not take now waits. False if it is gone.
+fn Conn.deliver(mut c: Conn, bytes: [u8]) -> bool needs { C } {
+    let put: u64 = 0
+    if c.into.len() == 0 {
+        let n = write_some(c.client, bytes)
+        if n < 0 { return false }
+        put = n.to_u64()
+    }
+    c.into.bytes.push_bytes(bytes[put..bytes.len])
+    true
+}
+
+/// How much was written, or -1 if the other side is gone.
+fn write_some(to: i32, bytes: [u8]) -> i64 needs { C } {
+    try { C.write(to, bytes)? } catch { std.os.Errno { code } => if later(code) { 0 } else { -1 } }
+}
+
+/// Whether an error only means to try again. The last one is ENOBUFS: macOS has no memory for sockets right now.
+fn later(code: i32) -> bool { code == std.os.EAGAIN || code == std.os.EINTR || code == 55 }
+
+/// Whether only the client has finished sending. It may also have left, which `poll` does not report.
+pub fn Conn.halved(c: Conn) -> bool { c.eof && !c.ended }
+
+/// What to wait for on the client's side.
+pub fn Conn.wants(c: Conn) -> PollFd {
+    let read = c.open && !c.eof && c.out.len() < ROOM
+    let write = c.into.len() > 0
+    PollFd { fd: if read || write { c.client } else { -1 }, events: (if read { POLLIN } else { 0 }) | (if write { POLLOUT } else { 0 }), revents: 0 }
+}
+
+/// Moves on whatever can. `ready` is what `poll` said about the client, and `buf` is memory.
+pub fn Conn.turn(mut c: Conn, mut w: Wire, ready: i16, now: u64, mut buf: [u8]) needs { C } {
+    // The guest has refused the connection, or the client is gone.
+    if c.over { return }
+    if c.into.len() > 0 && ready & (POLLOUT | POLLGONE) != 0 {
+        let n = write_some(c.client, c.into.view())
+        if n < 0 { c.reset(mut w); return }
+        c.into.drop(n.to_u64())
+        // The guest waits for this if there was no room.
+        if ahead(plus(c.seen, ROOM - std.num.min<u64>(c.into.len(), ROOM)), c.edge) >= ROOM / 2 { c.owes = true }
+    }
+    if ready & (POLLIN | POLLGONE) != 0 && c.open && !c.eof && c.out.len() < ROOM {
+        let n = try { C.read(c.client, mut buf)? } catch { std.os.Errno { code } => if later(code) { -1 } else { -2 } }
+        if n == -2 { c.reset(mut w); return }
+        if n == 0 { c.eof = true }
+        if n > 0 { c.out.bytes.push_bytes(buf[0..n.to_u64()]) }
+    }
+    if c.ended && c.into.len() == 0 && !c.shut { let _ = C.shutdown(c.client, 1); c.shut = true }
+    if c.due != 0 && now >= c.due { c.again(mut w); if c.over { return } }
+    c.push(mut w, now)
+    if c.shut && c.done { c.over = true }
+}
+
+/// Takes in all frames that wait, or many of them.
+pub fn hear_all(mut w: Wire, mut conns: Vec<Conn>, mut flows: Vec<Flow>) needs { C } {
+    for _ in 0..64u32 {
+        let n = (C.read(w.fd, mut w.got.slice_mut(0, HEAD + MTU)) ?? 0).to_u64()
+        if n == 0 { return }
+        let b = w.got.view_of()
+        // Anything else, such as a question for this side's address, is of no interest.
+        if n < HEAD + 8 || b[12] != 8 || b[13] != 0 || b[14] != 0x45 { continue }
+        let end = 14 + std.bytes.load_u16_be(b, 16).to_u64()
+        let port = std.bytes.load_u16_be(b, HEAD + 2).to_u32()
+        if end > n || end < HEAD + 8 || b[33] < 16 || port < 1024 { continue }
+        let id = (b[33].to_u32() - 16) * 64000 + port - 1024
+        if b[23] == 17 { answer(mut flows, id, b[HEAD + 8..end]) } else if b[23] == 6 && end >= HEAD + 20 {
+            if conns.find_index({ c => c.id == id }) is .Some(i) { if !conns[i].over { conns[i].hear(mut w, HEAD, end) } }
+        }
+    }
+}

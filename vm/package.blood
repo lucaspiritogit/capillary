@@ -9,14 +9,13 @@ Package {
     ffi: Ffi {
         symbols: [
             "fork", "_exit", "read", "write", "close", "open", "fcntl", "ftruncate", "flock", "fchmod", "unlink", "umask", "accept", "shutdown", "signal", "poll", "access", "memmove",
-            "dup", "dup2", "lseek", "sysctlbyname", "clock_gettime_nsec_np", "execv", "chmod", "chdir", "getppid", "getsockname", "sendmsg", "recvmsg", "calloc",
-            "socket", "bind", "setsockopt", "recvfrom", "sendto", "getrlimit", "setrlimit", "time",
+            "dup2", "lseek", "sysctlbyname", "clock_gettime_nsec_np", "execv", "chmod", "chdir", "getppid", "getsockname", "socketpair",
+            "socket", "bind", "setsockopt", "recvfrom", "sendto", "getrlimit", "setrlimit",
             "capillary_vm_*",
             "objc_*", "sel_*", "class_*", "object_*", "_Block_*",
             "dispatch_*", "_dispatch_*", "CFRunLoopRun",
             "alloc", "new", "init*", "set*", "stringWithUTF8String:", "UTF8String", "fileURLWithPath:", "arrayWithObject:", "arrayByAddingObject:", "firstObject", "availability",
             "localizedDescription", "validateWithError:", "startWithCompletionHandler:", "stopWithCompletionHandler:",
-            "pauseWithCompletionHandler:", "resumeWithCompletionHandler:", "memoryBalloonDevices",
             "requestStopWithError:", "socketDevices", "connectToPort:completionHandler:", "fileDescriptor", "close",
         ]
         macos: Link { frameworks: ["Foundation", "Virtualization"] }

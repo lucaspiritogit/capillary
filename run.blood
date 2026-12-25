@@ -41,12 +41,6 @@ pub fn launch(s: Spec, again: bool) needs { C, std.sys.Fs } fails { Fault } {
     }
 }
 
-/// On a Mac, this file is there while macOS has some of the VM's memory. Many programs ask at their start how much there is, and
-/// Java takes a quarter of it, for example. `guest` has seen the new container by now and has asked for everything back.
-const AWAY: str = "/run/capillary.away"
-
-fn wait_memory() needs { C, std.sys.Fs } { for _ in 0..1500u32 { if !exists(AWAY) { return }; let _ = C.usleep(2000) } }
-
 /// Sets `born` once there is a process.
 fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fails { Fault } {
     if pid_of(s.id) > 0 { return }
@@ -153,7 +147,6 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
                 ""
             } catch { Fault { msg, .. } => msg }
         }
-        wait_memory()
         // Without this byte the waiting process gives up.
         if blocked.is_empty() { let _ = (try write_all(go.w, "1")).ok() }
     }
