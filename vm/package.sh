@@ -29,6 +29,10 @@ cp guest/out/Image guest/out/initrd AppIcon.icns "$app/Contents/Resources/"
     echo
     cat guest/out/packages
     echo
+    echo "The kernel is Linux, changed by Capillary: $(awk '{ print $2 }' kernel/release.sha256), under the GNU General Public License, version 2 only"
+    echo "(GPL-2.0-only WITH Linux-syscall-note). Its source is at https://cdn.kernel.org/pub/linux/kernel. The changes, the configuration and"
+    echo "the script that builds it are in https://github.com/lucaspiritogit/capillary, in the folder vm/kernel."
+    echo
     cat "$HOME/.blood/default/THIRD-PARTY-NOTICES.md"
 } >"$app/Contents/Resources/licenses.txt"
 

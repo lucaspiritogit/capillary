@@ -20,10 +20,6 @@ off() {
     poweroff -f
 }
 
-# The files stay in memory for as long as they exist, so what is no longer needed is removed.
-while read -r m; do insmod "/modules/$m" || echo "capillary guest: could not load $m"; done </modules/order
-rm -r /modules
-
 # The VM can end at any moment, together with its program on the Mac. So changes reach the disk
 # within about two seconds. The engine itself waits for the disk before it names a new layer.
 opts=discard,commit=1
