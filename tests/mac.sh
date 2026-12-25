@@ -91,7 +91,7 @@ check "no signal is ignored" "0000000000000000" "$(run "$IMG" awk '/^SigIgn/ {pr
 check "exit code"           "7"          "$(run "$IMG" sh -c 'exit 7'; echo $?)" &
 check "stdin"               "piped"      "$(echo piped | run -i "$IMG" cat)" &
 check "large stdin"         "30000000"   "$(head -c 30000000 /dev/zero | run -i "$IMG" wc -c)" &
-check "large stdout"        "30000000"   "$(run "$IMG" head -c 30000000 /dev/zero | wc -c | xargs)" &
+check "large stdout, 8 times" "240000000" "$(for _ in 1 2 3 4 5 6 7 8; do run "$IMG" head -c 30000000 /dev/zero & done | wc -c | xargs)" &
 check "quiet for 7 seconds" "late"       "$(run "$IMG" sh -c 'sleep 7; echo late')" &
 check "bind mount"          "from-host"  "$(echo from-host >"$d/f"; run -v "$d:/m" "$IMG" cat /m/f)" &
 check "exec stdin"          "zz"         "$(echo zz | t exec -i web cat)" &

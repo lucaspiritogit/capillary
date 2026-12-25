@@ -201,7 +201,15 @@ fn Conn.hear(mut c: Conn, mut w: Wire, at: u64, end: u64) needs { C } {
     let flags = b[at + 13]
     let data = at + (b[at + 12] / 16).to_u64() * 4
     if data < at + 20 || data > end { return }
-    if flags & RST != 0 { c.over = true; return }
+    if flags & RST != 0 {
+        if !c.ended { c.over = true; return }
+        // The guest had finished, so the client still gets everything that has arrived. Only nothing goes to the guest any more.
+        c.out.drop(c.out.len())
+        c.next = c.una
+        c.eof = true; c.fin = true; c.done = true
+        c.due = 0
+        return
+    }
     let (number, answer) = (std.bytes.load_u32_be(b, at + 4), std.bytes.load_u32_be(b, at + 8))
     let window = std.bytes.load_u16_be(b, at + 14).to_u64()
     if !c.open {
@@ -309,7 +317,7 @@ pub fn Conn.turn(mut c: Conn, mut w: Wire, ready: i16, now: u64, mut buf: [u8]) 
         if n < 0 { c.reset(mut w); return }
         c.into.drop(n.to_u64())
         // The guest waits for this if there was no room.
-        if ahead(plus(c.seen, ROOM - std.num.min<u64>(c.into.len(), ROOM)), c.edge) >= ROOM / 2 { c.owes = true }
+        if !c.ended && ahead(plus(c.seen, ROOM - std.num.min<u64>(c.into.len(), ROOM)), c.edge) >= ROOM / 2 { c.owes = true }
     }
     if ready & (POLLIN | POLLGONE) != 0 && c.open && !c.eof && c.out.len() < ROOM {
         let n = try { C.read(c.client, mut buf)? } catch { std.os.Errno { code } => if later(code) { -1 } else { -2 } }
