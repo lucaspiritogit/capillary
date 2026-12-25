@@ -22,7 +22,7 @@ tar -xf "$src" -C "$work"
 cd "$work/linux-$version"
 for p in "$here"/*.patch; do patch -p1 --fuzz=0 <"$p"; done
 
-# The same source and compiler give the same file.
+# The same source and tools give the same file.
 export ARCH=arm64 LC_ALL=C KBUILD_BUILD_USER=capillary KBUILD_BUILD_HOST=capillary KBUILD_BUILD_VERSION=1 KBUILD_BUILD_TIMESTAMP="2026-01-01 00:00:00 UTC"
 KCONFIG_ALLCONFIG=$here/config make -s alldefconfig
 # A line of the configuration has no effect if something it needs is missing or if this Linux does not know it.
@@ -30,7 +30,10 @@ grep -E '^(CONFIG_|# CONFIG_.* is not set)' "$here/config" | while read -r line;
     grep -qxF "$line" .config || { opt=${line#\# }; opt=${opt%%[ =]*}; [ "${line:0:1}" = "#" ] && ! grep -q "^$opt=" .config || echo "$line"; }
 done >"$work/ignored"
 [ ! -s "$work/ignored" ] || { echo "build.sh: these lines of vm/kernel/config have no effect:" >&2; cat "$work/ignored" >&2; exit 1; }
-make -s -j"$(nproc)" Image
+# The folder's name must not get into the debug information, whose hash is in the kernel. With more than one job, pahole would write
+# the types in another order each time.
+map=-ffile-prefix-map=$work=.
+make -s -j"$(nproc)" JOBS=1 KCFLAGS="$map" KAFLAGS="$map" Image
 
 cd "$here/out"
 gzip -9n <"$work/linux-$version/arch/arm64/boot/Image" >"$name.gz.part"
