@@ -217,10 +217,9 @@ used() { echo $(($(ps -o rss= -p "$mine") / 1024)); } # The memory of this VM's 
 ping() { curl -s -m 5 -w ' %{time_total}' --unix-socket "$HOME/.capillary/$1.sock" http://x/_ping; }
 near() { [ $(($1 - $(date +%s))) -ge -2 ] && [ $(($1 - $(date +%s))) -le 2 ] && echo right || echo "wrong: $1"; }
 t rm -f again fresh sudden >/dev/null; stop; vms >"$d/others"
-start --memory 2g --cpus 2 --disk 70g --sleep 6 --sync full; check "starts with sizes" 0 $?
+start --memory 2g --cpus 2 --disk 70g --sleep 6; check "starts with sizes" 0 $?
 mine=$(vms | comm -13 "$d/others" - | head -1)
 check "sizes" "2 70" "$(run "$IMG" nproc) $(($(/usr/bin/stat -f %z "$vm/disk.img") >> 30))"
-check "full syncs need no second disk" "vda" "$(run "$IMG" ls /sys/block | grep -v 'loop\|ram' | xargs)"
 eat() { limit 90 docker --context capillary run --rm "$IMG" python3 -c "b = b'x' * ($1 << 20); import time; time.sleep($2); print('fits')"; }
 eat 700 6 >"$d/eaten" & e=$!; high=0
 while kill -0 $e 2>/dev/null; do now=$(used); [ "$now" -le $high ] || high=$now; sleep 0.5; done
@@ -235,6 +234,7 @@ until_ok is asleep; check "sleeps again" 0 $?
 check "a large program right after waking" fits "$(eat 1300 0)"
 until_ok is asleep; t run -d --name web -p $PORT:80 "$IMG" python3 -c "$(cat "$d/server.py")" >/dev/null
 until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "published port after waking" page "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
+check "a sync after waking" saved "$(save)"
 sleep 20; check "awake while a container runs" "awake page" "$(cat "$vm/state") $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
 t rm -f web >/dev/null; docker --context capillary events >/dev/null 2>&1 & follower=$!; disown
 sleep 20; check "awake while somebody follows events" awake "$(cat "$vm/state")"; kill $follower
@@ -250,7 +250,8 @@ if [ -n "$NAP" ]; then
   check "published port after the Mac slept" page "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
   t rm -f web >/dev/null; stop
 fi
-tries=; start; check "starts with its usual sizes" 0 $?
+tries=; start --sync full; check "starts with its usual sizes" 0 $?
+check "full syncs need no second disk" "vda" "$(run "$IMG" ls /sys/block | grep -v 'loop\|ram' | xargs)"
 
 # The window's engine waits for the VM before it. If the window goes in the meantime, or later, the engine goes too
 app() { sh -c '"$1" --app >/dev/null 2>&1 & echo $!; sleep '"$1" sh "$BIN"; }
