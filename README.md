@@ -563,7 +563,7 @@ sudo ./tests/fakemac.sh  # Linux, after vm/guest/build.sh. The Mac's program, wi
 
 `e2e.sh` runs four of its parts at a time and takes about a minute. `sudo ./tests/e2e.sh life build` runs only the parts you name, and `JOBS=1` runs one after another. Checks that look at the whole engine are in the part `last`, which runs alone at the end.
 
-`guest.sh` and `fakemac.sh` need `qemu-system-aarch64` and vhost-vsock, and take about a minute and a half each. On Linux, `vm/guest/build.sh` fails at its last step, which needs macOS, but what these tests use is there by then. `fakemac.sh` ports the program in `vm/` to Linux, and `fakemac/fake.c` answers in the place of Apple's Virtualization framework. It stops with an error if the program asks for something that macOS would refuse, such as pausing twice. It cannot show whether macOS really does what it is asked. `blood test` in `vm`, `vm/guest` and `mac` checks the decisions: when to sleep and wake up, and how much memory goes back.
+`guest.sh` and `fakemac.sh` need `qemu-system-aarch64` and vhost-vsock, and take about a minute and a half each. On Linux, `vm/guest/build.sh` fails at its last step, which needs macOS, but what these tests use is there by then. `fakemac.sh` ports the program in `vm/` to Linux, and `fakemac/fake.c` answers in the place of Apple's Virtualization framework. It stops with an error if the program asks for something that macOS would refuse, such as starting twice. It cannot show whether macOS really does what it is asked. `blood test` in `vm` and `mac` checks what needs neither: the options, the numbers in packets for the guest, and how the window reads answers.
 
 ### To try on a Mac
 
