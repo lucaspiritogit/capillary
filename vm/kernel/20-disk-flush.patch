@@ -23,7 +23,7 @@ and that is a full sync.
  struct virtio_blk_vq {
  	struct virtqueue *vq;
  	spinlock_t lock;
-@@ -430,9 +437,35 @@
+@@ -430,9 +437,38 @@
  	return BLK_STS_OK;
  }
  
@@ -49,7 +49,10 @@ and that is a full sync.
 +	err = virtblk_add_req(vq->vq, vbr);
 +	virtqueue_kick(vq->vq);
 +	spin_unlock_irqrestore(&vq->lock, flags);
-+	return err ? BLK_STS_RESOURCE : BLK_STS_OK;
++	if (!err)
++		return BLK_STS_OK;
++	/* A full queue has room again later. A broken one never works again. */
++	return err == -ENOSPC || err == -ENOMEM ? BLK_STS_RESOURCE : BLK_STS_IOERR;
 +}
 +
  static blk_status_t virtio_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -59,7 +62,7 @@ and that is a full sync.
  	struct virtio_blk *vblk = hctx->queue->queuedata;
  	struct request *req = bd->rq;
  	struct virtblk_req *vbr = blk_mq_rq_to_pdu(req);
-@@ -442,6 +475,9 @@
+@@ -442,6 +478,9 @@
  	blk_status_t status;
  	int err;
  
@@ -69,7 +72,7 @@ and that is a full sync.
  	status = virtblk_prep_rq(hctx, vblk, req, vbr);
  	if (unlikely(status))
  		return status;
-@@ -1612,6 +1648,12 @@
+@@ -1612,6 +1651,12 @@
  	if (err)
  		goto out_cleanup_disk;
  
@@ -82,7 +85,7 @@ and that is a full sync.
  	return 0;
  
  out_cleanup_disk:
-@@ -1634,6 +1676,8 @@
+@@ -1634,6 +1679,8 @@
  {
  	struct virtio_blk *vblk = vdev->priv;
  
