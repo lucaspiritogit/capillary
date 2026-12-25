@@ -55,7 +55,7 @@ With the context, `docker build` uses BuildKit if you have the buildx plugin. `D
 - **The window** is a native app, not a web page. It shows containers by Compose project, images, volumes and networks. There is no port or token. The engine's socket is in `~/.capillary`, which only you can open.
 - **Published ports** open on `127.0.0.1`, also those below 1024 and those for UDP. Unlike in Docker, other computers cannot reach them with `-p 8080:80`. To let them, name the address: `-p 0.0.0.0:8080:80`. IPv6 addresses are refused. If another program has the port, the container runs without it, and the window and the terminal say so.
 - **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
-- **Your data** is in `~/.capillary/vm`. The disk takes up only what is in use, up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last four seconds or so of changes can be lost, except what a program has written with `fsync`, or left in a volume when it ended. A container that `docker create` or `run` has reported is still there, unless it has `--rm`.
+- **Your data** is in `~/.capillary/vm`. The disk takes up only what is in use, up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last four seconds or so of changes can be lost. What a program has written with `fsync`, or left in a volume when it ended, stays. Only a loss of power can also take the last moments of that: see `--sync` [below](#memory-processors-and-sleep-on-a-mac). A container that `docker create` or `run` has reported is still there, unless it has `--rm`.
 - **Memory and sleep:** the virtual machine keeps the memory it has used until you quit, and sleeps when there is nothing to do. See [Memory, processors and sleep on a Mac](#memory-processors-and-sleep-on-a-mac).
 
 The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
@@ -70,12 +70,14 @@ The app is not notarized. If macOS blocks a copy that came from another Mac, see
 | `--cpus 4` | Its processors | All of them, but at most 8 |
 | `--disk 128g` | The most that images, containers and volumes can take up, from 8 GB. The disk can only grow | 64 GB, or what the disk already has |
 | `--sleep 300` | After how many seconds without work it sleeps, from 5 to 86400, or `off` | 60 |
+| `--sync full` | What `fsync` waits for: `ordered` or `full`, see below | `ordered` |
 
 Give them to `capillary`, or write them into `~/.capillary/options`, which the app reads too. A line there that begins with `#` is a note. Options after `capillary` come after those in the file, so they win. A change counts from the next start.
 
 - **Memory does not go back** while Capillary runs. The virtual machine takes memory when containers need it, uses it again for the next ones, and keeps the most it has used until you quit. Giving it back is written but turned off (`BALLOON` in `vm/guest/memory.blood`), because macOS 26.5 keeps such memory and the virtual machine only grows. `--memory` limits it. Beyond that, Linux ends programs as on any computer.
 - **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Then it uses no processor time, but keeps its memory. The next `docker` command wakes it up, which takes a fraction of a second. The open window does not keep it awake, and says when it is asleep.
 - **What keeps it awake:** a running container, and any open connection to the engine, such as a build, a pull or `docker events`. Some editors and tools hold one all the time. `cat ~/.capillary/vm/state` says `awake` or `asleep`.
+- **Syncs are ordered.** After an `fsync`, macOS has passed the data to the drive, and the drive stores it before anything that is written later (`F_BARRIERFSYNC`). Only if the Mac loses power can the last moments be missing, also what a program has synced. Nothing older is missing then, so databases and the file system recover as after any crash. With `--sync full`, an `fsync` waits until the drive has stored the data for good, which takes about ten times as long.
 - **After the Mac itself slept,** the clock in the virtual machine is set again within a few seconds.
 
 ### Networking
@@ -466,6 +468,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `sys.blood` | System calls |
 | `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
 | `vm/decide.blood` | Its options, and when it sleeps and wakes up |
+| `vm/order.blood` | The guest's syncs, in order. `vm/kernel/20-disk-flush.patch` is the guest's side of it |
 | `vm/guest` | The Linux system in that virtual machine |
 | `vm/guest/memory.blood` | How much memory goes back to macOS |
 | `vm/package.sh` | Builds the Mac app and its DMG |

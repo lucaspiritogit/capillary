@@ -65,7 +65,7 @@ client() { limit 30 python3 "$d/client.py" "$@"; }
 start; check "starts" 0 $?
 limit 200 docker --context capillary pull -q "$IMG" >/dev/null; check "pull" 0 $?
 refused() { limit 5 "$BIN" "$@" 2>&1 | head -1; }
-check "sizes refused" "--memory --cpus --disk --sleep" "$({ refused --memory 9999g; refused --cpus 0; refused --disk 1g; refused --sleep 1; } | sed -n 's/^capillary: \(--[a-z]*\) [mn].*/\1/p' | xargs)"
+check "sizes refused" "--memory --cpus --disk --sleep --sync" "$({ refused --memory 9999g; refused --cpus 0; refused --disk 1g; refused --sleep 1; refused --sync fast; } | sed -n 's/^capillary: \(--[a-z]*\) [mn].*/\1/p' | xargs)"
 check "private files" "700 600" "$(/usr/bin/stat -f %Lp "$HOME/.capillary" "$HOME/.capillary/capillary.sock" | xargs)"
 check "no port for the dashboard" "" "$(/usr/sbin/lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN)"
 check "context is not selected" "default" "$(docker context show)"
@@ -186,6 +186,15 @@ check "containers are kept" "tidy Exited (3) web Exited" "$(t ps -a --format '{{
 check "containers could finish" "bye" "$(t logs tidy)"
 t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "page after a restart" "page" "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
 
+# Syncs in the guest, which the Mac keeps in order. They need the kernel with the patches from vm/kernel
+order() { /usr/sbin/lsof -t "$HOME/.capillary/vm/order.sock"; }
+save() { t exec web python3 -c 'import os; f = open("/saved", "a"); f.write("one\n"); f.flush(); os.fsync(f.fileno()); print("saved")'; }
+check "a sync" saved "$(save)"
+kill -STOP "$(order)"; save >"$d/saved" & e=$!; sleep 3; o=$(cat "$d/saved"); kill -CONT "$(order)"; wait $e
+check "a sync waits until the Mac has done it" "nothing, then saved" "${o:-nothing}, then $(cat "$d/saved")"
+kill -9 "$(order)"; until_ok ended "$pid"; check "no VM without syncs" "0 1" "$? $(grep -c "process for the disk's syncs has ended" "$d/log")"; pid=; sleep 1
+start; t start web >/dev/null; check "what was synced is still there" 2 "$(t exec web grep -c one /saved)"
+
 # The VM ends without a warning, right after a pull and a new container
 crash() { kill -9 "$pid"; until_ok ended "$pid"; pid=; sleep 1; } # macOS lets go of the files a little later.
 t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "" "$(t images -q "$IMG")"
@@ -208,9 +217,10 @@ used() { echo $(($(ps -o rss= -p "$mine") / 1024)); } # The memory of this VM's 
 ping() { curl -s -m 5 -w ' %{time_total}' --unix-socket "$HOME/.capillary/$1.sock" http://x/_ping; }
 near() { [ $(($1 - $(date +%s))) -ge -2 ] && [ $(($1 - $(date +%s))) -le 2 ] && echo right || echo "wrong: $1"; }
 t rm -f again fresh sudden >/dev/null; stop; vms >"$d/others"
-start --memory 2g --cpus 2 --disk 70g --sleep 6; check "starts with sizes" 0 $?
+start --memory 2g --cpus 2 --disk 70g --sleep 6 --sync full; check "starts with sizes" 0 $?
 mine=$(vms | comm -13 "$d/others" - | head -1)
 check "sizes" "2 70" "$(run "$IMG" nproc) $(($(/usr/bin/stat -f %z "$vm/disk.img") >> 30))"
+check "full syncs need no second disk" "vda" "$(run "$IMG" ls /sys/block | grep -v 'loop\|ram' | xargs)"
 eat() { limit 90 docker --context capillary run --rm "$IMG" python3 -c "b = b'x' * ($1 << 20); import time; time.sleep($2); print('fits')"; }
 eat 700 6 >"$d/eaten" & e=$!; high=0
 while kill -0 $e 2>/dev/null; do now=$(used); [ "$now" -le $high ] || high=$now; sleep 0.5; done
