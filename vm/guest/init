@@ -34,6 +34,11 @@ echo 100 >/proc/sys/vm/dirty_writeback_centisecs
 # it comes back when it is used.
 echo 1 >/proc/sys/vm/overcommit_memory
 
+# The Mac adds a second disk for ordered syncs, which vm/kernel/20-disk-flush.patch explains.
+if [ -e /dev/vdb ] && ! dmesg | grep -q 'doorbell for flushes'; then
+    echo "capillary guest: this kernel has no ordered syncs, so every sync is a full one"
+fi
+
 # Only a disk that starts with zeros is new. Anything else that does not mount is left alone.
 if ! mount -t ext4 -o $opts /dev/vda $data 2>/dev/null; then
     cmp -s -n 1048576 /dev/vda /dev/zero || off "the disk is not blank and could not be mounted as ext4. It was not changed."

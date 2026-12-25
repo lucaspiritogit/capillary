@@ -3,11 +3,12 @@
 namespace vm
 
 /// Memory and disk are in MB, `sleep` in seconds. A `disk` of 0 leaves it as it is, and a `sleep` of 0 never sleeps.
-pub struct Options { app: bool = false, dashboard: bool = true, insecure: Vec<str> = [], memory: u64 = 0, cpus: u64 = 0, disk: u64 = 0, sleep: u64 = 60 }
+/// `ordered` if a sync in the guest only keeps the order of what is written, and does not wait until the drive has stored it for good.
+pub struct Options { app: bool = false, dashboard: bool = true, insecure: Vec<str> = [], memory: u64 = 0, cpus: u64 = 0, disk: u64 = 0, sleep: u64 = 60, ordered: bool = true }
 
 pub struct Refused { why: str }
 
-const USAGE: str = "usage: capillary [--memory SIZE] [--cpus NUMBER] [--disk SIZE] [--sleep SECONDS|off] [--dashboard off] [--insecure-registry HOST[:PORT]]..."
+const USAGE: str = "usage: capillary [--memory SIZE] [--cpus NUMBER] [--disk SIZE] [--sleep SECONDS|off] [--sync ordered|full] [--dashboard off] [--insecure-registry HOST[:PORT]]..."
 /// The size of a new disk. It takes up only what is written to it.
 pub const NEW_DISK: u64 = 65536
 
@@ -38,6 +39,9 @@ pub fn read_options(words: Vec<str>, memory: u64, cpus: u64) -> Options fails { 
         } else if name == "--sleep" {
             o.sleep = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
             if v != "off" && (o.sleep < 5 || o.sleep > 86400) { fail Refused { why: "--sleep needs the seconds without work after which the engine sleeps, from 5 to 86400, or off" } }
+        } else if name == "--sync" {
+            if v != "ordered" && v != "full" { fail Refused { why: "--sync needs ordered or full" } }
+            o.ordered = v == "ordered"
         } else { fail Refused { why: USAGE } }
     }
     o

@@ -5,15 +5,15 @@ fn refused(line: str) -> str { match (try read(line)) { .Ok(_) => "", .Err(e) =>
 
 test "options have checks and defaults that fit the Mac" {
     let o = read("")?
-    assert o.memory == 4096 && o.cpus == 8 && o.disk == 0 && o.sleep == 60 && o.dashboard && !o.app
+    assert o.memory == 4096 && o.cpus == 8 && o.disk == 0 && o.sleep == 60 && o.dashboard && !o.app && o.ordered
     assert read_options([], 8192, 4)?.memory == 2048 && read_options([], 131072, 24)?.memory == 8192 && read_options([], 8192, 4)?.cpus == 4
     let all = read("--memory 6g --cpus 3 --disk 128g --sleep off --dashboard off --insecure-registry a.lan:5000 --insecure-registry b --memory 3000m")?
     assert all.memory == 3000 && all.cpus == 3 && all.disk == 131072 && all.sleep == 0 && !all.dashboard && all.insecure == ["a.lan:5000", "b"]
-    assert read("--app")?.app
+    assert read("--app")?.app && !read("--sync full")?.ordered && read("--sync full --sync ordered")?.ordered
     assert refused("--memory 17g").contains("between 1g and 16g") && refused("--memory 512m").contains("between") && refused("--memory 4").contains("such as 4g")
     assert refused("--memory").contains("such as") && refused("--memory 99999999999999999999g").contains("such as")
     assert refused("--cpus 0").contains("between 1 and 10") && refused("--cpus 11") != "" && refused("--cpus two") != ""
-    assert refused("--disk 1g") != "" && refused("--disk 9000g") != "" && refused("--sleep 1") != "" && refused("--sleep never") != ""
+    assert refused("--disk 1g") != "" && refused("--disk 9000g") != "" && refused("--sleep 1") != "" && refused("--sleep never") != "" && refused("--sync fast") != "" && refused("--sync") != ""
     assert refused("--dashboard 8000").starts_with("usage") && refused("--wat 1").starts_with("usage") && refused("--insecure-registry a;b") != ""
 }
 

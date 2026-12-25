@@ -1,0 +1,82 @@
+/// Keeps what the guest writes in order, for the time when the Mac loses power. Virtualization has two kinds of sync for the guest's
+/// disk: a full one, which waits until the drive has stored everything for good and takes about 3 ms, and one that keeps no order.
+/// macOS has a third, F_BARRIERFSYNC, which takes a tenth of that. The guest's kernel asks for it with a write to a second disk of
+/// one sector, as `kernel/20-disk-flush.patch` explains. This is that disk, a server for the NBD protocol, and it answers a write
+/// only after the sync. It is a process of its own, because a sync can take long.
+namespace vm
+
+/// What the sizes and numbers of the protocol mean: https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md
+const SECTOR: u64 = 512
+const EIO: u8 = 5
+
+/// Answers on the socket `door` until the program at the other end of `parent` has ended.
+pub fn keep_order(door: i32, parent: i32, image: str) needs { C } {
+    let disk = C.open(z(image), 0x0100_0000, 0) ?? -1 // O_RDONLY | O_CLOEXEC
+    let wait: [PollFd; 3] = [pollfd(parent), pollfd(door), pollfd(-1)]
+    loop {
+        let _ = (try C.poll(mut wait, -1)).ok()
+        if wait[0].revents != 0 { return }
+        let up = wait[2].fd
+        // Virtualization connects again if it has lost the connection or got no answer for long.
+        let well = if wait[1].revents != 0 { wait[2].fd = C.accept(door, 0, 0) ?? -1; let _ = C.close(up); greet(wait[2].fd) } else { wait[2].revents == 0 || serve(up, disk) }
+        if !well { let _ = C.close(wait[2].fd); wait[2].fd = -1 }
+    }
+}
+
+/// Agrees with a new client on the only disk there is. False if the client is of no use.
+fn greet(fd: i32) -> bool needs { C } {
+    let hello: [u8; 4] = [0; 4]
+    if !send(fd, [78, 66, 68, 77, 65, 71, 73, 67, 73, 72, 65, 86, 69, 79, 80, 84, 0, 3]) || !fill(fd, mut hello) { return false } // NBDMAGIC IHAVEOPT, and no padding
+    loop {
+        let head: [u8; 16] = [0; 16]
+        if !fill(fd, mut head) || !skip(fd, number(head, 12)) { return false }
+        let option = head[11]
+        // NBD_OPT_INFO and NBD_OPT_GO want to know the size. Anything else is refused.
+        if option != 6 && option != 7 { if !say_option(fd, option, 0x80, 1, []) { return false }; continue }
+        if !say_option(fd, option, 0, 3, [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 1]) || !say_option(fd, option, 0, 1, []) { return false }
+        if option == 7 { return true }
+    }
+}
+
+fn say_option(fd: i32, option: u8, high: u8, kind: u8, data: Vec<u8>) -> bool needs { C } {
+    let out: Vec<u8> = [0, 3, 232, 137, 4, 85, 101, 169, 0, 0, 0, option, high, 0, 0, kind, 0, 0, 0, data.len().to_u8()]
+    for b in data { out.push(b) }
+    send(fd, out)
+}
+
+/// Does what the client asks for. False if it is gone, or if nothing it says makes sense any more.
+fn serve(fd: i32, disk: i32) -> bool needs { C } {
+    let head: [u8; 28] = [0; 28]
+    if !fill(fd, mut head) { return false }
+    let (what, size) = (head[7], number(head, 24))
+    let out: Vec<u8> = [0x67, 0x44, 0x66, 0x98, 0, 0, 0, 0]
+    for i in 8..16u64 { out.push(head[i]) }
+    if size > SECTOR || what > 1 { return false }
+    if what == 0 { for _ in 0..size { out.push(0) } } else {
+        if !skip(fd, size) { return false }
+        // Everything the guest knows to be written is in the image by now, though maybe only in the memory of macOS.
+        if (try C.fcntl(disk, 85, 0)) is .Err(_) { out[7] = EIO } // F_BARRIERFSYNC
+    }
+    send(fd, out)
+}
+
+fn number(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 24) + (b[at + 1].to_u64() << 16) + (b[at + 2].to_u64() << 8) + b[at + 3].to_u64() }
+
+/// Reads exactly as much as fits into `buf`. False if the other side ends before that.
+fn fill(fd: i32, mut buf: [u8]) -> bool needs { C } {
+    let (have, all) = (0u64, buf.len())
+    while have < all {
+        let n = C.read(fd, mut buf[have..all]) ?? 0
+        if n <= 0 { return false }
+        have += n.to_u64()
+    }
+    true
+}
+
+/// Reads up to a sector that nobody needs.
+fn skip(fd: i32, n: u64) -> bool needs { C } {
+    let buf: [u8; 512] = [0; 512]
+    n <= SECTOR && fill(fd, mut buf[0..n])
+}
+
+fn send(fd: i32, data: Vec<u8>) -> bool needs { C } { (C.write(fd, data) ?? 0) == data.len().to_i64() }

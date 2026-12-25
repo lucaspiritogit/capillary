@@ -16,6 +16,7 @@ pub extern service C {
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn close(fd: i32) -> i32 = "close"
     fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
     fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
@@ -77,6 +78,8 @@ pub extern service Mac {
     @objc("setCommandLine:") fn set_command_line(o: Obj, line: Obj)
     @objc("initWithFileHandleForReading:fileHandleForWriting:") fn init_serial(o: Obj, input: Option<Obj>, output: Obj) -> Obj
     @objc("initWithURL:readOnly:error:") fn init_disk(o: Obj, url: Obj, read_only: bool, mut error: Option<Obj>) -> Option<Obj>
+    @objc("URLWithString:") fn url_of(cls: Obj, s: Obj) -> Obj
+    @objc("initWithURL:timeout:forcedReadOnly:synchronizationMode:error:") fn init_nbd(o: Obj, url: Obj, timeout: f64, read_only: bool, sync: i64, mut error: Option<Obj>) -> Option<Obj>
     @objc("initWithAttachment:") fn init_attached(o: Obj, attachment: Obj) -> Obj
     @objc("setAttachment:") fn set_attachment(o: Obj, attachment: Obj)
     @objc("initWithURL:readOnly:") fn init_shared(o: Obj, url: Obj, read_only: bool) -> Obj
@@ -144,6 +147,7 @@ pub extern service Mac {
     @c_symbol("capillary_vm_unpaused") fn unpaused_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_resumed") fn resumed_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_port") fn port_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_disorder") fn disorder_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_signal") fn signal_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_force") fn force_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_stopped") fn stopped_cb() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>

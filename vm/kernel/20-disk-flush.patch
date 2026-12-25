@@ -1,0 +1,93 @@
+Ordered syncs for Linux in Apple's Virtualization framework.
+
+macOS can sync a file in order (F_BARRIERFSYNC) in a tenth of the time of a
+full sync, but the framework never does that for a Linux guest. So Capillary
+adds a second disk of one sector, and vm/order.blood does the sync for each
+write to it. With this patch, a flush of the real disk is such a write. A
+kernel without the patch, or a Mac that adds no such disk, flushes as before,
+and that is a full sync.
+
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -46,6 +46,13 @@
+ 
+ static struct workqueue_struct *virtblk_wq;
+ 
++/*
++ * A disk of one sector is no disk but a doorbell: before the host answers a
++ * write to it, it orders everything that the other disks have written. They
++ * then flush in this way. Without it, they flush as usual.
++ */
++static struct virtio_blk *virtblk_doorbell;
++
+ struct virtio_blk_vq {
+ 	struct virtqueue *vq;
+ 	spinlock_t lock;
+@@ -430,9 +437,35 @@
+ 	return BLK_STS_OK;
+ }
+ 
++/* The flush is done, or has failed, once the doorbell's write is or has. */
++static blk_status_t virtblk_ring(struct virtio_blk *bell, struct request *req)
++{
++	struct virtblk_req *vbr = blk_mq_rq_to_pdu(req);
++	struct virtio_blk_vq *vq = &bell->vqs[0];
++	unsigned long flags;
++	int err;
++
++	vbr->out_hdr.type = cpu_to_virtio32(bell->vdev, VIRTIO_BLK_T_OUT);
++	vbr->out_hdr.ioprio = 0;
++	vbr->out_hdr.sector = 0;
++	vbr->in_hdr_len = sizeof(vbr->in_hdr.status);
++	sg_init_table(vbr->sg, 1);
++	sg_set_page(vbr->sg, ZERO_PAGE(0), SECTOR_SIZE, 0);
++	vbr->sg_table.sgl = vbr->sg;
++	vbr->sg_table.nents = 1;
++	blk_mq_start_request(req);
++
++	spin_lock_irqsave(&vq->lock, flags);
++	err = virtblk_add_req(vq->vq, vbr);
++	virtqueue_kick(vq->vq);
++	spin_unlock_irqrestore(&vq->lock, flags);
++	return err ? BLK_STS_RESOURCE : BLK_STS_OK;
++}
++
+ static blk_status_t virtio_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 			   const struct blk_mq_queue_data *bd)
+ {
++	struct virtio_blk *bell = READ_ONCE(virtblk_doorbell);
+ 	struct virtio_blk *vblk = hctx->queue->queuedata;
+ 	struct request *req = bd->rq;
+ 	struct virtblk_req *vbr = blk_mq_rq_to_pdu(req);
+@@ -442,6 +475,9 @@
+ 	blk_status_t status;
+ 	int err;
+ 
++	if (bell && bell != vblk && req_op(req) == REQ_OP_FLUSH)
++		return virtblk_ring(bell, req);
++
+ 	status = virtblk_prep_rq(hctx, vblk, req, vbr);
+ 	if (unlikely(status))
+ 		return status;
+@@ -1612,6 +1648,12 @@
+ 	if (err)
+ 		goto out_cleanup_disk;
+ 
++	if (get_capacity(vblk->disk) == 1) {
++		WRITE_ONCE(virtblk_doorbell, vblk);
++		dev_info(&vdev->dev, "[%s] is the doorbell for flushes\n",
++			 vblk->disk->disk_name);
++	}
++
+ 	return 0;
+ 
+ out_cleanup_disk:
+@@ -1634,6 +1676,8 @@
+ {
+ 	struct virtio_blk *vblk = vdev->priv;
+ 
++	cmpxchg(&virtblk_doorbell, vblk, NULL);
++
+ 	/* Make sure no work handler is accessing the device. */
+ 	flush_work(&vblk->config_work);
+ 
