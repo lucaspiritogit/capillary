@@ -116,7 +116,8 @@ CONFIG_TMPFS_POSIX_ACL=y
 CONFIG_TMPFS_XATTR=y
 CONFIG_TMPFS_INODE64=y
 
-# Security, at least as strict as Alpine's kernel for virtual machines
+# Security, as strict as Alpine's kernel for virtual machines, but without the GCC plugin that gathers more randomness at the start:
+# the virtual machine has a device for that (HW_RANDOM_VIRTIO).
 CONFIG_SECURITY=y
 CONFIG_SECURITYFS=y
 CONFIG_SECURITY_NETWORK=y
@@ -185,6 +186,7 @@ CONFIG_VIRTIO_VSOCKETS=y
 CONFIG_BRIDGE=y
 CONFIG_BRIDGE_VLAN_FILTERING=y
 CONFIG_VETH=y
+CONFIG_NETKIT=y
 CONFIG_TUN=y
 CONFIG_MACVLAN=y
 CONFIG_IPVLAN=y

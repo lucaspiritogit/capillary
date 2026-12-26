@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 version=7.3.10
 sum=42d0e97a7573f377b98f372b69a71c4e7551c9694937917134f076d4961030a1
 # The last number goes up whenever a patch or the configuration changes.
-name=kernel-$version-1
+name=kernel-$version-2
 [ "$(uname -sm)" = "Linux aarch64" ] || { echo "build.sh: this needs ARM64 Linux" >&2; exit 1; }
 here=$PWD
 mkdir -p out
