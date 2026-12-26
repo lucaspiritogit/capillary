@@ -20,7 +20,7 @@ done <packages.txt
 # The kernel, which ../kernel/build.sh makes on Linux. It is in the releases of this repository, or already in out/apk.
 read -r sum name <../kernel/release.sha256
 f=out/apk/$name
-[ -f "$f" ] || { gh release download "${name%.gz}" -R lucaspiritogit/capillary -p "$name" -O "$f.part" && mv "$f.part" "$f"; } || {
+[ -f "$f" ] || { gh release download "${name%.gz}" -R lucaspiritogit/capillary -p "$name" --clobber -O "$f.part" && mv "$f.part" "$f"; } || {
     rm -f "$f.part"
     echo "Could not download the kernel $name. The repository is private, so this needs GitHub's gh, signed in to an account that can read it:" \
         "brew install gh, then gh auth login. Or make the kernel with vm/kernel/build.sh and copy it to vm/guest/out/apk." >&2
