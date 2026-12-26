@@ -79,7 +79,9 @@ check "early: an unknown instruction"    "1 0" "$(early 'RUNN true' 'unknown ins
 check "early: an unknown target"         "1 0" "$(early 'RUN true' 'no build stage called what' --target what)"
 check "early: an unknown mount"          "1 0" "$(early 'RUN --mount=type=what,target=/x true' "unsupported mount type 'what'")"
 check "early: an option of BuildKit"     "1 0" "$(early 'COPY --what . /' 'does not support COPY --what')"
-check "early: a wrong tag"               "1 0" "$(file 'RUN true'; tar -C "$d" -c Dockerfile | curl -s --unix-socket /run/capillary.sock -H 'Content-Type: application/x-tar' --data-binary @- 'http://x/v1.44/build?t=Not%20one' >"$d/log"; echo "$(grep -c '^{"errorDetail"' "$d/log") $(grep -c Step "$d/log")")"
+raw() { file 'RUN true'; tar -C "$d" -c Dockerfile | curl -s --unix-socket /run/capillary.sock -H 'Content-Type: application/x-tar' --data-binary @- "http://x/v1.44/build?$1" >"$d/log"; echo "$(grep -c '^{"errorDetail"' "$d/log") $(grep -c Step "$d/log")"; }
+check "early: a wrong tag"               "1 0 1 0" "$(raw t=Not%20one) $(raw t=a:b:c)"
+check "early: an empty extra host"       "1 0" "$(raw extrahosts=%20)"
 # What the steps get
 steps() { own --no-cache "$@" "$d" | sed '1,/^Step 2/d' | grep -v '^Step\|^ --->\|^Success' | xargs; }
 file 'RUN grep there /etc/hosts | xargs; ulimit -Sn; ulimit -Hn; df -k /dev/shm | tail -1 | tr -s " " | cut -d" " -f2'
@@ -113,6 +115,15 @@ child() { own --no-cache -t cap-build-child -f "$d/child.df" "$d" >"$d/log"; ech
 check "and runs in a build from it" "x /bin/ash 0 1" "$(child) $(grep -c '^# Executing 2 build triggers' "$d/log")"
 docker save cap-build-base -o "$d/base.tar"; docker rmi cap-build-child cap-build-base >/dev/null; docker load -q -i "$d/base.tar" >/dev/null
 check "also after save and load" "x /bin/ash 0" "$(child)"; docker rmi cap-build-child cap-build-base >/dev/null
+# Whoever made an image can have put anything there.
+odd() { rm -rf "$d/odd"; mkdir "$d/odd"; tar -xf "$d/base.tar" -C "$d/odd"; rm -f "$d/odd/index.json" "$d/odd/oci-layout"
+  local c; c=$(grep -rl '"OnBuild":\["COPY f \.",[^]]*\]' "$d/odd" | head -1); sed -i 's/"OnBuild":\["COPY f \.",[^]]*\]/"OnBuild":["'"$1"'"]/' "$c"
+  # Its name is its digest.
+  local n; n=$(sha256sum <"$c" | cut -c1-64); mv "$c" "$(dirname "$c")/$n"; sed -i "s/$(basename "$c" .json)\(\.json\)\?\"/$n\"/" "$d/odd/manifest.json"
+  tar -cf - -C "$d/odd" . | docker load -q >/dev/null; own -t cap-build-child -f "$d/child.df" "$d" | grep -v '^#' | tail -1; docker rmi cap-build-child cap-build-base >/dev/null 2>&1; }
+check "refused: a FROM in an image's ONBUILD" "FROM as an ONBUILD trigger isn't allowed" "$(odd 'FROM cap-build-base')"
+check "refused: an unknown word there"        "unknown instruction: RUNN" "$(odd 'RUNN x')"
+check "refused: a heredoc there"              "1" "$(odd 'RUN <<EOF' | grep -c 'does not support a heredoc behind ONBUILD')"
 file 'ONBUILD FROM x'; check "refused: ONBUILD FROM" "1" "$(own "$d" | grep -c "FROM as an ONBUILD trigger isn't allowed")"
 file 'COPY --chmod=u+q f /x'; check "refused: an unknown mode" "1" "$(own "$d" | grep -c 'invalid mode for --chmod: u+q')"
 printf '\xef\xbb\xbf# a comment\nFROM %s\nRUN echo marked >/f\n' "$IMG" >"$d/Dockerfile"

@@ -433,7 +433,7 @@ fn check_names(s: Spec) fails { Fault } {
     for ip in s.dns { if parse_ip(ip).is_none() && !(asks && parse_ip6(ip).is_some()) { fail fault(if parse_ip6(ip).is_some() { 501 } else { 400 }, if parse_ip6(ip).is_some() { "the default network has no IPv6, so its containers cannot use the name server ${ip}: use one made with network create" } else { "invalid name server: ${ip}" }) } }
     for h in s.hosts {
         let cut = h.find(":") ?? 0
-        let ip = sub(h, cut + 1, h.len())
+        let ip = if cut == 0 { "" } else { sub(h, cut + 1, h.len()) }
         if cut == 0 || h.contains(" ") || h.contains("\n") || h.contains("\t") || !(ip == "host-gateway" || parse_ip(ip).is_some() || ip.contains(":")) { fail fault(400, "invalid extra host: ${h}") }
     }
     for v in [s.dns_search.clone(), s.dns_options.clone()] { for t in v { if t.contains("\n") { fail fault(400, "invalid DNS option: ${t}") } } }

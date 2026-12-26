@@ -273,6 +273,7 @@ const BOM: str = "\u{feff}"
 fn unmarked(text: str) -> str { if text.starts_with(BOM) { sub(text, BOM.len(), text.len()) } else { text.clone() } }
 
 /// Joins continued lines, drops comments, and takes the texts behind `<<EOF` out.
+        if " RUN COPY ADD ".contains(" ${t.op} ") && !docs_in(t.rest).is_empty() { fail refer("a heredoc behind ONBUILD") }
 fn parse_file(text: str, esc: u8) -> Vec<Line> fails { Fault } {
     let out: Vec<Line> = []
     let cur = ""
@@ -669,7 +670,8 @@ fn from(mut b: Build, rest: str, n: u64) needs { C, std.sys.Fs } fails { Fault }
     if waiting.is_empty() { return }
     say(b, "# Executing ${waiting.len()} build trigger${if waiting.len() == 1 { "" } else { "s" }}\n")
     let lines = [line_of(t)? for t in waiting]
-    for l in lines { vet(b, l)? }
+    // Whoever made the image can have written anything there, also a FROM that never ends.
+    for t in waiting { vet(b, Line { op: "ONBUILD", rest: t.clone(), text: t.clone() })? }
     for i in 0..lines.len() {
         // Its number, by which files of this build are named, is none that a line has.
         let had = b.img.layers.len()

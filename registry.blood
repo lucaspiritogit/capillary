@@ -29,6 +29,7 @@ pub fn parse_ref(name: str) -> Ref fails { Fault } {
         if tag == "latest" { tag = sub(rest, c + 1, rest.len()) }
         rest = sub(rest, 0, c)
     }
+    if !name.contains("@") && (tag.contains(":") || tag.contains("/")) { fail fault(400, "invalid image name") }
     if hub && !rest.contains("/") { rest = "library/${rest}" }
     Ref { host, repo: rest, tag }
 }
