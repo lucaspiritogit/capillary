@@ -31,6 +31,9 @@ if [ -z "$D" ]; then
             sleep 0.1; n=$((n + 1))
         done
     fi
+    # Containers go on if their engine crashed and did not start again.
+    left=$($sudo sh -c 'cat /sys/fs/cgroup/capillary/*/cgroup.procs /sys/fs/cgroup/pids/capillary/*/cgroup.procs' 2>/dev/null) || :
+    [ -z "$left" ] || $sudo kill -9 $left 2>/dev/null || :
 fi
 $sudo rm -f "$D/usr/local/bin/capillary" "$D/usr/local/bin/cap-docker" "$D/usr/local/lib/capillary/cli.sh" "$D/etc/systemd/system/capillary.service"
 ! $sudo test -d "$D/usr/local/lib/capillary" || $sudo rmdir "$D/usr/local/lib/capillary"
