@@ -416,6 +416,8 @@ fn bind(src: str, dst: str, ro: bool) -> Bind needs { C, std.sys.Fs } fails { Fa
 fn host_path(path: str) -> str needs { C, std.sys.Fs } fails { Fault } {
     // Programs that manage containers, such as Traefik, look for the engine here. It is this one, unless Docker is there as well.
     if (path == "/var/run/docker.sock" || path == "/run/docker.sock") && (on_mac() || !exists(path)) { return SOCK }
+    // Others, such as Testcontainers, take the path from the address where they reached the engine, which on a Mac is the Mac's.
+    if on_mac() && path.ends_with("/.capillary/capillary.sock") { return SOCK }
     if path.starts_with(vdir("")) { return vdir(volume_name(sub(path, vdir("").len(), path.len()))?) }
     // In the VM on a Mac, any other folder would be the VM's own and not the Mac's.
     if exists("/run/on-mac") && path != "/Users" && !path.starts_with("/Users/") { fail fault(400, "cannot mount ${path}: on a Mac, only folders below /Users can be mounted") }
