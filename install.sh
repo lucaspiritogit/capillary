@@ -18,6 +18,11 @@ if [ "$(uname)" = Darwin ]; then
         echo "Blood needs clang and git. Run this, then try again: xcode-select --install" >&2
         exit 1
     fi
+    # vm/guest/build.sh gets the kernel with it, after everything else.
+    if [ ! -f "vm/guest/out/apk/$(awk '{ print $2 }' vm/kernel/release.sha256)" ] && ! gh auth token >/dev/null 2>&1; then
+        echo "The build downloads Capillary's kernel with GitHub's gh. Run this, then try again: brew install gh && gh auth login" >&2
+        exit 1
+    fi
 fi
 
 missing=

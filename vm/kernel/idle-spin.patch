@@ -1,0 +1,104 @@
+Capillary: let an idle virtual processor look for work for a moment before it sleeps
+
+A virtual processor that has nothing to do sleeps in the host, and whoever has work for it must wake it with an interrupt. Both cost a
+trip to the host and back, which is much more than a request to a database takes. So it now waits by itself first, for up to 50
+microseconds (idle_spin_us, 0 turns it off), and only while its last pauses were that short. With TIF_POLLING_NRFLAG, which arm64
+does not have so far, the others see that it is still awake and leave out the interrupt.
+
+This stays correct because the wait only happens in the idle task, with interrupts on, between __current_set_polling() and the point
+where the idle loop has always checked need_resched(). All paths into a real sleep clear the flag and check need_resched() again:
+default_idle_call(), call_cpuidle() and call_cpuidle_s2idle(). Whatever wants a processor for itself (stop_machine, hotplug, RCU's
+expedited grace periods) makes a task runnable or sends an interrupt, and either one ends the wait.
+
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -271,6 +271,44 @@
+ }
+ 
+ /*
++ * Waking a virtual CPU that sleeps costs a trip to the host and back. So an
++ * idle one first looks for work itself for a moment. How long follows from
++ * how long it was idle lately: not at all if work is rarely that close.
++ */
++static unsigned int __read_mostly idle_spin_us = 50;
++core_param(idle_spin_us, idle_spin_us, uint, 0644);
++static DEFINE_PER_CPU(unsigned int, idle_spin_ns);
++
++static bool idle_spin(u64 *since)
++{
++	unsigned int ns = __this_cpu_read(idle_spin_ns);
++
++	*since = local_clock();
++	if (!ns)
++		return false;
++	while (!need_resched()) {
++		int i;
++
++		for (i = 0; i < 16; i++)
++			cpu_relax();
++		if (local_clock() - *since > ns)
++			return false;
++	}
++	return true;
++}
++
++static void idle_spun(u64 since)
++{
++	unsigned int max = idle_spin_us * 1000, ns = __this_cpu_read(idle_spin_ns);
++
++	if (local_clock() - since <= max)
++		ns = min(max, max(ns * 2, 5000U));
++	else
++		ns = ns > 5000 ? ns / 2 : 0;
++	__this_cpu_write(idle_spin_ns, min(ns, max));
++}
++
++/*
+  * Generic idle loop implementation
+  *
+  * Called with polling cleared.
+@@ -279,6 +317,8 @@
+ {
+ 	int cpu = smp_processor_id();
+ 	bool got_tick = false;
++	bool spun;
++	u64 since;
+ 
+ 	if (cpu_is_offline(cpu)) {
+ 		local_irq_disable();
+@@ -303,6 +343,7 @@
+ 	 */
+ 
+ 	__current_set_polling();
++	spun = idle_spin(&since);
+ 	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
+@@ -358,6 +399,9 @@
+ 		arch_cpu_idle_exit();
+ 	}
+ 
++	if (!spun)
++		idle_spun(since);
++
+ 	/*
+ 	 * Since we fell out of the loop above, we know TIF_NEED_RESCHED must
+ 	 * be set, propagate it into PREEMPT_NEED_RESCHED.
+--- a/arch/arm64/include/asm/thread_info.h
++++ b/arch/arm64/include/asm/thread_info.h
+@@ -74,6 +74,7 @@
+ #define TIF_SECCOMP		11	/* syscall secure computing */
+ #define TIF_SYSCALL_EMU		12	/* syscall emulation active */
+ #define TIF_PATCH_PENDING	13	/* pending live patching update */
++#define TIF_POLLING_NRFLAG	14	/* idle, and looks at TIF_NEED_RESCHED by itself */
+ #define TIF_MEMDIE		18	/* is terminating due to OOM killer */
+ #define TIF_FREEZE		19
+ #define TIF_RESTORE_SIGMASK	20
+@@ -100,6 +101,7 @@
+ #define _TIF_SECCOMP		(1 << TIF_SECCOMP)
+ #define _TIF_SYSCALL_EMU	(1 << TIF_SYSCALL_EMU)
+ #define _TIF_PATCH_PENDING	(1 << TIF_PATCH_PENDING)
++#define _TIF_POLLING_NRFLAG	(1 << TIF_POLLING_NRFLAG)
+ #define _TIF_UPROBE		(1 << TIF_UPROBE)
+ #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
+ #define _TIF_32BIT		(1 << TIF_32BIT)

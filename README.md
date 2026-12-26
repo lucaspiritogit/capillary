@@ -38,7 +38,7 @@ cap-docker rm -f web
 
 Containers need Linux, so Capillary runs its engine in a small Linux virtual machine. It starts in about half a second. You need no other Docker engine, only the `docker` command if you want to use it.
 
-You need a Mac with Apple silicon, macOS 15 or newer, and the Xcode command line tools 16.3 or newer. There is no download yet. There are two ways to build it:
+You need a Mac with Apple silicon, macOS 15 or newer, the Xcode command line tools 16.3 or newer, and GitHub's [`gh`](https://cli.github.com), signed in to an account that can read this repository. The build downloads Capillary's Linux kernel with it. There is no download of the app yet. There are two ways to build it:
 
 - **As a command:** `./install.sh` asks for your password, to copy it into `/usr/local`. Then run `capillary`, without `sudo`, and leave it running. It opens the window. Closing the window leaves the containers running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it, and Ctrl-C stops everything.
 - **As an app:** with Blood installed, `vm/package.sh` writes `vm/out/Capillary.dmg`. Drag Capillary to Applications. The app starts the engine, and closing its window or quitting it stops the engine and the containers. It asks first if any are running.
@@ -77,6 +77,14 @@ Give them to `capillary`, or write them into `~/.capillary/options`, which the a
 - **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Then it uses no processor time, but keeps its memory. The next `docker` command wakes it up, which takes a fraction of a second. The open window does not keep it awake, and says when it is asleep.
 - **What keeps it awake:** a running container, and any open connection to the engine, such as a build, a pull or `docker events`. Some editors and tools hold one all the time. `cat ~/.capillary/vm/state` says `awake` or `asleep`.
 - **After the Mac itself slept,** the clock in the virtual machine is set again within a few seconds.
+
+#### The kernel of the virtual machine
+
+The virtual machine has a kernel of its own: Linux 7.3.10 with one small patch and only what containers and Apple's virtual devices need. It is 23 MB, starts without modules, and is part of the [releases](https://github.com/lucaspiritogit/capillary/releases) of this repository. `vm/guest/build.sh` downloads it and compares it with the hash in `vm/kernel/release.sha256`.
+
+- **What the patch does:** a processor without work goes to sleep, and waking up a virtual one takes a detour through macOS. That is longer than a database needs for a small answer. So it first waits up to 50 microseconds for more work, but only while its last pauses were about that short. An idle container does not cause this. A database under load does, and then takes more of the Mac's processors but answers more requests: on an M2 Pro, Postgres went from 53,000 to 154,000 reads per second with four clients, and from about 165,000 to 230,000 with sixteen. `vm/kernel/idle-spin.patch` explains why this is safe.
+- **Build it yourself:** `vm/kernel/build.sh` on ARM64 Linux, which takes a few minutes. It checks the source from kernel.org, applies all patches in that folder, and refuses lines of `config` that have no effect. Copy `vm/kernel/out/kernel-*.gz` to `vm/guest/out/apk`, and its `.sha256` over `vm/kernel/release.sha256`. The same versions of the compiler and the other tools give the same file.
+- **What is not in it:** modules, processors of 32 bits, KVM, and file systems other than ext4, overlay, tmpfs, FUSE and virtiofs. AppArmor is built in but not active, because the guest has nothing that loads its rules.
 
 ### Networking
 
@@ -468,6 +476,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `vm/decide.blood` | Its options, and when it sleeps and wakes up |
 | `vm/guest` | The Linux system in that virtual machine |
 | `vm/guest/memory.blood` | How much memory goes back to macOS |
+| `vm/kernel` | Its kernel: a patch, the configuration, and `build.sh`, which makes it on ARM64 Linux |
 | `vm/package.sh` | Builds the Mac app and its DMG |
 | `mac/` | The window on macOS, a separate Blood package |
 | `macos/guest` | The small Linux virtual machine for the older Mac app |

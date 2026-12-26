@@ -1,13 +1,13 @@
 #!/bin/bash
 # Builds the Linux guest that Capillary runs on a Mac: vm/guest/out/Image and vm/guest/out/initrd.
-# Needs only Blood, curl and the Xcode command line tools. Nothing downloaded is run here.
+# Needs only Blood, curl, the Xcode command line tools, and GitHub's gh for the kernel. Nothing downloaded is run here.
 set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
 url=https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
 mkdir -p out/apk
 rm -rf out/alpine out/root out/musl out/src
-mkdir -p out/alpine out/root/modules out/musl/usr/lib out/src
+mkdir -p out/alpine out/root out/musl/usr/lib out/src
 
 # Alpine packages, checked against packages.txt, then unpacked over each other as on a real system.
 while read -r sum name; do
@@ -17,11 +17,17 @@ while read -r sum name; do
     tar -xf "$f" -C out/alpine
 done <packages.txt
 
-# The kernel comes as a program that unpacks itself, which Apple's boot loader cannot run. Its header
-# says where the gzipped kernel is.
-zimg=out/alpine/boot/vmlinuz-virt
-word() { od -An -tu4 -j"$1" -N4 $zimg | tr -d ' '; }
-tail -c +$(($(word 8) + 1)) $zimg | head -c "$(word 12)" | gunzip >out/Image.part
+# The kernel, which ../kernel/build.sh makes on Linux. It is in the releases of this repository, or already in out/apk.
+read -r sum name <../kernel/release.sha256
+f=out/apk/$name
+[ -f "$f" ] || { gh release download "${name%.gz}" -R lucaspiritogit/capillary -p "$name" --clobber -O "$f.part" && mv "$f.part" "$f"; } || {
+    rm -f "$f.part"
+    echo "Could not download the kernel $name. The repository is private, so this needs GitHub's gh, signed in to an account that can read it:" \
+        "brew install gh, then gh auth login. Or make the kernel with vm/kernel/build.sh and copy it to vm/guest/out/apk." >&2
+    exit 1
+}
+echo "$sum  $f" | shasum -a 256 -c - >/dev/null || { echo "vm/guest/$f does not have the contents that vm/kernel/release.sha256 names. Remove it to download it again" >&2; exit 1; }
+gunzip -c "$f" >out/Image.part
 
 # Blood links static Linux programs by itself, given a C library.
 lib=out/musl/usr/lib/aarch64-linux-musl
@@ -56,19 +62,6 @@ ln -s /run/resolv.conf out/root/etc/resolv.conf
 mkdir out/root/etc/udhcpc
 echo RESOLV_CONF=/run/resolv.conf >out/root/etc/udhcpc/udhcpc.conf
 install -m 755 init out/root/init
-
-# Kernel modules, each after the ones it depends on.
-mods=$(echo out/alpine/lib/modules/*)
-for m in virtio_blk ext4 overlay binfmt_misc virtio_net af_packet virtiofs vmw_vsock_virtio_transport virtio_balloon virtio-rng gpio-pl061 \
-    bridge veth nft_compat nft_chain_nat xt_conntrack xt_MASQUERADE \
-    xt_nat xt_tcpudp xt_addrtype nf_conntrack_netlink; do
-    awk -v m="/$m.ko.gz:" 'index($1, m) { for (i = NF; i > 1; i--) print $i; sub(":", "", $1); print $1; ok = 1 } END { exit !ok }' \
-        "$mods/modules.dep" || { echo "no module $m" >&2; exit 1; }
-done | awk '!seen[$0]++' | while read -r f; do
-    gunzip -c "$mods/$f" >"out/root/modules/$(basename "$f" .gz)"
-    basename "$f" .gz
-done >out/order
-mv out/order out/root/modules/order
 
 tar --format newc --uid 0 --gid 0 -C out/root -cf - . | gzip -9 >out/initrd.part
 mv out/Image.part out/Image

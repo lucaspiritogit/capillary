@@ -3,6 +3,7 @@
 /capillary-dashboard
 /vm/out/
 /vm/guest/out/
+/vm/kernel/out/
 /capillary-arm64
 /macos/guest/cache/
 /macos/guest/out/
