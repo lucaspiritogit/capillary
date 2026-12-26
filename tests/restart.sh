@@ -115,11 +115,14 @@ if [ -d /run/systemd/system ]; then
   stop TERM; unit=/run/systemd/system/captest.service; sed "s,^ExecStart=.*,ExecStart=$d/capillary," capillary.service >"$unit"; systemctl daemon-reload
   check "the unit has no mistakes" ""    "$(systemd-analyze verify "$unit" 2>&1 | grep captest)"
   systemctl start captest; main() { systemctl show -p MainPID --value captest; }
-  check "as a service"       "active 0"  "$(systemctl is-active captest) $(journalctl -u captest | grep -c '[0-9a-f]\{64\}')"
+  journalctl --sync; journalctl -u captest >"$d/journal"
+  check "as a service"       "active 1 0" "$(systemctl is-active captest) $(grep -c 'capillary --link' "$d/journal") $(grep -c '[0-9a-f]\{64\}' "$d/journal")"
+  # systemd puts its groups in order after changes. New containers must still be able to have limits then.
+  systemctl daemon-reload; systemd-run -q --wait -p MemoryMax=100M true
   t run -d --init --name e2e --restart always --memory 64m "$IMG" sleep 1000 >/dev/null; t run -d --init --name e2e-net "$IMG" sleep 1000 >/dev/null
-  systemctl daemon-reload # which must not take the limits away
   limit() { cat "/sys/fs/cgroup/capillary/$(t inspect -f '{{.Id}}' e2e)/memory.max" 2>/dev/null; } # with cgroup v2
   most=$([ ! -e /sys/fs/cgroup/cgroup.controllers ] || echo 67108864)
+  check "limits after a reload" "$most"  "$(limit)"
   up() { until_ "docker ps --format '{{.Names}}'" e2e; }
   systemctl restart captest; check "after a restart of the service" "e2e $most" "$(up) $(limit)"
   old=$(main); kill -9 "$old"; until_ '[ "$(main)" != "'"$old"'" ] && t version >/dev/null 2>&1 && echo up' up >/dev/null
