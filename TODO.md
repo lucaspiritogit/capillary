@@ -28,7 +28,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **24. Upgrade the engine without stopping containers**
 - [ ] **25. Builder: extra hosts, limits, shm size and custom networks**
 - [ ] **26. Logging options compress, tag, labels, env and mode=non-blocking**
-- [ ] **27. New DNS servers for running containers after a change of Wi-Fi or VPN**
+- [x] **27. New DNS servers for running containers after a change of Wi-Fi or VPN**
 - [ ] **28. --link on the default network, and rm --link**
 - [ ] **29. Complete container and exec inspect and stats, and refuse fields that are dropped today**
 - [ ] **30. GET /distribution, docker search, and Docker's own answers for plugins and swarm**

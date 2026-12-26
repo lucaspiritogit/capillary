@@ -185,7 +185,9 @@ fn first_process(s: Spec, filter: Option<Filter>, go: i32, out: i32, err: i32, a
     // Containers that share a network also share these files.
     let names = cdir(net_owner(s))
     if net_owner(s) == s.id {
-        file("${names}/resolv.conf", resolv_conf(s))?
+        let servers = resolv_conf(s)
+        file("${names}/resolv.conf", servers)?
+        file("${names}/${GIVEN}", servers)?
         file("${names}/hostname", "${s.hostname}\n")?
         file("${names}/hosts", hosts_file(s))?
     }

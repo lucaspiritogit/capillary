@@ -443,8 +443,58 @@ fn check_names(s: Spec) fails { Fault } {
 
 /// Writes the name files of a running container again, in place, after its networks changed.
 pub fn refresh(s: Spec) needs { C, std.sys.Fs } {
-    for f in [("resolv.conf", resolv_conf(s)), ("hosts", hosts_file(s))] {
-        let fd = C.open(z("${cdir(s.id)}/${f.0}"), O_WRONLY | O_TRUNC | O_CLOEXEC, 0) ?? -1
-        if fd >= 0 { let _ = (try write_all(fd, f.1)).ok(); let _ = C.close(fd) }
+    write_names(s.id, "resolv.conf", resolv_conf(s))
+    write_names(s.id, "hosts", hosts_file(s))
+}
+
+fn write_names(id: str, name: str, text: str) needs { C, std.sys.Fs } {
+    let fd = C.open(z("${cdir(id)}/${name}"), O_WRONLY | O_TRUNC | O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return }
+    let _ = (try write_all(fd, text)).ok()
+    let _ = C.close(fd)
+    if name == "resolv.conf" { let _ = (try spit("${cdir(id)}/${GIVEN}", text)).ok() }
+}
+
+// ---- New name servers of this computer, after a change of Wi-Fi or VPN
+
+/// What the engine itself has written last into a container's resolv.conf.
+pub const GIVEN: str = "resolv.last"
+
+/// Has `ino` tell when the name servers of this computer change. The file can be a link, so that is about both ends of it. One that was
+/// replaced has to be watched anew.
+pub fn watch_resolvers(ino: i32) needs { C } {
+    // Files in it that were written, made or moved there.
+    let _ = (try C.inotify_add(ino, z("/etc"), 392)).ok()
+    // Written, replaced or removed.
+    for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] { let _ = (try C.inotify_add(ino, z(f), 3084)).ok() }
+}
+
+/// Reads what an inotify descriptor has to say: whether something happened in the folder `plans`, and to the name servers.
+pub fn take_news(ino: i32, plans: i32) -> (bool, bool) needs { C } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = (C.read(ino, mut buf) ?? 0).to_u64()
+    let (due, names) = (false, false)
+    let at: u64 = 0
+    // Each event has the number of what is watched, 8 bytes that do not matter here, the length of a name, and that name with zeros after it.
+    while at + 16 <= n {
+        let size = number_at(buf, at + 12, 4)
+        let what = number_at(buf, at, 4)
+        // This number says that some events were lost.
+        if what == plans.to_u64() || what == 0xffffffff { due = true }
+        // Without a name, it is about a file and not about a folder.
+        if size == 0 || buf[at + 16..at + 16 + size].starts_with(b"resolv.conf\x00") { names = true }
+        at = at + 16 + size
+    }
+    (due, names)
+}
+
+/// Gives the running containers the new name servers. One with a file that somebody has changed, or with servers of its own, keeps it.
+pub fn renew_resolvers() needs { C, std.sys.Fs } {
+    for id in running() {
+        let .Some(s) = load_spec(id) else { continue }
+        if !s.dns.is_empty() { continue }
+        let old = slurp("${cdir(id)}/${GIVEN}") ?? ""
+        let new = resolv_conf(s)
+        if !old.is_empty() && new != old && slurp("${cdir(id)}/resolv.conf") == .Some(old) { write_names(id, "resolv.conf", new) }
     }
 }

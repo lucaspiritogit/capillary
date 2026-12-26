@@ -103,7 +103,10 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
 
     // Restarts and health checks are files that say when. A new one wakes this process too.
     let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
-    let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
+    let due = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
+    watch_resolvers(plans)
+    // When containers get new name servers. A change often comes in several steps.
+    let renew: i64 = -1
     let next = run_due(files)
     note_port(if page < 0 { -1 } else { port.to_i64() })
     tell_systemd("READY=1")
@@ -122,11 +125,18 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         watch_doors(desk, mut set)
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
         if later >= 0 && (nap < 0 || later < nap) { nap = later }
+        if renew >= 0 { let rest = std.num.max<i64>(renew - now_ms(), 0); if nap < 0 || rest < nap { nap = rest } }
         let _ = (try C.poll_all(mut set, nap.to_i32())).ok()
         // Before the end of a container is noticed, because it announced its output before it began.
         hear(mut desk)
-        if set[3].revents != 0 { let _ = (try C.read(plans, mut buf)).ok() }
-        if set[3].revents != 0 || (next >= 0 && now_ms() >= next) { next = run_due(files) }
+        let news = if set[3].revents != 0 { take_news(plans, due) } else { (false, false) }
+        if news.1 && renew < 0 { renew = now_ms() + 500 }
+        if renew >= 0 && now_ms() >= renew {
+            renew = -1
+            watch_resolvers(plans)
+            if (C.fork() ?? -1) == 0 { end_with(me); close_rest(-1, -1, -1); renew_resolvers(); C.exit_now(0) }
+        }
+        if news.0 || (next >= 0 && now_ms() >= next) { next = run_due(files) }
         if set[1].revents != 0 {
             let n = C.read(bell, mut buf) ?? 0
             // Each signal is 128 bytes and begins with its number. A second one means at once.

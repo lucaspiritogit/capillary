@@ -13,7 +13,8 @@ check() { # name, wanted, got
   if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
 until_() { local v; for _ in $(seq $((50*SLOW))); do v=$(eval "$1"); [ "$v" == "$2" ] && break; sleep .1; done; echo "$v"; }
 d=$(mktemp -d); O=capnet # the namespace that is the other computer
-tidy() { kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
+back() { [ -e "$d/resolv.conf" ] || [ -L "$d/resolv.conf" ] || return; cp -P "$d/resolv.conf" /etc/resolv.capt && mv -T /etc/resolv.capt /etc/resolv.conf && rm "$d/resolv.conf"; }
+tidy() { back; kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
 trap tidy EXIT
 six=; [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" == 0 ] && six=1
 
@@ -205,6 +206,28 @@ if [ $six ]; then
 fi
 n=$(docker network inspect -f '{{.Id}}' capt-b | cut -c1-10); t rm -f capt-2 capt-3 >/dev/null; docker network rm capt-b >/dev/null
 check "a removed network leaves nothing" "0 0" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c "$n") $(ls /sys/class/net | grep -c "$n")"
+
+# ---- Another Wi-Fi or VPN: new name servers for this computer
+mine() { docker exec "$1" sed -n 's/^nameserver //p' /etc/resolv.conf | xargs; }
+for c in plain own edited; do t run -d --init --name capt-$c $([ $c != own ] || echo --dns 9.9.9.9) "$IMG" sleep 1000 >/dev/null; done
+docker exec capt-edited sh -c 'echo nameserver 5.5.5.5 >/etc/resolv.conf'
+cp -P /etc/resolv.conf "$d/resolv.conf"; mkdir "$d/lan"
+swap() { "$@" /etc/resolv.capt && mv -T /etc/resolv.capt /etc/resolv.conf; } # as the programs that manage it do
+two() { for _ in $(seq $((20*SLOW))); do [ "$(mine capt-plain)" == "$1" ] && break; sleep .1; done; mine capt-plain; } # within two seconds
+echo nameserver 198.18.0.1 >"$d/lan/one"; swap cp "$d/lan/one"
+check "a new file with name servers" "198.18.0.1" "$(two 198.18.0.1)"
+echo nameserver 198.18.0.2 >/etc/resolv.conf
+check "written in place"         "198.18.0.2" "$(two 198.18.0.2)"
+echo nameserver 198.18.0.3 >"$d/lan/link"; swap ln -s "$d/lan/link"
+check "a link to another place"  "198.18.0.3" "$(two 198.18.0.3)"
+echo nameserver 198.18.0.4 >"$d/lan/new"; mv "$d/lan/new" "$d/lan/link"
+check "a change behind the link" "198.18.0.4" "$(two 198.18.0.4)"
+check "own choices stay"         "9.9.9.9 5.5.5.5" "$(mine capt-own) $(mine capt-edited)"
+ticks() { awk '/^voluntary/ {print $2}' "/proc/$pid/status"; } # how often the engine went back to sleep
+# What came before can take a moment to end. Something that comes back every second would show up each time.
+for _ in $(seq 10); do n=$(ticks); sleep 3; n=$(($(ticks) - n)); [ $n != 0 ] || break; done
+check "nothing wakes up while idle" "0"  "$n"
+back; docker rm -f capt-plain capt-own capt-edited >/dev/null
 
 # ---- Compose
 if docker compose version >/dev/null 2>&1; then
