@@ -342,7 +342,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
             if f.len() == 3 {
                 for o in f[2].split(",") {
                     if o == "ro" { to.ro = true } else if o == "nocopy" { bare.push(to.dst.clone()) }
-                    else if !" rw z Z cached delegated consistent ".contains(" ${o} ") { fail fault(501, "capillary does not support the volume option ${o} yet") }
+                    else if !" rw z Z cached delegated consistent rprivate ".contains(" ${o} ") { fail fault(501, "capillary does not support the volume option ${o} yet") }
                 }
             }
             s.binds.push(to)
@@ -359,7 +359,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
                 let to = bind(from, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
                 if kind == "bind" && !volume_of(to).is_empty() { fail fault(400, "a bind mount needs an absolute path on the host") }
                 let make = false
-                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint ")?; make = o.bool_or("CreateMountpoint", false)? }
+                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint Propagation ")?; private_only(o.str_or("Propagation", "")?)?; make = o.bool_or("CreateMountpoint", false)? }
                 if kind == "bind" && !make && !exists(to.src) { fail fault(400, "invalid mount config for type \"bind\": bind source path does not exist: ${to.src}") }
                 if m.opt_field("VolumeOptions")? is .Some(o) {
                     refuse(o, " NoCopy Subpath DriverConfig ")?
@@ -406,6 +406,9 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     emit_container(s, "create", [])
     s
 }
+
+/// What is mounted later below a folder of this computer does not show in the container, and the other way around.
+fn private_only(how: str) fails { Fault } { if !" rprivate  ".contains(" ${how} ") { fail fault(501, "capillary does not support the propagation ${how} yet, only rprivate") } }
 
 /// A host path is used as it is; a bare name is a volume kept by the engine, and so is no name at all.
 fn bind(src: str, dst: str, ro: bool) -> Bind needs { C, std.sys.Fs } fails { Fault } {
