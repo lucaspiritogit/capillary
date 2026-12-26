@@ -48,6 +48,7 @@ who() { local n=$1 p=$2; shift 2; t run -d --name "$n" -v "$d:/t:ro" "$@" "$IMG"
 addr() { docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").${3:-IPAddress}}}" "$1"; }
 listens() { until_ "in_ $1 tcp/127.0.0.1/$2" "127.0.0.1 $2" >/dev/null; }
 
+! systemctl -q is-active capillary 2>/dev/null || { echo "systemd would start the engine again behind the back of this test: sudo systemctl stop capillary, and start it by hand"; exit 1; }
 pid=$(pgrep -xo capillary); mapfile -d '' -t args <"/proc/$pid/cmdline"; cp "/proc/$pid/exe" "$d/capillary"
 stop() { kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done; }
 start() { (umask 077; exec setsid "$d/capillary" "${args[@]:1}" >"$d/engine.log" 2>&1 </dev/null) & pid=$!; disown

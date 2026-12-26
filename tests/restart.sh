@@ -1,6 +1,7 @@
 #!/bin/bash
 # Checks what happens when the engine stops and starts again. Needs root, the Docker CLI and a running capillary daemon.
-# It restarts that daemon with the same arguments, which stops all of its containers.
+# It restarts that daemon with the same arguments, which stops all of its containers. Where systemd runs, it also tries capillary.service,
+# under another name.
 cd "$(dirname "$0")/.." || exit 1
 export DOCKER_HOST=unix:///run/capillary.sock DOCKER_BUILDKIT=0
 IMG=${IMG:-mirror.gcr.io/library/alpine:3.20}
@@ -11,12 +12,13 @@ t() { timeout -k 1 $((15*SLOW)) docker "$@"; }
 check() { # name, wanted, got
   if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
 until_() { for _ in $(seq $((100*SLOW))); do [ "$(eval "$1")" == "$2" ] && break; sleep .1; done; eval "$1"; }
-d=$(mktemp -d); trap 'rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null; groupdel cap-test-group 2>/dev/null' EXIT
+d=$(mktemp -d); trap 'rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null; groupdel cap-test-group 2>/dev/null; rm -f /run/systemd/system/captest.service' EXIT
+! systemctl -q is-active capillary 2>/dev/null || { echo "systemd would start the engine again behind the back of this test: sudo systemctl stop capillary, and start it by hand"; exit 1; }
 pid=$(pgrep -xo capillary); mapfile -d '' -t args <"/proc/$pid/cmdline"; cp "/proc/$pid/exe" "$d/capillary"
-again() { # signal
-  kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done
-  (umask 077; exec setsid "$d/capillary" "${args[@]:1}" >/dev/null 2>&1 </dev/null) & pid=$!; disown
+stop() { kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done; } # signal
+begin() { (umask 077; exec setsid "$d/capillary" "${args[@]:1}" >>"$d/engine.log" 2>&1 </dev/null) & pid=$!; disown
   for _ in $(seq $((100*SLOW))); do t version >/dev/null 2>&1 && break; sleep .05; done; }
+again() { stop "$1"; begin; }
 docker image inspect "$IMG" >/dev/null 2>&1 || t pull -q "$IMG" >/dev/null
 t rm -f e2e e2e-net >/dev/null 2>&1
 
@@ -88,5 +90,41 @@ groupadd cap-test-group; gid=$(getent group cap-test-group | cut -d: -f3)
 args+=(--group cap-test-group); again TERM
 check "--group"              "660 0:$gid yes no" "$(stat -c '%a %u:%g' /run/capillary.sock) $(as 65534 "$gid") $(as 65534)"
 args=("${args[@]:0:${#args[@]}-2}"); again TERM; groupdel cap-test-group
+
+# What the engine says about itself, and to systemd
+check "--version and --help" "capillary $(t version -f '{{.Server.Version}}') 0 1 0" "$(echo $("$d/capillary" --version; echo $?)) $(echo $("$d/capillary" --help 2>/dev/null | grep -c -- '^  --config FILE'; echo ${PIPESTATUS[0]}))"
+token=$(cat /var/lib/capillary/token)
+check "no token in a log"    "1 0"       "$(sort -u "$d/engine.log" | grep -c 'capillary --link') $(grep -c '[0-9a-f]\{64\}' "$d/engine.log")"
+check "--link"               "200 1 no"  "$(l=$("$d/capillary" --link); [ "${l#*#token=}" == "$token" ] && curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "${l%#*}") $(
+  setpriv --reuid 65534 --clear-groups "$d/capillary" --link >"$d/link" 2>&1; echo $?) $(grep -q "$token" "$d/link" && echo yes || echo no)"
+cat >"$d/notify.py" <<'P'
+import socket, subprocess, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1].replace("@", "\0")); s.settimeout(300); print("bound", flush=True)
+said = s.recv(99).decode(); up = subprocess.run(["curl", "-s", "-m", "60", "--unix-socket", "/run/capillary.sock", "http://x/version"], stdout=subprocess.PIPE).stdout
+print(said, b"ApiVersion" in up, flush=True); print(s.recv(99).decode(), flush=True)
+P
+for to in "$d/notify" "@capillary-test-$$"; do
+  python3 -I "$d/notify.py" "$to" >"$d/said" & until_ "head -1 '$d/said'" bound >/dev/null
+  export NOTIFY_SOCKET=$to; again TERM; unset NOTIFY_SOCKET
+  check "tells systemd: $(basename "$to" -$$)" "READY=1 True 0" "$(until_ "sed -n 2p '$d/said'" 'READY=1 True') $(t run --rm --network none "$IMG" env | grep -c NOTIFY)"
+  again TERM; check "and at the end" "STOPPING=1" "$(until_ "sed -n 3p '$d/said'" STOPPING=1)"
+done
+if [ -d /run/systemd/system ]; then
+  stop TERM; unit=/run/systemd/system/captest.service; sed "s,^ExecStart=.*,ExecStart=$d/capillary," capillary.service >"$unit"; systemctl daemon-reload
+  check "the unit has no mistakes" ""    "$(systemd-analyze verify "$unit" 2>&1 | grep captest)"
+  systemctl start captest; main() { systemctl show -p MainPID --value captest; }
+  check "as a service"       "active 0"  "$(systemctl is-active captest) $(journalctl -u captest | grep -c '[0-9a-f]\{64\}')"
+  t run -d --init --name e2e --restart always --memory 64m "$IMG" sleep 1000 >/dev/null; t run -d --init --name e2e-net "$IMG" sleep 1000 >/dev/null
+  systemctl daemon-reload # which must not take the limits away
+  limit() { cat "/sys/fs/cgroup/capillary/$(t inspect -f '{{.Id}}' e2e)/memory.max" 2>/dev/null; } # with cgroup v2
+  most=$([ ! -e /sys/fs/cgroup/cgroup.controllers ] || echo 67108864)
+  up() { until_ "docker ps --format '{{.Names}}'" e2e; }
+  systemctl restart captest; check "after a restart of the service" "e2e $most" "$(up) $(limit)"
+  old=$(main); kill -9 "$old"; until_ '[ "$(main)" != "'"$old"'" ] && t version >/dev/null 2>&1 && echo up' up >/dev/null
+  check "after a crash"      "e2e active" "$(up) $(systemctl is-active captest)"
+  systemctl stop captest
+  check "after a stop"       "success 0 0" "$(systemctl show -p Result --value captest) $(pgrep -xc capillary) $(cat /sys/fs/cgroup/capillary/*/cgroup.procs 2>/dev/null | wc -l)"
+  rm "$unit"; systemctl daemon-reload; begin; t rm -f e2e e2e-net >/dev/null
+else echo "skipped: the service, because systemd does not run here"; fi
 kill $web; ip address del $ip/32 dev lo; args=("${args[@]:0:${#args[@]}-2}"); again TERM
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

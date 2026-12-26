@@ -3,7 +3,21 @@
 namespace capillary
 
 const SETTINGS: str = "/etc/capillary/config.json"
-const USAGE: str = "usage: capillary [--config FILE] [--check-config] [--dashboard PORT|off] [--group NAME] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps"
+const USAGE: str = "usage: capillary [OPTION]..., or capillary COMMAND, such as ps. See capillary --help"
+pub const HELP: str = """
+usage: capillary [OPTION]...     starts the engine, as root
+       capillary COMMAND         runs a command of Docker against it, such as capillary ps
+
+  --config FILE                  reads the settings from FILE instead of /etc/capillary/config.json
+  --check-config                 only checks the settings and the other options
+  --dashboard PORT|off           the port of the dashboard on 127.0.0.1, which is 7117, or no dashboard
+  --group NAME                   lets the members of this group use the engine. Each of them can do what root can
+  --insecure-registry HOST[:PORT]
+                                 a registry that may do without TLS. Give it once for each
+  --link                         prints the link to the dashboard of the running engine
+  --version                      prints the version
+  --help                         prints this
+"""
 
 /// `dashboard` is a port, and 0 for none. `group` is who may use the engine besides root. `check` is true if the engine shall only say whether all of this is right.
 pub struct Config {

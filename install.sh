@@ -2,16 +2,18 @@
 # Builds capillary and installs it to /usr/local/bin. Run as your normal user, on Linux, in WSL2 or on macOS.
 #   --group NAME   on Linux, lets the members of this group use the engine without sudo, makes it if needed, and adds you to it.
 #                  Every member can do what root can.
+#   --no-service   does not make a service of it, so that you start it yourself.
 set -eu
 fail() { echo "$1" >&2; exit 1; }
-group=
+group= service=1
 while [ $# != 0 ]; do
     case $1 in
         --group) group=${2:-}
             case $group in '' | -* | *[!a-z0-9_-]*) fail "--group needs the name of a group" ;; esac
             [ "$(uname)" != Darwin ] || fail "--group is for Linux. On a Mac, the engine is yours alone, and needs no sudo."
             shift 2 ;;
-        *) fail "usage: ./install.sh [--group NAME]" ;;
+        --no-service) service=; shift ;;
+        *) fail "usage: ./install.sh [--group NAME] [--no-service]" ;;
     esac
 done
 cd "$(dirname "$0")"
@@ -84,4 +86,17 @@ if [ -n "$group" ]; then
     elif ! grep -q "\"group\": *\"$group\"" "$set"; then echo "Add this to $set: \"group\": \"$group\""; fi
     echo "Members of the group $group can use Capillary without sudo after their next login. Each of them can do everything that root can on this computer."
 fi
-echo "Done. Start it with: sudo capillary"
+[ -d /run/systemd/system ] || service=
+if [ -n "$service" ]; then
+    sudo install -D -m 644 capillary.service /etc/systemd/system/capillary.service
+    sudo systemctl daemon-reload
+    sudo systemctl enable capillary
+fi
+# One that runs is left alone, because stopping it stops all containers.
+if sudo curl -s -m 5 -o /dev/null --unix-socket /run/capillary.sock http://x/_ping; then
+    echo "Done. The engine that runs is still the old one. Restart it when you like, which stops all containers. Those with a restart policy start again."
+    [ -z "$service" ] || echo "End it and run this, or restart the computer: sudo systemctl restart capillary"
+elif [ -n "$service" ]; then
+    sudo systemctl start capillary
+    echo "Done. Capillary runs now, and starts with this computer. Its log: journalctl -u capillary"
+else echo "Done. Start it with: sudo capillary"; fi

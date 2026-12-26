@@ -15,7 +15,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **11. Large port ranges: network setup without the argument limit, and one rule per range**
 - [x] **12. Configuration file with registry mirrors and defaults for logs and DNS**
 - [x] **13. Opt-in group for using the engine without sudo**
-- [ ] **14. systemd service, readiness message, --version and --help, and no token in the log**
+- [x] **14. systemd service, readiness message, --version and --help, and no token in the log**
 - [ ] **15. Installer for more distributions, and an uninstaller**
 - [ ] **16. Pulls: byte progress, no wait for the oldest layer, stop when the client leaves, shared layers once**
 - [ ] **17. Store the unpacked size of each layer, and count right**

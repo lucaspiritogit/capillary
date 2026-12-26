@@ -49,6 +49,21 @@ pub fn token() -> str needs { C, std.sys.Fs } fails { Fault } {
     t
 }
 
+/// Holds the port of the dashboard while the engine runs and has one.
+const DESK_PORT: str = "/run/capillary.port"
+
+pub fn note_port(port: i64) needs { C, std.sys.Fs } { if port < 0 { let _ = (try C.unlink(z(DESK_PORT))).ok() } else { let _ = (try spit(DESK_PORT, "${port}")).ok() } }
+
+/// The link to the dashboard of the engine that runs. It is as good as root's password, so only root can make it.
+pub fn dashboard_link() -> str needs { C, std.os.Libc, std.sys.Fs } fails { Fault } {
+    match (try std.os.unix_connect(SOCK)) {
+        .Ok(fd) => std.os.close_quiet(move fd),
+        .Err(e) => fail fault(500, if e.code == 13 { "only root can see the link: sudo capillary --link" } else { "the engine is not running" }),
+    }
+    let .Some(port) = slurp(DESK_PORT) else { fail fault(500, if exists(DESK_PORT) { "only root can see the link: sudo capillary --link" } else { "the engine that runs has no dashboard, or is older than this command" }) }
+    "http://127.0.0.1:${port}/#token=${token()?}"
+}
+
 /// Memory and CPU time of every running container, and memory of the engine itself.
 pub fn stats(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
     let out: Vec<str> = []

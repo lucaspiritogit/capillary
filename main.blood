@@ -9,11 +9,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { C, std.os.Libc, std.sys.SystemFs } {
         let args = std.os.args()
         if !args.is_empty() && !args[0].starts_with("-") { return command(args) }
-        try { daemon()?; 0 } catch {
+        if args == ["--version"] { return print_out("capillary ${VERSION}\n") }
+        if args == ["--help"] { return print_out("${HELP}\n") }
+        try { if args == ["--link"] { return print_out("${dashboard_link()?}\n") }; daemon()?; 0 } catch {
             Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
         }
     }
 }
+
+/// Prints what somebody asked for.
+fn print_out(text: str) -> u8 needs { C } { if (try write_all(1, text)).is_ok() { 0 } else { 1 } }
 
 /// `capillary ps` and the like. The script takes the place of this process.
 fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
@@ -28,7 +33,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
     let set = config()?
     let group = if set.group.is_empty() { 0 } else { group_number(set.group)? }
-    if set.check { let _ = (try C.write(1, "The settings are fine.\n")).ok(); return }
+    if set.check { let _ = print_out("The settings are fine.\n"); return }
     protect_self()
     let port = set.dashboard.to_u16()
     // This process holds the output of every container, but the containers get the usual limit.
@@ -82,8 +87,11 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     if page >= 0 {
         let _ = (try C.fcntl(page, 2, 1)).ok()
         // By a process of its own, because every container starts as a copy of this one, which must not know the token.
+        // Only a person may see the link, and not a log that others can read.
+        let open = std.sys.Fs.read_link("/proc/self/fd/2") ?? ""
         let kid = must(try C.fork(), "fork")?
         if kid == 0 {
+            if !open.starts_with("/dev/pts/") && !open.starts_with("/dev/tty") { std.sys.Stdio.eprintln("Dashboard: sudo capillary --link prints the link to it"); C.exit_now(0) }
             let link = try { "Dashboard: http://127.0.0.1:${port}/#token=${token()?}" } catch { Fault { msg, .. } => "The dashboard does not work: ${msg}" }
             std.sys.Stdio.eprintln(link)
             C.exit_now(0)
@@ -97,6 +105,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
     let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
     let next = run_due(files)
+    note_port(if page < 0 { -1 } else { port.to_i64() })
+    tell_systemd("READY=1")
 
     let me = C.getpid()
     let later: i64 = -1
@@ -153,12 +163,14 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         }
     }
     drop_nets()
+    note_port(-1)
     let _ = (try C.unlink(z(SOCK))).ok()
 }
 
 /// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.
 fn say_stop() needs { C, std.sys.Fs } {
     let _ = (try spit(STOPPING, "1")).ok()
+    tell_systemd("STOPPING=1")
     for id in running() {
         let .Some(s) = load_spec(id) else { continue }
         let sig = (try signal_number(if s.stop_signal.is_empty() { "TERM" } else { s.stop_signal })).ok() ?? 15

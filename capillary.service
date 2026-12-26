@@ -1,0 +1,30 @@
+[Unit]
+Description=Capillary container engine
+Wants=network-online.target
+# The firewalls first: they would remove the engine's rules when they start.
+After=network-online.target firewalld.service nftables.service ufw.service
+RequiresMountsFor=/var/lib/capillary
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/capillary
+# For HTTPS_PROXY and the like. The settings are in /etc/capillary/config.json.
+EnvironmentFile=-/etc/capillary/environment
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=infinity
+# The engine gives containers 10 seconds to end, and then ends them itself. They are in groups of their own, at /sys/fs/cgroup/capillary,
+# where systemd does not reach them. Only the engine's helpers are left to be ended afterwards.
+KillMode=mixed
+TimeoutStopSec=30
+# Has systemd keep the controllers on that limit those groups.
+Delegate=yes
+# If one of the helpers runs out of memory, the engine goes on.
+OOMPolicy=continue
+LimitNOFILE=1048576
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

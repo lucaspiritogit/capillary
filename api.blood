@@ -49,7 +49,7 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         else { send(conn, 200, "text/plain", "OK")? }
     } else if get && a == "version" {
         let kernel = (slurp("/proc/sys/kernel/osrelease") ?? "").trim()
-        send(conn, 200, json, "{\"Version\":\"0.0.1\",\"ApiVersion\":\"1.44\",\"MinAPIVersion\":\"1.24\",\"Os\":\"linux\",\"Arch\":${q(arch())},\"KernelVersion\":${q(kernel)},\"Platform\":{\"Name\":\"capillary (Blood)\"}}")?
+        send(conn, 200, json, "{\"Version\":${q(VERSION)},\"ApiVersion\":\"1.44\",\"MinAPIVersion\":\"1.24\",\"Os\":\"linux\",\"Arch\":${q(arch())},\"KernelVersion\":${q(kernel)},\"Platform\":{\"Name\":\"capillary (Blood)\"}}")?
     } else if get && a == "capillary" && b == "stats" {
         stats(conn)?
     } else if get && a == "system" && b == "df" {

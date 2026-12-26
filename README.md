@@ -11,11 +11,12 @@ A capillary is the smallest blood vessel. This is the smallest container engine 
 You need Linux, or Windows with WSL2, on x86-64. ARM64 Linux works too, see [below](#arm64-linux). For a Mac, see [On macOS](#on-macos). Ubuntu 24.04 is the easiest choice. On Windows, `wsl --install -d Ubuntu-24.04` sets that up, and everything below runs inside Ubuntu.
 
 ```sh
-./install.sh        # installs the Blood compiler, then builds capillary
-sudo capillary      # leave this running
+./install.sh        # installs the Blood compiler, builds capillary, and starts it as a service
 ```
 
-In a second terminal, use the normal Docker CLI. If you don't have it, this gets the CLI alone:
+The engine then also starts with the computer. Without systemd, as in some setups of WSL2, or with `./install.sh --no-service`, start it yourself with `sudo capillary` and leave it running in its terminal. See [The service](#the-service).
+
+Now use the normal Docker CLI. If you don't have it, this gets the CLI alone:
 
 ```sh
 curl -fsSL https://download.docker.com/linux/static/stable/$(uname -m)/docker-29.10.1.tgz | sudo tar xz -C /usr/local/bin --strip-components=1 docker/docker
@@ -313,11 +314,29 @@ Only root can open the engine's socket. Whoever can use it controls the computer
 ./install.sh --group capillary    # makes the group, adds you to it, and writes it to the settings
 ```
 
-Log out and in again, and restart the engine. **Every member of that group is as powerful as root,** because a container can mount all of this computer's files. So only add people whom you would also give the root password. Without a group, only root gets in. `capillary --group NAME` does the same for a group that exists.
+Log out and in again. If the engine was running already, restart it too. **Every member of that group is as powerful as root,** because a container can mount all of this computer's files. So only add people whom you would also give the root password. Without a group, only root gets in. `capillary --group NAME` does the same for a group that exists.
 
 A container that gets the socket is as powerful too, for example with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. So does the socket's path on the Mac, `~/.capillary/capillary.sock`, which tools such as Testcontainers and `act` pass on. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
 
 This version was reviewed for ways out of a container, for hostile images, registries and web pages, and for other users and computers. No way from a default container to the host was found. That was a review by the same kind of tool that wrote most of the code, not by an independent expert.
+
+### The service
+
+Where systemd runs, `install.sh` sets up `capillary.service`:
+
+```sh
+systemctl status capillary
+journalctl -u capillary             # its log
+sudo systemctl restart capillary    # stops all containers. Those with a restart policy start again
+sudo systemctl disable --now capillary
+```
+
+- **After a crash** of the engine, systemd starts it again. Containers with a restart policy come back, also after the computer has restarted.
+- **An update:** `install.sh` never stops an engine that is running. It says that you have to restart it.
+- **Behind a proxy,** write lines such as `HTTPS_PROXY=http://proxy.lan:3128` into `/etc/capillary/environment`, and restart it.
+- **Without the service,** the engine ends with its terminal, and with it all containers.
+
+`capillary --help` lists the engine's options. The service takes them from the [settings](#settings).
 
 ### Settings
 
@@ -408,7 +427,7 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 
 ### Dashboard
 
-`sudo capillary` prints a link such as `http://127.0.0.1:7117/#token=...`. Open it to run and look after containers in the browser:
+`sudo capillary --link` prints a link such as `http://127.0.0.1:7117/#token=...`. An engine that you start in a terminal prints it there too, but never into a log. Open it to run and look after containers in the browser:
 
 - **Containers:** CPU and memory with a line for the last 2 minutes, health, search, sorting, and buttons to start, stop, pause, restart and remove.
 - **Compose projects:** their containers stand together below the project's name, with buttons for the whole project. Starting and stopping keeps the order of `depends_on` and waits for health checks, as Compose does. Removing a project keeps its volumes, unless you tick them.
@@ -420,7 +439,7 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 
 It works on a phone-sized window, in light and dark, and with the keyboard alone. Press `?` for the shortcuts. The lines start when you open the page, because the engine keeps no history.
 
-The page only answers on this computer, and only with the token from the link. Treat that link like a root password. Change the port with `sudo capillary --dashboard 8000`, or turn the page off with `--dashboard off`.
+The page only answers on this computer, and only with the token from the link. Treat that link like a root password. Change the port with `sudo capillary --dashboard 8000` or in the [settings](#settings), or turn the page off with `off` instead of the port.
 
 It can run next to Docker. It has its own socket, and keeps its files in `/var/lib/capillary`.
 
@@ -508,7 +527,8 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `archive.blood` | `docker save`, `load` and `import` |
 | `platform.blood` | Images for another processor, and finding an emulator |
 | `store.blood` | The files on disk |
-| `sys.blood` | System calls |
+| `sys.blood` | System calls, and telling systemd that the engine is ready |
+| `capillary.service` | The service for systemd |
 | `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
 | `vm/decide.blood` | Its options |
 | `vm/order.blood` | The guest's syncs, in order. `vm/kernel/20-disk-flush.patch` is the guest's side of it |
@@ -588,13 +608,15 @@ sudo ./tests/network.sh  # Linux, with the daemon running. Published ports, IPv6
 sudo ./tests/build.sh    # Linux, with the daemon running. Both builders, compared with each other, and BuildKit's idle stop
 sudo ./tests/logs.sh     # Linux, with the daemon running. Logs, their limits, and the process that writes them
 sudo -E ./tests/dashboard.sh # Linux, with the daemon running. The dashboard in a real browser: CHROME=/path/to/chrome names it
-sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which stops all containers
+sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which stops all containers. Settings, the group and the service too
 ./tests/mac.sh           # macOS, after vm/package.sh app. Starts its own virtual machine
 sudo ./tests/images.sh   # Linux, with the daemon running. 66 popular images, about 12 GB of downloads. Goes on after a stop
 sudo ./tests/projects.sh # Linux, with the daemon running. 18 real Compose projects, about 5 GB. Goes on after a stop
 sudo ./tests/guest.sh    # Linux, after vm/guest/build.sh. The Mac's virtual machine in QEMU: its connections, clock and disk
 sudo ./tests/fakemac.sh  # Linux, after vm/guest/build.sh. The Mac's program, with a stand-in for macOS
 ```
+
+`restart.sh` and `network.sh` want an engine that you started by hand, because systemd would start its own one again. So run `sudo systemctl stop capillary` first if you have the service.
 
 `e2e.sh` and `mac.sh` include Compose, with a Postgres, Redis and web app stack, if its plugin is installed, on Linux for root. Otherwise they say that they skip it. On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
 
