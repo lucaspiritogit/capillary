@@ -277,7 +277,8 @@ state() { docker inspect -f '{{.State.Status}}' $BOX; }
 left() { echo $(( ($(cat "$due") - $(awk '{printf "%d", $1 * 1000}' /proc/uptime)) / 60000 )); }
 hurry() { echo 1 >"$due.x"; mv "$due.x" "$due"; } # as if the time were over
 check "BuildKit has minutes left" "4" "$(left)"
-file 'RUN sleep 3; echo slow'; kit --no-cache "$d" >"$d/log" & sleep 1.5; hurry; sleep .5
+file "RUN sleep $((3*SLOW)); echo slow"; kit --no-cache "$d" >"$d/log" &
+for _ in $(seq $((100*SLOW))); do grep -q '^#.*\] RUN sleep' "$d/log" && break; sleep .1; done; hurry; sleep .5
 check "a long build goes on"  "running"  "$(state)"
 wait $!; check "and ends well" "1" "$(grep -c '^#[0-9]* [0-9.]* slow' "$d/log")"
 hurry; for _ in $(seq $((150*SLOW))); do [ "$(state)" == exited ] && break; sleep .1; done
