@@ -91,6 +91,7 @@ nav a:hover{color:var(--ink)}
 nav a[aria-current]{color:var(--ink);border-bottom-color:var(--accent-ink)}
 .count{min-width:22px;padding:0 6px;border-radius:var(--round);background:var(--tint);color:var(--dim);font-size:var(--t1);line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
 .count:empty{visibility:hidden}
+nav svg,#dn[data-s=warn]{color:var(--warn)}
 #conn{display:flex;align-items:center;gap:var(--s2);color:var(--dim);white-space:nowrap}
 #conn i,.badge i{width:8px;height:8px;border:2px solid;border-radius:50%;flex:none}
 #conn[data-s=on] i{color:var(--good);background:currentColor}
@@ -132,7 +133,7 @@ td .spark{height:26px;stroke-width:1.5}
 #tip{position:fixed;z-index:4;padding:var(--s1) var(--s2);transform:translate(-50%,-100%);pointer-events:none;white-space:nowrap;font-size:var(--t1);color:var(--dim);background:var(--card);border:1px solid var(--edge);border-radius:var(--r1);box-shadow:var(--e2)}
 #tip b{color:var(--ink);margin-right:6px}
 
-#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote,#nnote{margin-top:var(--s2)}
+#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote,#nnote,#dn{margin-top:var(--s2)}
 
 /* Search and filters */
 .tools{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s2) var(--s3);margin-bottom:var(--s3)}
@@ -150,10 +151,10 @@ th{height:38px;padding:0 var(--s4);text-align:left;font-size:var(--t1);font-weig
 td{height:52px;padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover,tr.open{background:var(--hover)}
-tbody tr{cursor:pointer}:is(#vt,#nt) tbody tr{cursor:default}
+tbody tr{cursor:pointer}:is(#vt,#nt,#dt) tbody tr{cursor:default}
 tr.open{box-shadow:inset 3px 0 var(--accent-ink)}
-:is(#ct,#vt,#nt) td{height:60px}
-:is(#ct,#vt,#nt) td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
+:is(#ct,#vt,#nt,#dt) td{height:60px}
+:is(#ct,#vt,#nt,#dt) td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
 .sort{gap:var(--s1);height:28px;margin:0 -7px;padding:0 6px;font-size:inherit;color:inherit;background:none;border-color:transparent}
 .sort:hover{color:var(--ink);background:var(--tint)}
 .sort svg{width:12px;height:12px;opacity:0}
@@ -332,18 +333,18 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   table,thead,tbody{display:block}
   colgroup{display:none}
   thead tr{display:flex;flex-wrap:wrap;gap:0 var(--s2);padding:var(--s1) var(--s4);border-bottom:1px solid var(--line)}
-  :is(#ct,#it,#vt,#nt) thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
-  :is(#ct,#it,#vt,#nt) thead th:not([data-sort]){display:none}
+  :is(#ct,#it,#vt,#nt,#dt) thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
+  :is(#ct,#it,#vt,#nt,#dt) thead th:not([data-sort]){display:none}
   .sort{height:32px;margin:0 0 0 -6px}
   tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2) var(--s4);padding:var(--s3) var(--s4);border-bottom:1px solid var(--line)}
   tbody tr:last-child{border-bottom:0}
-  :is(#ct,#it,#vt,#nt) tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
+  :is(#ct,#it,#vt,#nt,#dt) tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
   td[data-label]::before{content:attr(data-label);display:block;font-size:var(--t1);color:var(--dim)}
   tbody .name{grid-column:span 2}
   td[data-label=Tag] code{display:block;overflow:hidden;text-overflow:ellipsis}
   tbody .name a{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t3)}
   .num{text-align:left}
-  :is(#ct,#it,#vt,#nt) tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
+  :is(#ct,#it,#vt,#nt,#dt) tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
   .acts button{flex:none;min-width:40px;height:40px}
   tr.in{padding-left:30px;box-shadow:inset 14px 0 var(--bg)}
   tr.in.open{box-shadow:inset 14px 0 var(--bg),inset 17px 0 var(--accent-ink)}
@@ -352,6 +353,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   tbody td:empty{display:none!important}
   td[data-label=Path]{grid-column:span 2;white-space:normal!important;overflow-wrap:anywhere}
   .acts>span{margin-right:8px}
+  #dt thead{display:none}#dt .name small{white-space:normal}#dt tbody .acts{grid-column:1/-1;margin:0}
 }
 @container (min-width:560px) and (max-width:869px){tbody tr{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @container (max-width:780px){.tiles{grid-template-columns:1fr 1fr}}
@@ -395,7 +397,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   nav{justify-content:space-between;gap:var(--s2)}nav a{gap:var(--s1)}
 }
 @media (max-width:440px){nav .count{display:none}}
-@media (max-width:350px){nav{font-size:13px}.brand{font-size:0}}
+@media (max-width:350px){nav{font-size:12px}nav svg{display:none}.brand{font-size:0}}
 @media (prefers-reduced-motion:reduce){*{animation-duration:0s!important;transition:none!important}}
 </style>
 
@@ -430,6 +432,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <a href="#images">Images <span class="count" id="n-images"></span><i class="spin" id="n-pull" role="img" aria-label="Downloading" title="Downloading" hidden></i></a>
 <a href="#volumes">Volumes <span class="count" id="n-volumes"></span></a>
 <a href="#networks">Networks <span class="count" id="n-networks"></span></a>
+<a href="#disk">Disk<svg id="n-disk" role="img" aria-label="Little room left" hidden><use href="#alert"/></svg></a>
 </nav>
 <div id="conn"><i></i><span>Connecting…</span></div>
 <fieldset id="theme" class="seg"><legend class="sr">Theme</legend>
@@ -506,6 +509,15 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <div class="empty" hidden></div>
 <div class="empty" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button>Clear search</button></div></div>
 <p class="note" id="nnote">Containers on a network that you create reach each other by name. On <b>bridge</b> they only do by address.</p>
+</section>
+
+<section id="v-disk" aria-labelledby="hd" hidden>
+<div class="head"><h1 id="hd" tabindex="-1">Disk</h1><button id="dm">Measure again</button></div>
+<p class="error" id="de" role="alert"></p>
+<div class="card"><table id="dt" aria-labelledby="hd">
+<colgroup><col><col style="width:150px"><col style="width:150px"><col style="width:210px"></colgroup>
+<thead><tr><th>What<th>Size<th>Can be freed<th><span class="sr">Actions</span></thead><tbody></tbody></table></div>
+<p class="note" id="dn"></p>
 </section>
 
 <div class="card empty" id="off" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>Not connected</h2><p>Your containers and images appear here once this page reaches Capillary.</p></div>
@@ -587,11 +599,12 @@ function take_token(){
   const t=location.hash.slice(7);if(t)sessionStorage.setItem('token',token=t);
   history.replaceState(null,'','/');return true}
 // The views, with the heading and the table of each.
-const VIEWS={containers:['hc','ct'],images:['hi','it'],volumes:['hv','vt'],networks:['hw','nt']};
-let view='containers';
+const VIEWS={containers:['hc','ct'],images:['hi','it'],volumes:['hv','vt'],networks:['hw','nt'],disk:['hd','']};
+let view='containers',used=null;
 function route(){
   const[at,id,t]=location.hash.slice(1).split('/'),v=VIEWS[at]?at:'containers';let ref='';
   if(v!='containers'&&id&&!off)try{ref=decodeURIComponent(id)}catch{}
+  if(v!='disk'||off)used=null;else if(!used)measure();
   if(v!='images')for(const p of pulls.values())if(p.end=='good')forget(p);
   view=v;
   for(const n in VIEWS){
@@ -1088,15 +1101,18 @@ $('vf').onsubmit=async e=>{
   b.disabled=true;
   try{await call('POST','/volumes/create',{Name:n});i.value='';toast('good','Created volume '+n)}catch(x){toast('bad',x.message)}
   b.disabled=false;refresh()};
+// A list for ask() with a box for each thing. `on` says which are ticked at first, and `words` gives the name of one and what there is to say about it.
+function pick(all,on,words){
+  const boxes=all.map(x=>{const i=el('input');i.type='checkbox';i.checked=on(x);i.onchange=ask.draw;return i});
+  return{picked:()=>all.filter((_,k)=>boxes[k].checked),list:all.map((x,k)=>{const[name,more]=words(x);return el('label','check',boxes[k],el('span','',name+' ',el('small','',more.filter(Boolean).join(' · '))))})}}
 // Each one is named and removed by itself, so that what came in the meantime stays. Those with a name have to be picked,
 // because somebody wanted to keep them.
 $('vu').onclick=()=>{
   const l=volumes.filter(v=>!mounters(v).length).sort((a,b)=>nameless(b)-nameless(a)||names.compare(a.Name,b.Name));
   if(!l.length)return toast('warn','A container uses every volume.');
-  const boxes=l.map(v=>{const i=el('input');i.type='checkbox';i.checked=nameless(v);i.onchange=ask.draw;return i}),picked=()=>l.filter((_,k)=>boxes[k].checked);
+  const{list,picked}=pick(l,nameless,v=>[volume_name(v),[nameless(v)?'without a name':project(v)&&'project '+project(v),v.Created&&age(v.Created)]]);
   ask({title:'Remove unused volumes?',text:'No container uses these. All data in the ones you pick is lost for good.',
-    list:l.map((v,k)=>el('label','check',boxes[k],el('span','',volume_name(v)+' ',el('small','',[nameless(v)?'without a name':project(v)&&'project '+project(v),v.Created&&age(v.Created)].filter(Boolean).join(' · '))))),
-    go:()=>{const n=picked().length;return n?'Remove '+plural(n,'volume'):'Pick a volume'},ready:()=>picked().length,
+    list,go:()=>{const n=picked().length;return n?'Remove '+plural(n,'volume'):'Pick a volume'},ready:()=>picked().length,
     wait:true,async run(){let n=0;const p=picked();for(const v of p){await call('DELETE','/volumes/'+v.Name);n++}toast('good','Removed '+plural(n,'volume'))}})};
 const idle=()=>networks.filter(n=>!BUILTIN[n.Name]&&!joined(n).length);
 $('nu').onclick=()=>{
@@ -1126,7 +1142,7 @@ function ask(q){
   $('cg').onclick=async()=>{
     const b=$('cg');if(b.disabled||b.getAttribute('aria-disabled')=='true')return;b.disabled=true;$('cw').textContent='';
     try{const w=q.run(box.checked);if(q.wait)await w;$('cd').close()}catch(e){$('cw').textContent=e.message}
-    b.disabled=false;refresh()};
+    b.disabled=false;refresh();if(view=='disk')measure()};
   $('cd').showModal()}
 
 // Pruning takes the untagged images that no container uses.
@@ -1136,6 +1152,53 @@ $('cu').onclick=()=>{
   ask({title:'Clean up untagged images?',text:(n==1?'This image has':'These '+n+' images have')+' no name, and no container uses '+(n==1?'it':'them')+'. They are left over from builds without a tag.',
     list:l.map(i=>el('span','',el('code','',short(i)),' · '+size(i.Size)+(i.Created?' · '+age(i.Created):''))),note:'Builds that reuse their steps have to run those steps again.',go:'Remove',
     wait:true,async run(){const n=(await(await call('POST','/images/prune')).json()).ImagesDeleted.length;toast('good','Removed '+plural(n,'untagged image'))}})};
+
+// Room on the disk. Measuring reads the size of every file, so it happens when the view opens and after a clean-up, and never on a timer.
+// `used` holds one [size, what can go, things that can go] for each kind, computed as `docker system df` does.
+const sum=(l,f)=>l.reduce((n,x)=>n+f(x),0);
+function weigh(d){
+  // Those without an image are the steps of a build that is under way.
+  const old=d.Containers.filter(c=>!alive(c)&&c.ImageID),idle=d.Images.filter(i=>!i.Containers),free=d.Volumes.filter(v=>!v.UsageData.RefCount),built=(d.BuildCache||[]).filter(b=>!b.Shared),rest=built.filter(b=>!b.InUse);
+  // How many images share a layer is not known, only that several do. So this is what goes at least.
+  const used=new Map(d.Images.filter(i=>i.Containers>0).map(i=>[i.Id,i.Size])),least=Math.max(d.LayersSize-sum([...used.values()],n=>n),sum(idle,i=>i.SharedSize<0?0:i.Size-i.SharedSize));
+  return{images:[d.LayersSize,idle.length?least:0,idle],containers:[sum(d.Containers,c=>c.SizeRw||0),sum(old,c=>c.SizeRw||0),old],
+    volumes:[sum(d.Volumes,v=>Math.max(0,v.UsageData.Size)),sum(free,v=>Math.max(0,v.UsageData.Size)),free],cache:[sum(built,b=>b.Size),sum(rest,b=>b.Size),rest]}}
+async function measure(){
+  used||={};if(measure.busy){measure.more=true;return}
+  measure.busy=true;measure.more=false;$('de').textContent='';$('dt').setAttribute('aria-busy',true);paint_disk();
+  try{const u=weigh(await(await call('GET','/system/df')).json());if(used)used=u;tell('Measured')}catch(e){if(used)$('de').textContent='Could not measure: '+e.message}
+  measure.busy=false;$('dt').removeAttribute('aria-busy');paint_disk();if(measure.more&&view=='disk'&&!off)measure()}
+$('dm').onclick=()=>measure();
+// Removes things one by one. What a container uses by now stays, and so does what is already gone.
+async function remove_each(all,what,path){
+  let n=0,left=[];
+  for(const x of all)try{await call('DELETE',path(x));n++}catch(e){if(e.status==409)left.push(e.message);else if(e.status!=404)throw e}
+  toast(left.length?'warn':'good','Removed '+plural(n,what)+(left.length?'. Not removed: '+left.join('; '):''))}
+const KINDS=[
+  ['images','Images','Layers that several images share count once',l=>{
+    const{list,picked}=pick(l,()=>true,i=>[i.RepoTags?.join(', ')||'untagged image '+short(i),[size(i.Size),i.Created&&age(i.Created)]]);
+    ask({title:'Remove unused images?',text:'No container uses these. They have to be downloaded or built again when they are needed.',list,
+      go:()=>{const n=picked().length;return n?'Remove '+plural(n,'image'):'Pick an image'},ready:()=>picked().length,
+      wait:true,run:()=>remove_each(picked().flatMap(i=>i.RepoTags?.length?i.RepoTags:[i.Id]),'image',r=>'/images/'+r)})}],
+  ['containers','Containers','What they wrote outside of volumes',l=>{
+    const{list,picked}=pick(l,()=>true,c=>[name_of(c),[c.Status,size(c.SizeRw||0)]]);
+    ask({title:'Remove stopped containers?',text:'Their logs and all that they wrote outside of volumes are lost for good. Volumes stay.',list,
+      go:()=>{const n=picked().length;return n?'Remove '+plural(n,'container'):'Pick a container'},ready:()=>picked().length,
+      wait:true,run:()=>remove_each(picked(),'container',c=>'/containers/'+c.Id)})}],
+  ['volumes','Volumes','The data of containers, kept until you remove it',()=>$('vu').onclick()],
+  ['cache','Build cache','Steps that builds use again, and folders of RUN --mount=type=cache',l=>{
+    const caches=l.filter(b=>b.Type=='exec.cachemount'),n=l.length-caches.length;
+    ask({title:'Remove the build cache?',text:'The next builds have to run all of their steps again. Images stay.',list:[...(n?[plural(n,'saved step')+' · '+size(sum(l.filter(b=>!caches.includes(b)),b=>b.Size))]:[]),...caches.map(b=>(b.Description||b.ID)+' · '+size(b.Size))],go:'Remove the build cache',
+      wait:true,async run(){const r=await(await call('POST','/build/prune?all=1')).json();toast('good','Freed '+size(r.SpaceReclaimed)+' of build cache')}})}]];
+const disk_rows=KINDS.map(([kind,title,note,on])=>{
+  const tr=el('tr'),cell=cells(tr),nm=cell('name'),all=cell('','Size'),rest=cell('','Can be freed'),b=button('small',()=>on(used[kind][2]));nm.append(title,el('small','',note));cell('acts').append(b);
+  $('dt').tBodies[0].append(tr);
+  return()=>{const u=used?.[kind];put(all,u?size(u[0]):'…');put(rest,u?(kind=='images'&&u[1]?'About ':'')+size(u[1]):'…');face(b,'',kind=='cache'?'Clean up':'Remove unused',title.toLowerCase(),(kind=='cache'?'Clean up':'Remove unused')+(u&&kind!='cache'?' ('+u[2].length+')':''),!u?.[2].length||measure.busy)}});
+const low=()=>stats?.room>0&&stats.free<stats.room/10;
+function paint_disk(){
+  for(const f of disk_rows)f();if(!stats)return;
+  $('n-disk').toggleAttribute('hidden',!low());$('dn').dataset.s=low()?'warn':'';
+  put($('dn'),size(stats.free)+' of '+size(stats.room)+' are free where Capillary keeps its data.'+(low()?' That is less than a tenth: downloads, builds and databases fail when nothing is left.':''))}
 
 let containers,images,volumes,networks,stats,off=false;
 function paint(){
@@ -1164,7 +1227,7 @@ function paint(){
     sync(id,list,l.key,row)}
   arrive();
   for(const[b,n]of[['vu',volumes.filter(v=>!mounters(v).length).length],['nu',idle().length]]){put($(b),'Remove unused ('+n+')');$(b).setAttribute('aria-disabled',!n)}
-  if($('rd').open)audit()}
+  paint_disk();if($('rd').open)audit()}
 function state(s,text,problem){
   $('conn').dataset.s=s;put($('conn').lastChild,text);$('conn').title=text;
   const p=$('banner').querySelector('p');if(p.textContent!=(problem||''))p.textContent=problem||'';
@@ -1186,9 +1249,9 @@ async function refresh(){
     const tags=is.map(i=>i.RepoTags[0]).filter(Boolean).sort();
     containers=cs;stats=st;sample();
     images=is;volumes=vs.Volumes;networks=ns;for(const x of[...volumes,...networks])x.Created=Date.parse(x.CreatedAt??x.Created)/1e3||0;
-    for(const n in VIEWS)put($('n-'+n),lists[VIEWS[n][1]].all().length+'');fill_form();
+    for(const n in VIEWS)if(VIEWS[n][1])put($('n-'+n),lists[VIEWS[n][1]].all().length+'');fill_form();
     if($('known').dataset.k!=tags.join()){$('known').dataset.k=tags.join();$('known').replaceChildren(...tags.map(t=>new Option(t)))}
-    if($('conn').dataset.s=='retry')tell('Connected again');paint();state('on','Connected')
+    if($('conn').dataset.s=='retry')tell('Connected again');paint();state('on','Connected');if(low()&&!low.said){low.said=true;toast('warn','Only '+size(stats.free)+' of disk space are left. The Disk view shows what can go.')}
   }catch(e){
     cut=true;
     // Only a new link can fix a wrong token, so there is no point in asking again.
@@ -1221,8 +1284,8 @@ addEventListener('keydown',e=>{
   if(e.ctrlKey||e.altKey||e.metaKey||e.repeat||e.isComposing||e.defaultPrevented||!$('ko').checked||document.querySelector('dialog[open]')
     ||e.target.closest?.('select,textarea,input:not([type=checkbox],[type=radio])'))return;
   const search=()=>{
-    const f=shown&&tab=='logs'?$('lq'):$(lists[VIEWS[view][1]].q);
-    if(f.checkVisibility()&&!f.closest('[inert]')){f.focus();f.select()}};
+    const f=shown&&tab=='logs'?$('lq'):$(lists[VIEWS[view][1]]?.q);
+    if(f?.checkVisibility()&&!f.closest('[inert]')){f.focus();f.select()}};
   const on={'/':search,n:()=>open_run(),'?':()=>$('kd').showModal()}[e.key];
   if(on){e.preventDefault();on()}});
 

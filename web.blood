@@ -49,13 +49,21 @@ pub fn token() -> str needs { C, std.sys.Fs } fails { Fault } {
     t
 }
 
-/// Memory and CPU time of every running container, and memory of the engine itself.
+/// Bytes that are free where the engine keeps its data, and bytes in all. As in `df`, without what only root may use.
+fn disk_room() -> (u64, u64) needs { C } {
+    let f = [0u64; 16]
+    if (try C.statfs(z(ROOT), mut f)).is_err() { return (0, 0) }
+    (f[4] * f[1], (f[2] - f[3] + f[4]) * f[1])
+}
+
+/// Memory and CPU time of every running container, memory of the engine itself, and room on the disk.
 pub fn stats(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
     let out: Vec<str> = []
     // CPU time is in hundredths of a second.
     for s in all_specs() { if pid_of(s.id) > 0 { let u = use_of(s.id); out.push("${q(s.id)}:{\"mem\":${u.mem},\"cpu\":${u.cpu / 10000}}") } }
     let up = (slurp("/proc/uptime") ?? "0").split(" ")[0].replace(".", "")
-    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine_memory()},\"domains\":${domain_port()},\"list\":{${std.text.join(out, ",")}}}")?
+    let (free, room) = disk_room()
+    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine_memory()},\"domains\":${domain_port()},\"free\":${free},\"room\":${room},\"list\":{${std.text.join(out, ",")}}}")?
 }
 
 /// The memory of the engine itself.

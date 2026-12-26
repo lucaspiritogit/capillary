@@ -75,6 +75,7 @@ pub shareable extern service C {
     fn prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
     fn prctl_text(op: i32, ...@ptr text: [u8]) -> i32 fails { std.os.Errno } = "prctl"
     fn capset(head: CapHead, data: CapData) -> i32 fails { std.os.Errno } = "capset"
+    fn statfs(@ptr path: [u8], @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "statfs"
     fn winsize(fd: i32, op: u64, ...size: WinSz) -> i32 fails { std.os.Errno } = "ioctl"
     fn ioctl_word(fd: i32, op: u64, ...arg: Word) -> i32 fails { std.os.Errno } = "ioctl"
     fn ioctl(fd: i32, op: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl"

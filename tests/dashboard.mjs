@@ -98,6 +98,38 @@ check('named volumes have to be picked', 'true Pick a volume', await run("[...$(
 await run("for(const l of $('cl').querySelectorAll('label'))l.firstChild.checked=/^capd-left /.test(l.textContent);ask.draw();$('cg').click()"); await until("!row('vt','capd-left')")
 check('only those go', 'capd-data capd-kept', docker('volume', 'ls', '-qf', 'name=^capd-').split('\n').sort().join(' '))
 
+// ---- Disk
+const docker_df = () => Object.fromEntries(docker('system', 'df', '--format', '{{.Type}}|{{.Size}}|{{.Reclaimable}}').split('\n').map(l => {
+  const [kind, ...n] = l.split('|'); return [kind, n.map(t => { const [, v, u] = /^([\d.]+)(\w+)/.exec(t); return v * {B: 1, kB: 1e3, MB: 1e6, GB: 1e9}[u] })] }))
+const near = (a, b) => Math.abs(a - b) <= Math.max(a, b) / 100
+const asked_df = () => run("performance.getEntriesByType('resource').filter(e=>e.name.endsWith('/system/df')).length")
+const only = names => run(`for(const l of $('cl').querySelectorAll('label'))l.firstChild.checked=${JSON.stringify(names)}.some(n=>l.textContent.startsWith(n+' '));ask.draw()`)
+const clean_up = label => run(`press($('dt'),'${label}')`)
+docker('run', '--name', 'capd-gone', IMG, 'dd', 'if=/dev/zero', 'of=/big', 'bs=1M', 'count=3'); docker('create', '--name', 'capd-wake', '--init', IMG, 'sleep', '1000')
+execFileSync('docker', ['build', '-qt', 'capd-image', '-'], {input: `FROM ${IMG} AS a\nRUN head -c 2000000 /dev/urandom >/a\nFROM ${IMG}\nRUN head -c 1000000 /dev/urandom >/b\n`, timeout: 120000, stdio: ['pipe', 'ignore', 'pipe']})
+await until("containers.some(c=>name_of(c)=='capd-wake')&&containers.some(c=>name_of(c)=='capd-gone')")
+await go('disk'); await until("used?.cache&&!measure.busy")
+const seen = await run("Object.fromEntries(Object.entries(used).map(([k,v])=>[k,v.slice(0,2)]))"), df = docker_df()
+const sizes = {images: 'Images', containers: 'Containers', volumes: 'Local Volumes', cache: 'Build Cache'}
+check('sizes as in docker system df', [], Object.entries(sizes).filter(([k, d]) => !near(seen[k][0], df[d][0])).map(([k, d]) => [k, seen[k], df[d]]))
+check('and what can go', [], Object.entries(sizes).filter(([k, d]) => k == 'images' ? seen[k][1] < df[d][1] * .99 || seen[k][1] > seen[k][0] : !near(seen[k][1], df[d][1])).map(([k, d]) => [k, seen[k], df[d]]))
+check('free space', true, await run("stats.room>0&&stats.free<=stats.room&&$('dn').textContent.startsWith(size(stats.free)+' of '+size(stats.room))"))
+await nap(4500); check('measured once, not with every refresh', 1, await asked_df())
+check('a warning when little is left', 'true false', await run("(()=>{const s=stats;stats={...s,free:9,room:100};paint();const a=$('n-disk').checkVisibility();stats={...s,free:11,room:100};paint();const b=$('n-disk').checkVisibility();stats=s;paint();return a+' '+b})()"))
+const had = () => [docker('ps', '-aqf', 'name=^capd-(gone|wake)$').split('\n').filter(Boolean).length, docker('images', '-q', 'capd-image') ? 1 : 0, docker('volume', 'ls', '-qf', 'name=^capd-').split('\n').length].join(' ')
+await clean_up('Remove unused volumes'); check('no named volume is picked', 'true Pick a volume', await run("$('cd').open+' '+([...$('cl').querySelectorAll('label')].some(l=>/^capd-/.test(l.textContent)&&l.firstChild.checked)?'one is':$('cg').textContent)")); await key('Escape')
+await clean_up('Remove unused containers')
+check('it names the stopped containers', true, await run("(t=>/capd-gone .*Exited \\(0\\).*3\\.\\d MB/.test(t)&&/capd-wake/.test(t)&&!/capd-one/.test(t))($('cl').textContent)"))
+await only(['capd-gone', 'capd-wake']); docker('start', 'capd-wake'); await run("$('cg').click()"); await until("!$('cd').open&&said('Removed 1 container')")
+check('who runs by now stays, and so do images and volumes', 'running 1 1 2', is('{{.State.Status}}', 'capd-wake') + ' ' + had())
+await until('!measure.busy'); check('measured again after a clean-up', true, await asked_df() > 1 && await run("!used.containers[2].some(c=>name_of(c)=='capd-gone')"))
+await clean_up('Remove unused images'); await only(['capd-image:latest']); await run("$('cg').click()"); await until("!$('cd').open&&said('Removed 1 image')")
+check('only the image goes', '1 0 2', had()); docker('image', 'inspect', IMG)
+await until('!measure.busy&&used.cache?.[2].length'); await clean_up('Clean up build cache'); check('it says how many steps', true, await run("/saved step/.test($('cl').textContent)"))
+await run("$('cg').click()"); await until("!$('cd').open&&said('of build cache')"); await until('!measure.busy')
+check('only the build cache goes', '1 0 2 0', had() + ' ' + docker_df()['Build Cache'][0])
+docker('rm', '-f', 'capd-wake')
+
 // ---- Networks
 await go('networks')
 await run("$('nc').click();fill('nn','capd-net');fill('ns','10.99.7.0/24');$('no').checked=true;$('nf').requestSubmit()"); await until("row('nt','capd-net')")
@@ -184,7 +216,7 @@ check('no errors in the console', [], b.errors.filter(e => !/(401|404|409) \(/.t
 if (SHOTS) mkdirSync(SHOTS, {recursive: true})
 await run("document.querySelectorAll('.toast .icon').forEach(b=>b.click())")
 const one = await id('capd-one'), shop = await id(`${P}-web-1`)
-const views = {containers: '', images: '', volumes: '', networks: '', ['containers/' + shop]: 'details', ['containers/' + one + '/logs']: 'log', form: 'form'}
+const views = {containers: '', images: '', volumes: '', networks: '', disk: '', ['containers/' + shop]: 'details', ['containers/' + one + '/logs']: 'log', form: 'form'}
 const wide = [], mute = new Set
 for (const [w, h, mobile] of [[1280, 1000], [900, 800], [830, 800], [390, 844, true], [320, 640, true]]) {
   await b.size(w, h, SHOTS && w > 320 ? 1.5 : 1, mobile)

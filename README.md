@@ -397,6 +397,7 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 - **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve, and so does its [name](#names-in-the-browser) with `--domains`. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
 - **Images:** pull with progress for each layer, see which containers use an image, and clean up untagged ones.
 - **Volumes and networks:** see which containers use them, create, remove, and clean up unused ones. Before a volume goes, the page says that its data is lost. When it cleans up, it only takes volumes with a name if you pick them.
+- **Disk:** how much room images, containers, volumes and the build cache take, as `docker system df` counts it, and what can go. Each kind has a button of its own, which first lists what it would remove. The page also warns when less than a tenth of the disk is free.
 - **Run a container:** a form for networks, TCP and UDP ports, variables, volumes, limits and the restart policy. It also shows the same run as a `capillary` command to copy.
 - **Private images:** sign in to a registry from the form or after a failed pull. The page keeps the password in memory until you close or reload it. It is not saved, and not part of the command that the form shows.
 
