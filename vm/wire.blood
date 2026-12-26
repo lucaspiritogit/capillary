@@ -202,6 +202,8 @@ fn Conn.hear(mut c: Conn, mut w: Wire, at: u64, end: u64) needs { C } {
     let data = at + (b[at + 12] / 16).to_u64() * 4
     if data < at + 20 || data > end { return }
     if flags & RST != 0 {
+        // It may still be about another connection, which had the same port in the guest before.
+        if !c.open && (flags & ACK == 0 || std.bytes.load_u32_be(b, at + 8) != c.next) { return }
         if !c.ended { c.over = true; return }
         // The guest had finished, so the client still gets everything that has arrived. Only nothing goes to the guest any more.
         c.out.drop(c.out.len())

@@ -71,6 +71,10 @@ done
     off "could not set up eth1"
 # Otherwise a packet that comes in another order than it was sent counts as unknown, and the kernel ends its connection.
 echo 1 >/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal
+# It remembers each connection for a while after its end, and only then its port can be used again. There are 64,000 of them for each
+# published port, which can come around in 3 seconds.
+echo 262144 >/proc/sys/net/netfilter/nf_conntrack_max
+for s in time_wait close; do echo 2 >/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_$s; done
 iptables -t nat -A PREROUTING -i eth1 -d 240.0.2.2 -j ACCEPT || off "could not lead eth1 to the engine"
 ip link set eth0 up
 udhcpc -b -S -p /run/udhcpc.pid -i eth0 >/dev/null
