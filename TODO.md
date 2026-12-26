@@ -3,7 +3,7 @@
 What Capillary still needs for daily use, for less processor time and memory, and to do what Docker and OrbStack do. From a review of the code on 26 December 2026, most valuable first. A ticked item is done and has a check in `tests/`.
 
 - [ ] **1. Dashboard Stop and Restart must respect the container's own grace period**
-- [ ] **2. No hang when the inotify limit is used up**
+- [x] **2. No hang when the inotify limit is used up**
 - [ ] **3. Do not leak host ports when a container is killed while it starts**
 - [ ] **4. Restart the container DNS server when it dies**
 - [ ] **5. Stop, kill, rm -f and exit codes must work on a full disk**

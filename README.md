@@ -273,6 +273,7 @@ capillary run -d --log-opt max-size=10m --log-opt max-file=3 nginx:alpine
 - **Drivers:** `json-file`, `local` and `none`. The first two store the same thing here, in a format of Capillary's own, which `docker logs` reads. `none` shows output to whoever is attached and never writes it to disk. Other drivers and options are refused by name.
 - **Nothing is lost for `docker run` and `attach`.** If such a client reads slowly, its container waits, as in Docker. `docker logs -f` does not hold up a container. It skips ahead if it falls behind by more than the limit.
 - **On a full disk,** containers go on, and what they print is not kept.
+- **Limits for watching files:** the engine raises `fs.inotify.max_user_instances` to 1024 and `fs.inotify.max_user_watches` to 524288 if they are lower. Programs in containers that wait for edits count towards them. If they are used up all the same, `run`, `wait`, `stop`, `logs -f` and `events` still work, but look for news ten times a second.
 
 Logs from an older version of Capillary, which had no times, are converted when the engine starts. Their lines get the time of the last one. If one is larger than 100 MB, the newest part stays.
 

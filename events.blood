@@ -133,8 +133,8 @@ pub fn events(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json
     }
     let _ = C.close(lock)
     begin_chunks(conn, "application/json")?
-    let ino = C.inotify_init(O_CLOEXEC)?
-    let _ = C.inotify_add(ino, z(path), 2)?
+    let ino = C.inotify_init(O_CLOEXEC) ?? -1
+    let watched = watch_path(ino, path, 2)
     let buf: [u8; 65536] = [0; 65536]
     loop {
         loop {
@@ -161,13 +161,13 @@ pub fn events(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json
         if next {
             let _ = C.close(fd)
             fd = C.open(z(path), O_RDONLY | O_CREAT | O_CLOEXEC, 384)?
-            let _ = C.inotify_add(ino, z(path), 2)?
+            watched = watch_path(ino, path, 2)
             continue
         }
         let left: i64 = if until < 0 { -1 } else { std.num.min<i64>((until - now_ns()) / 1000000 + 1, 2147483647) }
         if until >= 0 && until <= now_ns() { break }
         let set = PollSet { a: pollfd(ino), b: pollfd(conn), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
+        let _ = (try C.poll(mut set, 2, sleep_for(watched, left))).ok()
         if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
         if set.b.revents != 0 && (C.read(conn, mut buf) ?? 0) <= 0 { break }
     }

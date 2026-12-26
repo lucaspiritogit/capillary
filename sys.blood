@@ -213,6 +213,13 @@ pub fn sync_disk(path: str) needs { C } fails { Fault } {
     let _ = C.close(fd)
 }
 
+/// Has `ino` report changes in `path`. False if it cannot, for example because programs that watch files have used up all the kernel gives.
+pub fn watch_path(ino: i32, path: str, what: u32) -> bool needs { C } { (try C.inotify_add(ino, z(path), what)).is_ok() }
+
+/// How long to sleep until something is reported, at most `ms` milliseconds, where a negative time is forever. What is not `watched`
+/// has to be looked at again and again.
+pub fn sleep_for(watched: bool, ms: i64) -> i32 { if watched || (ms >= 0 && ms < 100) { ms.to_i32() } else { 100 } }
+
 /// Milliseconds on a clock that nobody can set.
 pub fn now_ms() -> i64 needs { C } {
     let t = Moment { s: 0, ns: 0 }

@@ -32,6 +32,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let files = Rlimit { soft: 1024, hard: 1024 }
     let _ = (try C.getrlimit(7, mut files)).ok()
     let _ = (try C.setrlimit(7, Rlimit { soft: files.hard, hard: files.hard })).ok()
+    allow_watchers()
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
     for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info", "due", "networks", "recipes", "configs", "caches", "holds"] { mkdirs("${ROOT}/${d}") }
@@ -146,6 +147,16 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     }
     drop_nets()
     let _ = (try C.unlink(z(SOCK))).ok()
+}
+
+/// The engine waits for changes of files, and so do many programs in containers, all as the same user for the kernel. The usual limits
+/// are used up by a few projects that build again after each edit. Without this, the engine works too, but looks ten times a second.
+fn allow_watchers() needs { C } {
+    let want: Vec<(str, i64)> = [("max_user_instances", 1024), ("max_user_watches", 524288)]
+    for l in want {
+        let path = "/proc/sys/fs/inotify/${l.0}"
+        if (std.num.parse_i64((slurp(path) ?? "").trim()) ?? l.1) < l.1 { let _ = (try put(path, "${l.1}")).ok() }
+    }
 }
 
 /// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.
