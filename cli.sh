@@ -17,15 +17,16 @@ if [ -z "$DOCKER_BUILDKIT" ] && [ "$1" = buildx ]; then kit=1; elif [ -z "$DOCKE
     skip=$words file='' from='' before=''
     for a; do
         if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); continue; fi
-        # What belongs to the option in front.
+        # What belongs to the option in front, or the folder behind `--`.
         case $before in
+            --) from=$a; continue ;;
             -f | --file) file=$a ;;
             --cache-from) case $a in type=*) kit=1 ;; esac ;;
             --provenance | --sbom) [ "$a" = false ] || kit=1 ;;
         esac
         if [ -n "$before" ]; then before=''; continue; fi
         case $a in
-            --) break ;;
+            --) before=-- ;;
             --file=*) file=${a#*=} ;;
             --provenance=false | --sbom=false | --progress=*) ;;
             --provenance=* | --sbom=* | --cache-from=type=* | -o* | --load* | --push* | --check*) kit=1 ;;
@@ -40,7 +41,7 @@ if [ -z "$DOCKER_BUILDKIT" ] && [ "$1" = buildx ]; then kit=1; elif [ -z "$DOCKE
             *) from=$a ;;
         esac
     done
-    file=${file:-$from/Dockerfile}
+    file=${file:-${from:+$from/Dockerfile}}
     [ -f "$file.dockerignore" ] && kit=1
     [ -f "$file" ] && awk '/^[ \t]*#[ \t]*[A-Za-z0-9]+[ \t]*=/ { if (tolower($0) ~ /^[ \t]*#[ \t]*syntax/) exit other = ($0 !~ /docker\/dockerfile/); next } { exit } END { exit !other }' "$file" 2>/dev/null && kit=1
 fi
@@ -59,6 +60,8 @@ if [ "$kit" = 0 ] && [ $words -gt 0 ]; then
         [ "$before" = -- ] || before=''
         set -- "$@" "$a"
     done
+    # One without a value is a mistake, which Docker explains.
+    case $before in --?*) set -- "$@" "${before% }" ;; esac
     [ -z "$left" ] || echo "capillary: left out$left, which only BuildKit has" >&2
 fi
 [ "$kit" = 0 ] && exec $sudo env DOCKER_BUILDKIT=0 docker -H "unix://$sock" "$@"

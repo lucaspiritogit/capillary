@@ -107,6 +107,9 @@ mkdir "$d/left"; echo x >"$d/left/secret.env"; echo secret.env >"$d/left/app.df.
 check "refused: app.df.dockerignore" "1" "$(DOCKER_BUILDKIT=0 own -f "$d/left/app.df" "$d/left" | grep -c 'capillary does not support app.df.dockerignore .*DOCKER_BUILDKIT=1')"
 file 'RUN echo loud >/f'
 check "options without a meaning here" "2 loud" "$(own --progress=plain --provenance=false --sbom false -t cap-build-again "$d" | grep -c '^capillary: left out --progress=plain --provenance=false --sbom false,\|^Successfully built') $(run cap-build-again cat /f; docker rmi cap-build-again >/dev/null)"
+check "an option without its value" "1" "$(own "$d" --progress | grep -ci 'flag.*progress')"
+file 'RUN echo dashes'; check "a folder behind --" "1" "$(own --no-cache -- "$d" | grep -c '^dashes')"
+printf '# syntax=example.com/other\nFROM %s\n' "$IMG" >"$d/Dockerfile"; check "another syntax behind --" "BuildKit" "$(mkdir "$d/bin"; printf '#!/bin/sh\n[ "$1" = buildx ] || [ "$DOCKER_BUILDKIT" = 0 ] || echo BuildKit\n' >"$d/bin/docker"; chmod +x "$d/bin/docker"; sed "s#^PATH=#PATH=$d/bin:#" "$CAP" >"$d/cli"; sh "$d/cli" build -- "$d")"
 # Lines that wait in an image for the builds from it
 file 'WORKDIR /w\nONBUILD COPY f .\nONBUILD RUN echo "$0" >/shell\nSHELL ["/bin/ash", "-c"]\nENTRYPOINT ["cat"]'; own -t cap-build-base "$d" >/dev/null
 check "ONBUILD waits in the image" '["COPY f .","RUN echo \"$0\" \u003e/shell"] ["/bin/ash","-c"]' "$(docker image inspect -f '{{json .Config.OnBuild}} {{json .Config.Shell}}' cap-build-base | sed 's/>/\\u003e/')"
