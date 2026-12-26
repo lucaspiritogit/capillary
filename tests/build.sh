@@ -35,7 +35,7 @@ LIST='cd / && find . -xdev \( -path ./proc -o -path ./sys -o -path ./dev -o -pat
   grep -v "^./\(bin\|sbin\|usr/\(bin\|sbin\|lib\|share\)\|lib\|media\|srv\|home\|opt\|mnt\)/" | sort | while read -r f; do
   if [ -L "$f" ]; then stat -c "%N %u:%g" "$f"; elif [ -f "$f" ]; then echo "$(stat -c "%n %A %u:%g" "$f") $(md5sum <"$f" | cut -c1-8)"; else stat -c "%n %A %u:%g" "$f"; fi; done'
 
-plain() { # what the own builder refuses, and that nothing of BuildKit appears without a build that needs it
+plain() { # what the own builder refuses, what it keeps, and that nothing of BuildKit appears without a build that needs it
 local before; before=$(traces)
 echo x >"$d/f"; tar -cJf "$d/x.tar.xz" -C "$d" f; ln -s /etc "$d/out"; ln -s /etc/passwd "$d/pw"
 no() { file "$2"; check "refused: $1" "1 1" "$(own "${@:3}" "$d" | awk '/capillary does not support/ {a++} /DOCKER_BUILDKIT=1 in front/ {b++} END {print a+0, b+0}')"; }
@@ -56,6 +56,20 @@ file 'ADD https://127.0.0.1/x /x'; check "a failed download ends the build" "0" 
 file 'RUN --mount=type=bind,target=/ctx cat /ctx/pw /ctx/out/hostname | md5sum\nRUN --mount=type=bind,source=out,target=/o ls /o\nRUN echo reached'
 check "links in a mount cannot reach this computer" "0 0" "$(o=$(own --no-cache "$d"); echo "$o" | grep -c '^reached') $(echo "$o" | grep -c "$(cat /etc/passwd /etc/hostname | md5sum | cut -c1-32)")"
 file 'RUN --mount=type=bind,source=pw,target=/o cat /o\nRUN echo reached'; check "nor as the source of one" "0" "$(own --no-cache "$d" | grep -c '^reached\|^root:')"
+# What --no-cache made counts from then on, also below a step that changed.
+again() { file "RUN echo \$RANDOM\$RANDOM$$ >/n\nRUN cat /n /n >/m\nRUN echo $1"; own ${2:+"$2"} --label capbuild=again -t cap-build-again "$d" >/dev/null; run cap-build-again cat /m | xargs; }
+notes() { find $ROOT/layers -maxdepth 1 -name '*.now' | wc -l; }
+local one two three notes; notes=$(notes); one=$(again x); docker tag cap-build-again cap-build-again:old; two=$(again x --no-cache)
+check "--no-cache makes new layers"  "yes"       "$([ -n "$one" ] && [ "$one" != "$two" ] && echo yes)"
+check "and later builds use them"    "$two $two" "$(again x) $(again y)"
+docker rmi cap-build-again >/dev/null; three=$(again x)
+check "but never an older one"       "yes"       "$([ -n "$three" ] && [ "$three" != "$one" ] && echo yes)"
+docker rmi cap-build-again cap-build-again:old >/dev/null; docker image prune -f --filter label=capbuild=again >/dev/null; "$CAP" builder prune -af >/dev/null 2>&1
+check "nothing of that stays"        "yes"       "$([ "$(notes)" -le "$notes" ] && echo yes)"
+printf '\xef\xbb\xbf# a comment\nFROM %s\nRUN echo marked >/f\n' "$IMG" >"$d/Dockerfile"
+check "a file with a byte order mark" "marked" "$(own -t cap-build-again "$d" >/dev/null; run cap-build-again cat /f; docker rmi cap-build-again >/dev/null)"
+file 'ARG X\nENV Y=${X:?we need it}'; check "a variable that must be there" "1" "$(own "$d" | grep -c 'X: we need it')"
+file 'ENV Y=${PATH%%:*}'; check "refused: cutting a variable" "1" "$(own "$d" | grep -c 'this form of a variable: ${PATH%:\*}, in its own builder.*DOCKER_BUILDKIT=1')"
 mkdir "$d/two"; echo there >"$d/two/f"; printf "FROM $IMG\nCOPY f /f\n" >"$d/apart.df"
 check "Dockerfile outside of the context" "there" "$(own -q -t cap-build-apart -f "$d/apart.df" "$d/two" >/dev/null; run cap-build-apart cat /f)"
 # Caches of the own builder
@@ -64,7 +78,7 @@ one() { own --no-cache "$d" | grep -xE '[0-9]+'; }
 check "a cache stays"         "1 2"      "$(one) $(one)"
 check "unused step is reused" "1"        "$(own "$d" >/dev/null; own "$d" | grep -c 'Using cache')"
 check "caches in system df"   "1"        "$(docker system df -v 2>/dev/null | grep -c 'exec.cachemount' | awk '{print ($1 > 0)}')"
-"$CAP" builder prune -af --filter until=1h >/dev/null 2>&1; check "prune by age keeps it" "4" "$(one)"
+"$CAP" builder prune -af --filter until=1h >/dev/null 2>&1; check "prune by age keeps it" "3" "$(one)"
 "$CAP" builder prune -af >/dev/null 2>&1; check "prune removes it" "1" "$(one)"
 file 'RUN --mount=type=cache,target=/c,sharing=locked if mkdir /c/lock; then sleep .4; rmdir /c/lock; else echo clash; fi'
 check "locked caches take turns" "0" "$( (own --no-cache "$d" & own --no-cache "$d" & own --no-cache "$d" & wait) | grep -c '^clash')"
@@ -79,9 +93,9 @@ one() { local c=$1 w=$2
   "$w" -t "cap-build-$c-$w" -f "$d/$c.$w" "$d/ctx" >"$d/$c.$w.log" || { tail -5 "$d/$c.$w.log" >"$d/$c.$w.txt"; return; }
   run "cap-build-$c-$w" sh -c "$LIST" >"$d/$c.$w.txt" 2>&1; docker rmi "cap-build-$c-$w" >/dev/null; }
 mkdir "$d/ctx"; (cd "$d/ctx" && context)
-for c in heredoc copy add mounts stage; do one $c own & done; wait
-for c in heredoc copy add mounts stage; do one $c kit & done; wait
-for c in heredoc copy add mounts stage; do check "same result as BuildKit: $c" "yes" "$([ "$(wc -l <"$d/$c.own.txt")" -gt 50 ] && diff "$d/$c.kit.txt" "$d/$c.own.txt" >"$d/diff" && echo yes || head -12 "$d/diff" "$d/$c.own.txt")"; done
+for c in heredoc copy add mounts stage vars; do one $c own & done; wait
+for c in heredoc copy add mounts stage vars; do one $c kit & done; wait
+for c in heredoc copy add mounts stage vars; do check "same result as BuildKit: $c" "yes" "$([ "$(wc -l <"$d/$c.own.txt")" -gt 50 ] && diff "$d/$c.kit.txt" "$d/$c.own.txt" >"$d/diff" && echo yes || head -12 "$d/diff" "$d/$c.own.txt")"; done
 }
 
 kit_() { # what a project of today needs, through buildx and Compose

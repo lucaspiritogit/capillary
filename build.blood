@@ -2,7 +2,7 @@
 /// after everything that went into it, so an unchanged step is simply found on disk again.
 namespace capillary
 
-struct Stage { name: str, img: Image, key: str, past: Vec<Past> }
+struct Stage { name: str, img: Image, key: str, past: Vec<Past>, args: Vec<(str, str)>, shell: Vec<str> }
 
 /// One finished line of a Dockerfile, and the texts that follow it.
 struct Line { op: str, rest: str, text: str, docs: Vec<Doc> = [] }
@@ -164,8 +164,13 @@ fn blank() -> Image {
     Image { name: "", id: "", digest: "", layers: [], size: 0, created: "", env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], entrypoint: [], cmd: [], cwd: "", user: "", labels: "{}", ports: [], volumes: [] }
 }
 
+/// The byte order mark, which is the character U+FEFF.
+const BOM: str = "\u{feff}"
+
 /// Joins continued lines, drops comments, and takes the texts behind `<<EOF` out.
-fn parse_file(text: str) -> Vec<Line> fails { Fault } {
+fn parse_file(whole: str) -> Vec<Line> fails { Fault } {
+    // Some editors put a mark in front of the text.
+    let text = if whole.starts_with(BOM) { sub(whole, BOM.len(), whole.len()) } else { whole.clone() }
     check_head(text)?
     let out: Vec<Line> = []
     let cur = ""
@@ -277,7 +282,7 @@ fn value(b: Build, name: str) -> Option<str> {
 
 fn is_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95 }
 
-/// Splits text into words, honouring quotes, and fills in `$NAME`, `${NAME}`, `:-` and `:+`.
+/// Splits text into words, honouring quotes, and fills in `$NAME`, `${NAME}`, and the forms with `-`, `+` and `?`.
 fn words(b: Build, s: str, split: bool) -> Vec<str> fails { Fault } { filled(b, s, split, true)? }
 
 /// The same. Quotes only count as such if they are `quotes`, and not in a heredoc.
@@ -308,14 +313,10 @@ fn filled(b: Build, s: str, split: bool, quotes: bool) -> Vec<str> fails { Fault
             let got = value(b, sub(s, from, to))
             i = to - 1
             if braces {
-                let end = std.bytes.find_byte(d, to, d.len(), 125)
+                let end = closing(d, to, quotes)
                 if end == d.len() { fail fault(400, "missing } in: ${s}") }
-                if end > to {
-                    if end < to + 2 || d[to] != 58 || (d[to + 1] != 45 && d[to + 1] != 43) { fail refer("this form of a variable: ${sub(s, from - 2, end + 1)},") }
-                    let alt = sub(s, to + 2, end)
-                    let set = !(got.clone() ?? "").is_empty()
-                    if d[to + 1] == 45 { if !set { got = .Some(alt) } } else { got = if set { .Some(alt) } else { .None } }
-                }
+                if to == from { fail fault(400, "bad substitution in: ${s}") }
+                got = instead(b, sub(s, from, to), got, sub(s, to, end), quotes)?
                 i = end
             }
             let v = got ?? ""
@@ -329,6 +330,36 @@ fn filled(b: Build, s: str, split: bool, quotes: bool) -> Vec<str> fails { Fault
     if quote != 0 { fail fault(400, "missing quote in: ${s}") }
     if any || cur.len() > 0 { out.push(cur.to_str() ?? "") }
     out
+}
+
+/// Where the brace of a variable ends. What stands in it can have quotes and variables of its own.
+fn closing(d: [u8], from: u64, quotes: bool) -> u64 {
+    let deep: u64 = 0
+    let quote: u8 = 0
+    let i = from
+    while i < d.len() {
+        let c = d[i]
+        if c == 92 && quote != 39 { i = i + 1 } else if quote == 39 { if c == 39 { quote = 0 }
+        } else if quotes && (c == 34 || (c == 39 && quote == 0)) { quote = if quote == c { 0 } else { c }
+        } else if c == 36 && i + 1 < d.len() && d[i + 1] == 123 { deep = deep + 1; i = i + 1
+        } else if c == 125 { if deep == 0 { return i }; deep = deep - 1 }
+        i = i + 1
+    }
+    d.len()
+}
+
+/// The value of `${NAME...}`, where `rest` is what follows the name. As in a shell, an empty value only counts as none after a colon.
+fn instead(b: Build, name: str, got: Option<str>, rest: str, quotes: bool) -> Option<str> fails { Fault } {
+    if rest.is_empty() { return got.clone() }
+    let at: u64 = if rest.starts_with(":") { 1 } else { 0 }
+    if at == rest.len() || !"-+?".contains(sub(rest, at, at + 1)) { fail refer("this form of a variable: ${"$"}{${name}${rest}},") }
+    let set = if at == 1 { !(got.clone() ?? "").is_empty() } else { got.is_some() }
+    let kind = rest.byte(at)
+    // Only what is used is filled in, because the rest may ask for something that is not there.
+    if set == (kind != 43) { return got.clone() }
+    let other = std.text.join(filled(b, sub(rest, at + 1, rest.len()), false, quotes)?, "")
+    if kind == 63 { fail fault(400, "${name}: ${if other.is_empty() { "it has no value" } else { other }}") }
+    .Some(other)
 }
 
 fn single(b: Build, s: str) -> str fails { Fault } { std.text.join(words(b, s, false)?, "") }
@@ -467,21 +498,27 @@ fn arg(mut b: Build, w: str) needs { std.sys.Fs } {
     if v.is_none() && b.open { for o in b.outer { if o.0 == name { v = .Some(o.1.clone()) } } }
     for g in b.given { if g.0 == name { v = .Some(g.1.clone()) } }
     let .Some(found) = v else { return }
-    if b.open { b.args.push((name, found)) } else { b.outer.push((name, found)) }
+    if b.open { b.args = with_value(b.args, name, found) } else { b.outer = with_value(b.outer, name, found) }
+}
+
+fn with_value(all: Vec<(str, str)>, name: str, v: str) -> Vec<(str, str)> {
+    let out = [if a.0 == name { (name.clone(), v.clone()) } else { a.clone() } for a in all]
+    if !all.any({ a => a.0 == name }) { out.push((name.clone(), v.clone())) }
+    out
 }
 
 /// Finds an earlier stage by name or number.
-fn stage(b: Build, name: str) -> Option<(Image, str)> {
+fn stage(b: Build, name: str) -> Option<Stage> {
     let n: u64 = 0
     for s in b.stages {
-        if s.name == name || "${n}" == name { return .Some((s.img.clone(), s.key.clone())) }
+        if s.name == name || "${n}" == name { return .Some(s.clone()) }
         n = n + 1
     }
     .None
 }
 
 fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
-    if b.open { b.stages.push(Stage { name: b.name.clone(), img: b.img.clone(), key: b.key.clone(), past: b.past.clone() }) }
+    if b.open { b.stages.push(Stage { name: b.name.clone(), img: b.img.clone(), key: b.key.clone(), past: b.past.clone(), args: b.args.clone(), shell: b.shell.clone() }) }
     b.open = false
     let (opts, tail) = options(rest)
     let want = b.plat.clone()
@@ -495,6 +532,8 @@ fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
     b.args = []
     b.shell = ["/bin/sh", "-c"]
     b.cmd_set = false
+    // As in BuildKit, a stage that goes on from another one still knows its variables and its shell.
+    if stage(b, lower(w[0])) is .Some(s) { b.args = s.args.clone(); b.shell = s.shell.clone() }
     if w[0] == "scratch" { b.img = blank(); b.img.plat = noted(plat_of(want)); b.key = "scratch${b.img.plat}"; b.past = [] } else {
         let (img, key) = source(b, w[0], want)?
         if waits(img.id) { fail refer("ONBUILD, which the image ${w[0]} has,") }
@@ -513,14 +552,13 @@ fn waits(id: str) -> bool needs { C } {
 
 /// How an earlier stage or an image was made.
 fn past_in(b: Build, name: str, img: Image) -> Vec<Past> needs { C } {
-    let n: u64 = 0
-    for s in b.stages { if s.name == lower(name) || "${n}" == name { return s.past.clone() }; n = n + 1 }
+    if stage(b, lower(name)) is .Some(s) { return s.past.clone() }
     past_of(img.id, img.created, img.layers.len())
 }
 
 /// An earlier stage, or an image, which is downloaded if needed.
 fn source(b: Build, name: str, plat: str) -> (Image, str) needs { C, std.sys.Fs } fails { Fault } {
-    if stage(b, lower(name)) is .Some(s) { return s.clone() }
+    if stage(b, lower(name)) is .Some(s) { return (s.img.clone(), s.key.clone()) }
     if !b.pull { if image_for(name, plat) is .Some(i) { if all_there(i.layers)? { return (i.clone(), i.id.clone()) } } }
     say(b, "Pulling ${name}\n")
     let i = pull(name, plat, b.conn, b.logins)?
@@ -543,8 +581,16 @@ fn keep(mut b: Build, key: str, upper: str) needs { C, std.sys.Fs } fails { Faul
 fn run_step(mut b: Build, argv: Vec<str>, net: str, m: Mounts) needs { C, std.sys.Fs } fails { Fault } {
     let env = b.img.env.clone()
     for a in b.args { if !has(env, "${a.0}=") { env.push("${a.0}=${a.1}") } }
-    let salt = if b.fresh { b.id.clone() } else { "" }
-    let key = sub(sha("${b.key}\nRUN\n${std.json.encode<Vec<str>>(argv)}\n${std.json.encode<Vec<str>>(env)}\n${b.img.cwd}\n${b.img.user}\n${net}\n${salt}${if m.said.is_empty() { "" } else { "\n${m.said}" }}"), 7, 39)
+    let names: Vec<str> = []
+    for salt in ["", b.id.clone()] { names.push(sub(sha("${b.key}\nRUN\n${std.json.encode<Vec<str>>(argv)}\n${std.json.encode<Vec<str>>(env)}\n${b.img.cwd}\n${b.img.user}\n${net}\n${salt}${if m.said.is_empty() { "" } else { "\n${m.said}" }}"), 7, 39)) }
+    // With --no-cache, a step gets another name than the one that is there already, and `now` says which name is the newest.
+    let now = "${ROOT}/layers/${names[0]}.now"
+    let last = slurp(now) ?? ""
+    let key = if b.fresh { names[1].clone() } else if last.is_empty() { names[0].clone() } else { last.clone() }
+    if !b.fresh && !last.is_empty() && !all_there([last.clone()])? {
+        // Somebody removed the newest one. The one before it is out of date.
+        key = if all_there([names[0].clone()])? { names[1].clone() } else { let _ = (try C.unlink(z(now))).ok(); names[0].clone() }
+    }
     if all_there([key.clone()])? { say(b, " ---> Using cache\n") } else {
         // Proxy settings reach the command but do not count as a change.
         for g in b.given { if PROXIES.contains(" ${g.0} ") && !has(env, "${g.0}=") { env.push("${g.0}=${g.1}") } }
@@ -571,6 +617,7 @@ fn run_step(mut b: Build, argv: Vec<str>, net: str, m: Mounts) needs { C, std.sy
         if code != 0 { fail fault(400, "The command '${std.text.join(argv, " ")}' returned a non-zero code: ${code}") }
         if !s.binds.is_empty() { clear_places(s)? }
         keep(mut b, key, "${dir}/upper")?
+        if key == names[1] { save(now, key)? }
     }
     b.key = key.clone()
     b.img.layers.push(key)

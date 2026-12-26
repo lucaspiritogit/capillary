@@ -87,7 +87,7 @@ fn disk_use(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
     let used = used_layers()
     let e: Vec<str> = []
     for l in (try std.sys.Fs.list("${ROOT}/layers")).ok() ?? [] {
-        if l.name.ends_with(".built") || used.contains(l.name) { continue }
+        if l.name.ends_with(".built") || l.name.ends_with(".now") || used.contains(l.name) { continue }
         e.push("{\"ID\":${q(l.name)},\"Type\":\"regular\",\"InUse\":false,\"Shared\":false,\"Size\":${tree_size("${ROOT}/layers/${l.name}")},\"CreatedAt\":\"0001-01-01T00:00:00Z\",\"UsageCount\":0}")
     }
     for l in (try std.sys.Fs.list("${ROOT}/caches")).ok() ?? [] {

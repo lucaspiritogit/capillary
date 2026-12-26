@@ -1,0 +1,22 @@
+ARG V=one
+ARG V=two
+ARG FROM_HERE=${NOTHING:-BASE}
+FROM ${FROM_HERE} AS a
+ARG V
+ARG W=1
+ARG W=2
+ARG EMPTY=
+ENV A=${NOTHING:-$V} B="${NOTHING:-${W}x ${V}}" C=${EMPTY-unset} D=${EMPTY:-empty} E=${W+set} F=${NOTHING+set} G=${EMPTY+set} H=${EMPTY:+set}
+ENV I=${NOTHING:-'$V }'} J=${NOTHING-"a \"b\""} K=${W?unused} L=${W:?unused} M=${NOTHING:-} N=${W:+$NOTHING} O=pre${NOTHING:-/mid/}post
+SHELL ["/bin/sh", "-ec"]
+RUN echo "$V $W $A $B $C $D $E $F $G $H $I $J $K $L $M $N $O $0" >/first; set +o | grep errexit >>/first
+FROM a AS b
+RUN echo "$V $W $A" >/second; set +o | grep errexit >>/second
+ARG W=3
+WORKDIR /${W}/${NOTHING:-dir}
+COPY <<T /copied
+${NOTHING:-$W} ${V}
+T
+FROM b
+ARG V=four
+RUN echo "$V $W" >/third

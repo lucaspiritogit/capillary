@@ -8,7 +8,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **4. Restart the container DNS server when it dies**
 - [ ] **5. Stop, kill, rm -f and exit codes must work on a full disk**
 - [ ] **6. Protect the engine and its log collector from the OOM killer**
-- [ ] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
+- [x] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
 - [ ] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
 - [ ] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
 - [ ] **10. Repair the network after another program flushes the firewall**

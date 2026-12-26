@@ -165,7 +165,7 @@ The first such build downloads BuildKit (114 MB) and starts it as the container 
 
 On Linux, this BuildKit gets the certificates that your computer trusts, read-only, and the proxy settings that Capillary itself was started with, such as `https_proxy`. So it also works behind a company's proxy that signs connections again. Both are read again each time BuildKit starts, and no other container gets them. Your `RUN` steps do not get them either: use `--build-arg https_proxy=...` for those, and a secret for the certificates. A proxy at `localhost` or `127.0.0.1` cannot be reached from a container, so BuildKit does without it. Give Capillary an address that containers can reach.
 
-With both builders, unchanged steps are reused. `capillary builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `capillary buildx prune -a` does it for BuildKit.
+With both builders, unchanged steps are reused. After `--no-cache`, the new results are the ones that count. `capillary builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `capillary buildx prune -a` does it for BuildKit.
 
 **With plain `docker build`** and the buildx plugin, BuildKit runs in the same way, but it keeps the image to itself unless you add `--load`. To avoid that, make a builder with the name of your Docker context, before you make the context. On a Mac, Capillary does this when it creates its context:
 
