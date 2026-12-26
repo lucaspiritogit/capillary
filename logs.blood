@@ -39,27 +39,42 @@ fn log_limits(s: Spec) -> (i64, i64) {
     (if s.log_size > 0 { s.log_size } else { SIZE }, if s.log_files > 0 { s.log_files } else if s.log_size > 0 && s.log != "local" { 1 } else { FILES })
 }
 
-/// Reads `--log-driver` and `--log-opt`.
-pub fn set_log(mut s: Spec, h: std.json.Cursor) fails { Fault, std.json.Bad } {
-    let .Some(l) = h.opt_field("LogConfig")? else { return }
-    if l.kind()? is .Null { return }
-    let kind = l.str_or("Type", "")?
-    if kind.is_empty() { kind = "json-file" }
+/// The driver, the size and number of files, and the options as given.
+struct LogWish { kind: str, size: i64 = 0, files: i64 = 0, opts: Vec<str> = [] }
+
+/// Reads `--log-driver` and `--log-opt`, and what the engine's settings say about them.
+pub fn set_log(mut s: Spec, h: std.json.Cursor) needs { C } fails { Fault, std.json.Bad } {
+    let usual = config()?
+    let kind = ""
+    let opts: Vec<(str, str)> = []
+    if h.opt_field("LogConfig")? is .Some(l) { if !(l.kind()? is .Null) { kind = l.str_or("Type", "")?; opts = entries(l, "Config")? } }
+    if kind.is_empty() { kind = usual.log.clone() }
+    // As in Docker, the options in the settings are for their driver only, and each one can be replaced.
+    if kind == usual.log { for o in usual.log_opts { if !opts.any({ mine => mine.0 == o.0 }) { opts.push(o.clone()) } } }
+    let w = log_wish(kind, opts)?
+    s.log = w.kind
+    s.log_size = w.size
+    s.log_files = w.files
+    s.log_opts = w.opts
+}
+
+fn log_wish(kind: str, opts: Vec<(str, str)>) -> LogWish fails { Fault } {
     if !" json-file local none ".contains(" ${kind} ") { fail fault(501, "capillary does not support the logging driver ${kind} yet: use json-file, local or none") }
-    s.log = kind.clone()
-    for o in entries(l, "Config")? {
+    let w = LogWish { kind: kind.clone() }
+    for o in opts {
         let (key, v) = (o.0.clone(), o.1.clone())
         if kind == "none" { fail fault(400, "invalid logging opts for driver none") }
         if key == "max-size" {
-            s.log_size = size_in(v)?
-            if s.log_size <= 0 { fail fault(400, "max-size must be a positive number") }
+            w.size = size_in(v)?
+            if w.size <= 0 { fail fault(400, "max-size must be a positive number") }
         } else if key == "max-file" {
-            s.log_files = std.num.parse_i64(v) ?? -1
-            if s.log_files < 0 { fail fault(400, "invalid max-file: ${v}") }
-            if s.log_files < 1 { fail fault(400, "max-file cannot be less than 1") }
+            w.files = std.num.parse_i64(v) ?? -1
+            if w.files < 0 { fail fault(400, "invalid max-file: ${v}") }
+            if w.files < 1 { fail fault(400, "max-file cannot be less than 1") }
         } else if !(key == "compress" && v == "false") && !(key == "mode" && v == "blocking") { fail fault(501, "capillary does not support the logging option ${key} yet") }
-        s.log_opts.push("${key}=${v}")
+        w.opts.push("${key}=${v}")
     }
+    w
 }
 
 /// Reads a size such as `10m` or `1.5g`. As in Docker, a kilobyte has 1000 bytes here.

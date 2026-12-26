@@ -354,9 +354,10 @@ fn reverse(s: Spec, ip: str) -> Option<str> needs { C, std.sys.Fs } {
     .None
 }
 
-/// The name servers for outside names: the container's own choice, or the host's.
-fn servers(s: Spec) -> Vec<str> needs { C } {
-    if s.dns.len() > 0 { return s.dns.clone() }
+/// The name servers for outside names: the container's own choice, that of the settings, or the host's.
+fn servers(of: Spec) -> Vec<str> needs { C } {
+    let s = with_names(of)
+    if s.dns.len() > 0 { return s.dns }
     let out: Vec<str> = []
     for l in (slurp("/etc/resolv.conf") ?? "").lines() {
         let f = [w.clone() for w in l.replace("\t", " ").split(" ") if !w.is_empty()]
@@ -366,7 +367,8 @@ fn servers(s: Spec) -> Vec<str> needs { C } {
 }
 
 /// The container's /etc/resolv.conf.
-pub fn resolv_conf(s: Spec) -> str needs { C } {
+pub fn resolv_conf(of: Spec) -> str needs { C } {
+    let s = with_names(of)
     let base = host_resolvers(s)
     let named = false
     for e in endpoints(s) { if custom(e.net) { named = true } }

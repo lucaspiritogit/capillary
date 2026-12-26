@@ -60,5 +60,24 @@ into() { echo x | DOCKER_CONFIG=$d/config t login -u x --password-stdin "$ip:503
 check "a registry without TLS is refused" "1" "$(into "--insecure-registry $ip:5031")"
 args+=(--insecure-registry "$ip:5031"); again TERM
 check "--insecure-registry allows it" "1 1" "$(into Succeeded) $(t info | grep -c "^ *$ip:5031$")"
+
+# The file with settings. A mistake in it stops the start, and says where it is.
+bad() { echo "$1" >"$d/bad.json"; "$d/capillary" --check-config --config "$d/bad.json" 2>&1 | grep -c -- "bad.json: .*$2"; }
+check "mistakes in the settings" "1 1 1 1 1 1 1 1" "$(bad '{"bip":"1.2.3.4/8"}' 'the setting bip') $(bad '{"dns":"1.1.1.1"}' 'dns needs a list') $(bad '{"dns":["one"]}' 'dns needs IP') $(bad '{"log-driver":"syslog"}' syslog) $(
+  bad '{"log-opts":{"max-size":"x"}}' "size: 'x'") $(bad '{"log-opts":{"max-file":3}}' 'max-file needs a text') $(bad '{"insecure-registries":["10.0.0.0/8"]}' 10.0.0.0/8) $(printf '{"dns":[],\n"dashboard" 1}' >"$d/bad.json"; "$d/capillary" --check-config --config "$d/bad.json" 2>&1 | grep -c 'JSON in line 2')"
+check "a mirror without https" "1 0"     "$(echo '{"registry-mirrors":["http://a.lan"]}' >"$d/bad.json"; "$d/capillary" --check-config --config "$d/bad.json" 2>&1 | grep -c 'insecure-registries has to name a.lan') $("$d/capillary" --check-config --config "$d/bad.json" --insecure-registry a.lan >/dev/null; echo $?)"
+echo '{"bip":"1.2.3.4/8"}' >"$d/bad.json"
+check "they stop the start"  "1 1"       "$("$d/capillary" --config "$d/bad.json" 2>&1 | grep -c bip) $("$d/capillary" --config "$d/bad.json" >/dev/null 2>&1; echo $?)"
+echo '{"registry-mirrors":["https://m.example"], "dns":["9.8.7.6"], "dns-search":["my.lan"], "dns-opts":["ndots:3"], "log-driver":"local", "log-opts":{"max-size":"2m","max-file":"3"}, "dashboard":7999}' >"$d/config.json"
+args+=(--config "$d/config.json"); again TERM
+check "settings in info"     "local [https://m.example]" "$(t info -f '{{.LoggingDriver}} {{.RegistryConfig.Mirrors}}')"
+check "the dashboard's port" "200"       "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:7999/)"
+check "name servers"         "nameserver 9.8.7.6 options ndots:3 search my.lan" "$(t run --rm "$IMG" cat /etc/resolv.conf | sort | xargs)"
+check "a container's own win" "nameserver 9.9.9.9 options ndots:3 search my.lan" "$(t run --rm --dns 9.9.9.9 "$IMG" cat /etc/resolv.conf | sort | xargs)"
+log() { t create --name e2e "$@" "$IMG" true >/dev/null; t inspect -f '{{.HostConfig.LogConfig}}' e2e; t rm e2e >/dev/null; }
+check "logs"                 "{local map[max-file:3 max-size:2m]} {local map[max-file:1 max-size:2m]} {json-file map[]}" "$(log) $(log --log-opt max-file=1) $(log --log-driver json-file)"
+echo '{"dns":["9.8.7.5"]}' >"$d/config.json"
+check "a change works at once" "nameserver 9.8.7.5" "$(t run --rm "$IMG" grep nameserver /etc/resolv.conf)"
+args=("${args[@]:0:${#args[@]}-2}")
 kill $web; ip address del $ip/32 dev lo; args=("${args[@]:0:${#args[@]}-2}"); again TERM
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

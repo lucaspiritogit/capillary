@@ -151,9 +151,8 @@ fn read_config(text: str, name: str, cid: str, said: str) -> (Image, Vec<str>) f
 /// Downloads an image, for a platform if one is given. Progress goes to `conn` as Docker's JSON lines.
 pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs { C, std.sys.Fs } fails { Fault } {
     let ref = parse_ref(name)?
-    let r = remote(ref, logins, "pull")?
-    let m = read_from(mut r, "manifests/${ref.tag}", MANIFESTS)?
-    checked(m, ref.tag, "image ${name}")?
+    let from = sources(ref, logins)?
+    let m = read_from(mut from, "manifests/${ref.tag}", MANIFESTS, ref.tag, "image ${name}", conn)?
     let digest = sha(m.body.view_of())
     let text = ""
     let img = try {
@@ -163,15 +162,13 @@ pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs
             let d = one.digest.clone()
             said = one.plat.clone()
             if !is_digest(d) { fail fault(502, "bad manifest digest") }
-            m = read_from(mut r, "manifests/${d}", MANIFESTS)?
-            checked(m, d, "manifest")?
+            m = read_from(mut from, "manifests/${d}", MANIFESTS, d, "manifest", conn)?
         }
         let man = std.json.Cursor.new(m.body.view_of())
         let cid = man.field("config")?.field("digest")?.as_str()?
         if !is_digest(cid) { fail fault(502, "bad image config digest") }
         let layers = man.field("layers")?.decode<Vec<Layer>>()?
-        let conf = read_from(mut r, "blobs/${cid}", "")?
-        checked(conf, cid, "image config")?
+        let conf = read_from(mut from, "blobs/${cid}", "", cid, "image config", conn)?
         text = conf.body.to_str() ?? ""
         let (img, inside) = read_config(text, name, cid, said)?
         // Without a wish, an image for one other platform is taken as it is. Running it can need an emulator.
@@ -184,7 +181,7 @@ pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs
         }
         img.name = canonical(name)
         img.digest = digest
-        img.layers = fetch_layers(layers, inside, r, "${ref.host}/${ref.repo}", conn)?
+        img.layers = fetch_layers(layers, inside, from, "${ref.host}/${ref.repo}", conn)?
         img
     } catch {
         std.json.Bad { .. } => fail fault(502, "the registry sent a manifest this engine cannot read"),
@@ -227,7 +224,7 @@ pub fn busy_layers() -> Vec<str> needs { C, std.sys.Fs } {
 }
 
 /// Fetches the missing layers side by side, one process each. Returns the names of all.
-fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, r: Remote, from: str, conn: i32) -> Vec<str> needs { C, std.sys.Fs } fails { Fault } {
+fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, sources: Vec<Remote>, from: str, conn: i32) -> Vec<str> needs { C, std.sys.Fs } fails { Fault } {
     let jobs: Vec<Job> = []
     let bad = ""
     let next: u64 = 0
@@ -254,7 +251,7 @@ fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, r: Remote, from: str, conn
         let tmp = "${ROOT}/tmp/${key}.${C.getpid()}"
         mkdirs(tmp)
         let pid = must(try C.fork(), "fork")?
-        if pid == 0 { C.exit_now(try { unpack(r, l, tmp)?; 0 } catch { Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); 1 } }) }
+        if pid == 0 { C.exit_now(try { unpack(sources, l, tmp)?; 0 } catch { Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); 1 } }) }
         jobs.push(Job { pid, key, tmp, kept: Kept { from: from.clone(), sure: true, forms: [Form { kind: l.mediaType.clone(), digest: l.digest.clone(), size: l.size, diff: inside[i].clone() }] } })
     }
     while next < jobs.len() { land(jobs[next], conn, mut bad); next = next + 1 }
@@ -291,7 +288,7 @@ fn land(j: Job, conn: i32, mut bad: str) needs { C, std.sys.Fs } {
 
 /// Streams one layer: download, check, decompress and write, without holding it in memory.
 /// Runs in its own process and locks itself inside `dir` first, so no path can escape it.
-fn unpack(r: Remote, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault } {
+fn unpack(from: Vec<Remote>, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault } {
     let p = Pair { r: 0, w: 0 }
     let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
     let note = must(try C.open(z("${dir}.err"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
@@ -300,7 +297,7 @@ fn unpack(r: Remote, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault }
     let pid = must(try C.fork(), "fork")?
     if pid == 0 {
         let _ = C.close(p.r)
-        let my = Remote { base: r.base.clone(), repo: r.repo.clone(), scope: r.scope.clone(), login: r.login.clone(), auth: r.auth.clone() }
+        let my = from.clone()
         let code = try { if fetch(mut my, l.digest, l.size, p.w)? { 0 } else { 2 } } catch { Fault { msg, .. } => { let _ = (try write_all(note, msg)).ok(); 1 } }
         C.exit_now(code)
     }

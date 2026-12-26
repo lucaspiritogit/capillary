@@ -135,7 +135,9 @@ The first time, this downloads 114 MB and starts the container `buildx_buildkit_
 
 `capillary login`, `pull`, `push` and builds from private images work as in Docker. Let the user log in by themselves: never ask for a password, and never put one in a command. If a pull says that the image needs a login, tell the user to run `capillary login HOST`. Only push when the user asks for it.
 
-Plain `http` works for `localhost` only. For another registry, the user has to start Capillary with `--insecure-registry HOST:PORT`.
+Plain `http` works for `localhost` only. For another registry, the user has to start Capillary with `--insecure-registry HOST:PORT`, or name it below `insecure-registries` in `/etc/capillary/config.json` on Linux.
+
+If Docker Hub allows no more requests, the user can name a mirror in that file, which works at once: `{"registry-mirrors": ["https://mirror.gcr.io"]}`. `capillary --check-config` checks the file.
 
 ## Images from another engine or for another processor
 

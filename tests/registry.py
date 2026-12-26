@@ -54,7 +54,7 @@ def image(repo, layers, arch=ARCH, inside=None, wrong_size=0):
 noise = os.urandom(3000000)
 good = tar(("big", noise, {}), ("x", b"fine\n", {}))
 # Each has its own layer, because the engine downloads one only once.
-for name in ("cut", "whole", "busy", "away", "changed", "private", "slow", "refresh"):
+for name in ("cut", "whole", "busy", "away", "changed", "private", "slow", "refresh", "gone", "half", "sick", "limit", "torn", "here"):
     own = tar(("big", noise, {}), ("name", name.encode(), {}), ("x", b"fine\n", {}))
     image(name + "/x", [("+gzip", gzip.compress(own, 1))], inside=[sha(own)])
 # Two images with a layer in common. The other layer of the second one takes its time.
@@ -150,6 +150,12 @@ class Registry(BaseHTTPRequestHandler):
             return self.refuse(401, "DENIED", "requested access to the resource is denied", ask)
         if way == "refresh" and token != "Bearer tok-refresh":
             return self.refuse(401, "DENIED", "requested access to the resource is denied", ask)
+        # As mirrors of Docker Hub, the first server fails in one way or another, and the second one has everything.
+        first = self.server.server_port == PORT
+        if first and (way == "gone" or (way == "half" and kind == "blobs")):
+            return self.refuse(404, "UNKNOWN", "not here")
+        if first and (way == "sick" or (way == "limit" and kind == "blobs")):
+            return self.refuse(500 if way == "sick" else 429, "UNAVAILABLE", "not now")
         if kind == "manifests":
             m = manifests.get(what if what in manifests else repo)
             return self.answer(200, m, ("Content-Type", OCI + "manifest.v1+json")) if m else self.refuse(404, "MANIFEST_UNKNOWN", "manifest unknown")
@@ -175,7 +181,7 @@ class Registry(BaseHTTPRequestHandler):
             self.send_response(200)
         self.send_header("Content-Length", str(len(data) - start))
         self.end_headers()
-        if way in ("cut", "whole") and n < 3:
+        if (way in ("cut", "whole") and n < 3) or (way == "torn" and first):
             # The connection breaks in the middle, once at each of two places.
             self.wfile.write(data[start:n * 1000000])
             self.close_connection = True

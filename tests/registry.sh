@@ -134,6 +134,31 @@ check "contents that the config does not name" "1" "$(says 'does not have the co
 check "unknown image"        "1"         "$(says 'not found: manifest unknown' pull $F/no/x)"
 }
 
+settings() { # in the file that the engine reads
+  mkdir -p "${set%/*}"; echo "$1" >"$set.new"; mv "$set.new" "$set"; }
+mirrors() { # registry.py stands in for two mirrors of Docker Hub: the first one fails in the way that the name says, the second one helps out
+pid=$(pgrep -xo capillary); set=$(tr '\0' '\n' <"/proc/$pid/cmdline" | grep -A1 -x -e --config | tail -n +2); set=${set:-/etc/capillary/config.json}
+[ ! -e "$set" ] || cp -p "$set" "$all/settings"; echo "$set" >"$all/set"
+settings '{"registry-mirrors": ["http://localhost:5018/", "http://127.0.0.2:5019"]}'
+check "mirrors are in info"  "[http://localhost:5018 http://127.0.0.2:5019]" "$(t info -f '{{.RegistryConfig.Mirrors}}')"
+mkdir "$d/hub"; echo "{\"auths\":{\"https://index.docker.io/v1/\":{\"auth\":\"$(printf 'hub:%s' $PASS | base64 -w0)\"}}}" >"$d/hub/config.json"
+DOCKER_CONFIG=$d/hub t pull here/x >"$d/out" 2>&1
+check "a mirror has it"      "fine 0 0"  "$(file here/x:latest x) $(grep -c Mirror "$d/out") $(grep -c '^5019 .*/here/' "$all/log")"
+for i in gone sick half limit torn; do t pull $i/x >"$d/$i" 2>&1; check "the next one helps out: $i" "fine" "$(file $i/x:latest x)"; done
+check "and the client hears why" "1 1"   "$(grep -c 'Mirror localhost:5018: .*not found: not here' "$d/gone") $(grep -c 'Mirror localhost:5018: .*answered 500: not now' "$d/sick")"
+check "in the middle of a layer" "1"     "$(grep -c '^5019 GET /v2/torn/x/blobs/.*\[bytes=[1-9]' "$all/log")"
+check "wrong contents of a mirror" "1 0" "$(says 'digest does not match\|corrupt gzip' pull changed/x) $(t images -q changed/x | wc -l)"
+check "no login for Docker Hub at a mirror" "0" "$(grep -c "$(printf 'hub:%s' $PASS | base64 -w0)" "$all/log")"
+settings '{"registry-mirrors": ["http://localhost:1"]}'
+t pull no-such-user-here/x >"$d/down" 2>&1
+check "Docker Hub is the last" "1 1"     "$(grep -c 'Mirror localhost:1: could not reach' "$d/down") $(tail -1 "$d/down" | grep -c 'not found\|docker.io\|no more requests')"
+settings '{"registry-mirrors": "http://localhost:1"}'
+check "a mistake in the settings" "1"    "$(says "$set: registry-mirrors needs a list" pull here/x)"
+t rmi here/x gone/x sick/x half/x limit/x torn/x >/dev/null
+restore
+}
+restore() { [ -s "$all/set" ] || return; set=$(cat "$all/set"); if [ -e "$all/settings" ]; then cp -p "$all/settings" "$set"; else rm -f "$set"; fi; rm "$all/set"; }
+
 secret() { # where a password must not be
 t pull -q $F/slow/x >/dev/null & p=$!
 b64=$(printf 'tester:%s' $PASS | base64 -w0); hits=0; looks=0
@@ -163,7 +188,7 @@ else echo "skipped: real Docker. REAL=1 tries it"; fi
 
 all=$(mktemp -d) || exit 1; mkdir "$all/none" "$all/auth" "$all/config"; export DOCKER_CONFIG=$all/config
 [ ! -d ~/.docker/cli-plugins ] || { mkdir -p "$all/config/cli-plugins"; cp -r ~/.docker/cli-plugins/. "$all/config/cli-plugins/"; }
-trap 'docker rm -fv regserver >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "${all:?}"' EXIT; trap 'exit 1' INT TERM
+trap 'restore; docker rm -fv regserver >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "${all:?}"' EXIT; trap 'exit 1' INT TERM
 for i in "$IMG" "$REG" "$CAPS" "$DEV"; do docker image inspect "$i" >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q "$i" >/dev/null & done; wait
 # The hash of the password above, by bcrypt with little work.
 echo 'tester:$2b$05$abcdefghijklmnopqrstuu2zE97znrEsIndGfyCxPi7hUwTKg/86a' >"$all/auth/htpasswd"
@@ -173,7 +198,7 @@ python3 -I tests/registry.py 5018 "$all" >"$all/ready" 2>"$all/errors" &
 for _ in $(seq $((300*SLOW))); do grep -q ready "$all/ready" && [ "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://$R/v2/)" == 401 ] && break; sleep .1; done
 grep -q ready "$all/ready" || { echo "tests/registry.py did not start"; cat "$all/errors"; exit 1; }
 check "login"                "1 1"       "$(login tester $PASS $R | grep -c Succeeded) $(login tester $PASS $F | grep -c Succeeded)"
-ALL="login_ push formats shared broken secret"; [ $# == 0 ] || ALL=$*
+ALL="login_ push formats shared broken mirrors secret"; [ $# == 0 ] || ALL=$*
 for i in $ALL; do ( d=$all/$i.d; me=$i; mkdir "$d"; pass=0; fail=0; "$me" >"$all/$me" 2>&1; echo "$pass $fail" >"$all/$me.sum" ) & pids="$pids$! "; done
 for i in $ALL; do wait ${pids%% *} 2>/dev/null; pids=${pids#* }; cat "$all/$i"; read -r p f <"$all/$i.sum" || { echo "FAIL  $i did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); done
 [ $# != 0 ] || nowhere

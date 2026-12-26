@@ -26,8 +26,10 @@ fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
 
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
     if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
+    let set = config()?
+    if set.check { let _ = (try C.write(1, "The settings are fine.\n")).ok(); return }
     protect_self()
-    let port = start_options()?
+    let port = set.dashboard.to_u16()
     // This process holds the output of every container, but the containers get the usual limit.
     let files = Rlimit { soft: 1024, hard: 1024 }
     let _ = (try C.getrlimit(7, mut files)).ok()
@@ -178,25 +180,6 @@ fn protect_self() needs { C } {
     // The name got lost on the way.
     let name = z("capillary")
     let _ = (try C.prctl_text(15, name)).ok()
-}
-
-/// Checks the options, and returns the port of the dashboard. `--dashboard PORT` picks it and `--dashboard off` turns
-/// it off, which is 0. `insecure_registries` reads the other option again when somebody needs it.
-fn start_options() -> u16 needs { C } fails { Fault } {
-    let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
-    let port: u64 = 7117
-    let i: u64 = 1
-    while i < args.len() && !args[i].is_empty() {
-        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
-        if args[i] == "--dashboard" {
-            port = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
-            if (port == 0 && v != "off") || port > 65535 { fail fault(400, "--dashboard needs a port number or off") }
-        } else if args[i] == "--insecure-registry" {
-            if v.is_empty() || v.starts_with("-") || v.contains("/") || v.contains("@") { fail fault(400, "--insecure-registry needs the name of a registry, such as registry.lan:5000, and not ${if v.is_empty() { "nothing" } else { v }}") }
-        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps") }
-        i = i + 2
-    }
-    port.to_u16()
 }
 
 /// After a crash or reboot, marks containers that are no longer running as stopped, and starts those

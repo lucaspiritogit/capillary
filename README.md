@@ -188,7 +188,7 @@ Registries with a user name and password work, and those that hand out tokens, s
 - **Your password** is kept by the Docker CLI, as always, in `~/.docker/config.json` or in your system's password store. It sends the password along with each request. Capillary never writes it to disk, to a log or to a command line, and does not pass it on when a registry sends a download to another server.
 - **What `push` sends:** layers of a pulled image arrive with the same content, so the image keeps its ID. They are compressed again, so their digests in the registry can differ from where you pulled them. Layers that the registry has are skipped.
 - **Images pulled by an older version** of Capillary must be pulled again before you can push them, or an image built from them.
-- **Registries without TLS:** plain `http` is only used for `localhost` and `127.0.0.1`. For another one, start Capillary with `capillary --insecure-registry registry.lan:5000`, once for each. This also accepts a certificate that cannot be checked. Anyone on the network between can then read your password and change your images.
+- **Registries without TLS:** plain `http` is only used for `localhost` and `127.0.0.1`. For another one, start Capillary with `capillary --insecure-registry registry.lan:5000`, once for each, or name it in the [settings](#settings). This also accepts a certificate that cannot be checked. Anyone on the network between can then read your password and change your images.
 
 A download that breaks off goes on where it stopped, and is tried again a few times. Layers can be compressed with gzip or zstd.
 
@@ -269,7 +269,7 @@ capillary run -d --log-opt max-size=10m --log-opt max-file=3 nginx:alpine
 
 `docker logs` works as in Docker, with `-f`, `-t`, `--since`, `--until`, `--tail` and `--details`.
 
-- **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`.
+- **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`. The [settings](#settings) can have others for all new containers.
 - **Drivers:** `json-file`, `local` and `none`. The first two store the same thing here, in a format of Capillary's own, which `docker logs` reads. `none` shows output to whoever is attached and never writes it to disk. Other drivers and options are refused by name.
 - **Nothing is lost for `docker run` and `attach`.** If such a client reads slowly, its container waits, as in Docker. `docker logs -f` does not hold up a container. It skips ahead if it falls behind by more than the limit.
 - **On a full disk,** containers go on, and what they print is not kept.
@@ -310,6 +310,32 @@ Where the kernel cannot enforce rules for devices, which needs BPF for cgroup v2
 Only root can open the engine's socket. Whoever can use it controls the computer. That is also true for a container that gets it with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. So does the socket's path on the Mac, `~/.capillary/capillary.sock`, which tools such as Testcontainers and `act` pass on. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
 
 This version was reviewed for ways out of a container, for hostile images, registries and web pages, and for other users and computers. No way from a default container to the host was found. That was a review by the same kind of tool that wrote most of the code, not by an independent expert.
+
+### Settings
+
+On Linux, the engine reads `/etc/capillary/config.json`, if it is there. The names are those of Docker's `daemon.json`:
+
+```json
+{
+    "registry-mirrors": ["https://mirror.gcr.io"],
+    "dns": ["192.168.1.1"],
+    "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+```
+
+| Setting | What it does |
+|---|---|
+| `registry-mirrors` | Addresses that are asked first for images of Docker Hub, in this order. See below |
+| `insecure-registries` | Registries that may do without TLS, like the option `--insecure-registry` |
+| `dns`, `dns-search`, `dns-opts` | Name servers, search domains and options for containers that have none of their own |
+| `log-driver`, `log-opts` | The logging driver and its options, for new containers that have none of their own |
+| `dashboard` | The dashboard's port, or `"off"` |
+
+- **Mistakes:** an unknown name or a wrong value stops the start, and the error says which one. `capillary --check-config` only checks the settings. `--config FILE` reads another file. An option such as `--dashboard` wins over the file.
+- **Changes** work at once, except for `dashboard`, which needs a restart. Name servers reach a container when it starts. If the file has a mistake by then, `run`, `create` and `pull` fail and name it.
+- **Mirrors** help against Docker Hub's limit for pulls. If a mirror cannot be reached or does not have an image or a layer, the next one is asked, and in the end Docker Hub. `pull` says so. Your login for Docker Hub is never sent to a mirror. Digests are checked as always, but which image a tag stands for is the mirror's decision, so only name one that you trust. One with plain `http` has to be in `insecure-registries` too. BuildKit downloads by itself and does not use these mirrors.
+
+On a Mac there is no such file yet.
 
 ### ARM64 Linux
 
@@ -439,6 +465,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | File | What it does |
 |---|---|
 | `main.blood` | The daemon loop |
+| `config.blood` | The options of the engine, and its file with settings |
 | `api.blood` | The Docker API calls |
 | `http.blood` | A small HTTP server |
 | `build.blood` | Building images from a Dockerfile |
@@ -496,7 +523,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **In Capillary's own builder:** options for limits, extra hosts, security or a cache from another image, `RUN --mount` with a secret or SSH key, `ONBUILD`, `ADD` from Git, and another `# syntax`. [BuildKit](#build-an-image) does all of these.
 - **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
 - **User namespaces, running without root, and SELinux.** See [Security](#security).
-- **On macOS:** Macs with an Intel processor, and ports on IPv6 addresses.
+- **On macOS:** a file with [settings](#settings), Macs with an Intel processor, and ports on IPv6 addresses.
 - **A Windows app.**
 
 Options it does not support are refused with an error, not ignored. `tests/options.sh` tries every option that `docker run --help` lists.

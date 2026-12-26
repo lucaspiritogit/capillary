@@ -373,7 +373,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         }
         mounts_from(mut s, h, mut bare)?
         if s.uts == "host" && (named || !s.domainname.is_empty()) { fail fault(400, "conflicting options: hostname and the UTS mode") }
-    }
+    } else { set_log(mut s, std.json.Cursor.new("{}"))? }
     let nets = wanted_nets(mut s, c)?
     // As in Docker, a container that uses this computer's network also has its name.
     if (s.net == "host" && !named) || s.uts == "host" { s.hostname = (slurp("/proc/sys/kernel/hostname") ?? "").trim() }
