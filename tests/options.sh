@@ -73,6 +73,7 @@ both "--uts host with a name" "conflicting options: hostname and the UTS mode" '
 both "--cgroupns"            "0::/ yes" 'run $I cat /proc/self/cgroup; run --cgroupns host $I cat /proc/self/cgroup | grep -q "[0-9a-f]\{64\}" && echo yes'
 check "exec sees the same groups" "0::/ 0::/" "$(echo $(t exec capopt-s cat /proc/1/cgroup /proc/self/cgroup))"
 both "--volumes-from"        "v 1" 't exec capopt-s sh -c "echo v >/anon/f"; run --volumes-from capopt-s $I cat /anon/f; run --volumes-from capopt-s:ro $I sh -c "echo x 2>/dev/null >/anon/f; echo \$?"'
+both "--network container: of one on the host's" "$(hostname)" 't run -d --name capopt-n --network host $I sleep 60 >/dev/null; t run --rm --network container:capopt-n $I hostname; off capopt-n'
 both "--volumes-from, missing" "No such container: capopt-no" 'run --volumes-from capopt-no $I true'
 both "a missing container to share with" "125 125" 'echo $(code run --ipc container:capopt-no $I true) $(code run --pid container:capopt-no $I true)'
 off capopt-s; [ -z "$REAL" ] || DOCKER_HOST=unix://$DOCKER off capopt-s
@@ -82,6 +83,12 @@ mounts() { # volumes
 both "volume-nocopy"         "0 yes" 'run -v /etc:/x:ro --mount type=volume,dst=/etc/apk,volume-nocopy $I ls /etc/apk | wc -l; run --mount type=volume,dst=/etc/apk $I ls /etc/apk | grep -q arch && echo yes'
 both "volume-subpath"        "a 127 125" 'run -v capopt-v:/v $I sh -c "mkdir -p /v/a/b; echo a >/v/a/b/f; ln -s /etc /v/out"; run --mount type=volume,src=capopt-v,dst=/x,volume-subpath=a/b $I cat /x/f; code run --mount type=volume,src=capopt-v,dst=/x,volume-subpath=no $I true; code run --mount type=volume,src=capopt-v,dst=/x,volume-subpath=../a $I true'
 check "volume-subpath cannot lead out" "125" "$(code run --mount type=volume,src=capopt-v,dst=/x,volume-subpath=out $IMG true)"
+both "a volume for a folder"  "hi arch" 'mkdir "$d/f"; t volume create -o type=none -o o=bind -o device="$d/f" capopt-b >/dev/null; run -v capopt-b:/etc/apk $I sh -c "echo hi >/etc/apk/new"; t volume rm capopt-b >/dev/null; cat "$d/f/new"; ls "$d/f" | grep arch; rm -r "$d/f"'
+both "a volume for a missing folder" "no such file or directory" 't volume create -o type=none -o o=bind -o device=/capopt/no capopt-b >/dev/null; run -v capopt-b:/x $I true 2>&1 | grep -o "no such file.*"; t volume rm capopt-b >/dev/null'
+both "a volume in memory"     "hi 1024 0" 't volume create -o type=tmpfs -o o=size=1m -o device=tmpfs capopt-b >/dev/null; for n in 1 2; do on capopt-b$n -v capopt-b:/x $I sleep 60 & done; wait; t exec capopt-b1 sh -c "echo hi >/x/f"; t exec capopt-b2 sh -c "cat /x/f; df -k /x | awk \"END {print \\\$2}\""; off capopt-b1 capopt-b2; run -v capopt-b:/x $I ls /x | wc -l; t volume rm capopt-b >/dev/null'
+check "other volumes are refused" "1"  "$(t volume create -o type=nfs -o o=addr=1.2.3.4 -o device=:/x capopt-b 2>&1 | grep -c type=nfs)"
+both "propagation rprivate"  "apk apk"  'run -v /etc:/x:rprivate --mount type=bind,src=/etc,dst=/y,bind-propagation=rprivate $I sh -c "[ -d /x ] && [ -d /y ] && echo apk apk"'
+check "others are refused"   "1 1"       "$(run -v /etc:/x:rshared $IMG true 2>&1 | grep -c rshared) $(run --mount type=bind,src=/etc,dst=/x,bind-propagation=rslave $IMG true 2>&1 | grep -c rslave)"
 t volume rm capopt-v >/dev/null; [ -z "$REAL" ] || DOCKER_HOST=unix://$DOCKER t volume rm capopt-v >/dev/null
 }
 
@@ -120,6 +127,9 @@ both "top"                   "UID PID PPID C STIME TTY TIME CMD sleep 77 PID COM
 both "top, no PID and not running" "1 1" 't create --name capopt-t $I true >/dev/null; t top capopt-t 2>&1 | grep -c "is not running"; off capopt-t; on capopt-t $I sleep 77; t top capopt-t -o comm 2>&1 | grep -c "Couldn.t find PID field in ps output"; off capopt-t'
 both "exec -d with a terminal" "/dev/pts/0" 'on capopt-t $I sleep 77; t exec -dt capopt-t sh -c "tty >/o; yes | head -n 100000; echo end >>/o"; for _ in 1 2 3 4 5 6 7 8 9; do t exec capopt-t grep -q end /o && break; sleep .2; done; t exec capopt-t head -1 /o; off capopt-t'
 both "exec -t"              "/dev/pts/0" 'on capopt-t $I sleep 77; t exec -t capopt-t tty | tr -d "\r"; off capopt-t'
+echo 'stty rows 33 cols 99; docker run --rm --network none -it $I stty size; (sleep 1; stty rows 40 cols 120 </dev/tty) & docker exec -it capopt-t sh -c "stty size; sleep 2; stty size"' >"$d/size"
+both "terminal size of run and exec, and a new one" "33 99 33 99 40 120" 'on capopt-t $I sleep 77; I=$I timeout $((20*SLOW)) script -qec "sh $d/size" /dev/null </dev/null | grep -o "[0-9][0-9 ]*"; off capopt-t'
+on capopt-t $IMG sleep 77; check "stats once, as Python asks for it" "0 1 0 1" "$(for v in False no; do curl -s -m 4 --unix-socket /run/capillary.sock "http://x/containers/capopt-t/stats?stream=$v" >"$d/stats"; echo $? $(grep -o '"read"' "$d/stats" | wc -l); done | xargs)"; off capopt-t
 n=${IMG%:*}
 check "images, patterns"     "1 1 0"     "$(for p in "${n%/*}/alp*:3*" "${n%/*}/alp?ne" 'alp*'; do t images -q "$p" | wc -l; done | xargs)"
 t rmi capopt-p1 capopt-p2 >/dev/null 2>&1; local i; for i in 1 2; do printf "FROM $IMG\nLABEL capopt=prune n=$i\nRUN echo $i >/p\n" | t build -q -t capopt-p$i - >/dev/null 2>&1; sleep 1; done; t create --name capopt-l4 "${b[@]}" capopt-p1 >/dev/null
@@ -143,6 +153,7 @@ both "update"                "134217728 75497472 100000 100000 20 0 50" 'on capo
 both "update, too little"    "Minimum memory limit allowed is 6MB" 'on capopt-m3 $I sleep 60; t update -m 1m capopt-m3 2>&1 | grep -o "Minimum memory limit.*"; off capopt-m3'
 check "disks in stats"       "yes"       "$(t exec capopt-m sh -c 'dd if=/dev/zero of=/z bs=1M count=8 conv=fsync' 2>/dev/null; t stats --no-stream --format '{{.BlockIO}}' capopt-m | grep -q ' / 8.*MB' && echo yes)"
 fi
+both "out of memory"         "137 true 137 false" 'code t run --name capopt-m4 --network none -m 16m --memory-swap 16m $I tail /dev/zero; t inspect -f "{{.State.OOMKilled}} {{.State.ExitCode}}" capopt-m4; off capopt-m4; on capopt-m4 $I sleep 9; t inspect -f "{{.State.OOMKilled}}" capopt-m4; off capopt-m4'
 off capopt-m
 check "the group goes with it" "gone"    "$(ls -d $g/$id $g/*/$id 2>/dev/null || echo gone)"
 }

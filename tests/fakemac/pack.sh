@@ -6,6 +6,6 @@ pack() {
   modprobe -q vhost_vsock; [ -e /dev/vhost-vsock ] || { echo "/dev/vhost-vsock is missing"; exit 1; }
   image=vm/guest/out/Image; [ -s $image ] || image=vm/guest/out/Image.part
   [ -x vm/guest/out/root/usr/bin/guest ] && [ -s $image ] || { echo "run vm/guest/build.sh first"; exit 1; }
-  cp -a vm/guest/out/root "$1/root"; sed '/^mount -t virtiofs users/d' vm/guest/init >"$1/root/init"
+  cp -a vm/guest/out/root "$1/root"; sed '/^mount -t virtiofs/d' vm/guest/init >"$1/root/init"
   (cd "$1/root" && find . | cpio -o -H newc --quiet) >"$1/initrd"; rm -rf "${1:?}/root"
 }

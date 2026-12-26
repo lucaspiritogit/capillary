@@ -2,7 +2,7 @@
 namespace capillary
 
 @derive(std.Json)
-pub struct Exec { id: str, container: str, argv: Vec<str>, env: Vec<str>, cwd: str, user: str, tty: bool, stdin: bool, privileged: bool, caps: u64 = CAPS, limits: Vec<Limit> = [], no_new_privs: bool = false, seccomp: str = "", apparmor: str = "", groups: Vec<str> = [], oom: i64 = 0 }
+pub struct Exec { id: str, container: str, argv: Vec<str>, env: Vec<str>, cwd: str, user: str, tty: bool, stdin: bool, privileged: bool, caps: u64 = CAPS, limits: Vec<Limit> = [], no_new_privs: bool = false, seccomp: str = "", apparmor: str = "", groups: Vec<str> = [], oom: i64 = 0, size: Vec<u64> = [] }
 
 /// Serves requests on one connection until the client leaves.
 /// With a `token`, the connection came over TCP and every call must carry it.
@@ -323,6 +323,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
         s.auto_remove = h.bool_or("AutoRemove", false)?
         set_restart(mut s, h)?
         s.privileged = h.bool_or("Privileged", false)?
+        s.size = console_size(h)?
         s.readonly = h.bool_or("ReadonlyRootfs", false)?
         s.net = h.str_or("NetworkMode", "")?
         if s.net.is_empty() { s.net = "default" }
@@ -341,7 +342,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
             if f.len() == 3 {
                 for o in f[2].split(",") {
                     if o == "ro" { to.ro = true } else if o == "nocopy" { bare.push(to.dst.clone()) }
-                    else if !" rw z Z cached delegated consistent ".contains(" ${o} ") { fail fault(501, "capillary does not support the volume option ${o} yet") }
+                    else if !" rw z Z cached delegated consistent rprivate ".contains(" ${o} ") { fail fault(501, "capillary does not support the volume option ${o} yet") }
                 }
             }
             s.binds.push(to)
@@ -358,7 +359,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
                 let to = bind(from, m.str_or("Target", "")?, m.bool_or("ReadOnly", false)?)?
                 if kind == "bind" && !volume_of(to).is_empty() { fail fault(400, "a bind mount needs an absolute path on the host") }
                 let make = false
-                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint ")?; make = o.bool_or("CreateMountpoint", false)? }
+                if m.opt_field("BindOptions")? is .Some(o) { refuse(o, " CreateMountpoint Propagation ")?; private_only(o.str_or("Propagation", "")?)?; make = o.bool_or("CreateMountpoint", false)? }
                 if kind == "bind" && !make && !exists(to.src) { fail fault(400, "invalid mount config for type \"bind\": bind source path does not exist: ${to.src}") }
                 if m.opt_field("VolumeOptions")? is .Some(o) {
                     refuse(o, " NoCopy Subpath DriverConfig ")?
@@ -393,7 +394,7 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     let lock = lock_volumes()?
     defer { let _ = C.close(lock) }
     free_name(s.name)?
-    for b in s.binds { if !volume_of(b).is_empty() { make_volume(volume_of(b), "{}")? } else if b.src != "tmpfs" && !exists(b.src) { mkdirs(b.src) } }
+    for b in s.binds { if !volume_of(b).is_empty() { make_volume(volume_of(b), VolumeInfo {})? } else if b.src != "tmpfs" && !exists(b.src) { mkdirs(b.src) } }
     let dir = cdir(s.id)
     mkdirs(dir)
     if s.open_stdin { let _ = must(try C.mkfifo(z("${dir}/stdin"), 384), "make stdin")? }
@@ -406,6 +407,9 @@ fn create(want: str, platform: str, body: [u8]) -> Spec needs { C, std.sys.Fs } 
     s
 }
 
+/// What is mounted later below a folder of this computer does not show in the container, and the other way around.
+fn private_only(how: str) fails { Fault } { if !" rprivate  ".contains(" ${how} ") { fail fault(501, "capillary does not support the propagation ${how} yet, only rprivate") } }
+
 /// A host path is used as it is; a bare name is a volume kept by the engine, and so is no name at all.
 fn bind(src: str, dst: str, ro: bool) -> Bind needs { C, std.sys.Fs } fails { Fault } {
     if !dst.starts_with("/") || std.path.normalize(dst) == "/" { fail fault(400, "invalid mount target: ${dst}") }
@@ -416,10 +420,30 @@ fn bind(src: str, dst: str, ro: bool) -> Bind needs { C, std.sys.Fs } fails { Fa
 fn host_path(path: str) -> str needs { C, std.sys.Fs } fails { Fault } {
     // Programs that manage containers, such as Traefik, look for the engine here. It is this one, unless Docker is there as well.
     if (path == "/var/run/docker.sock" || path == "/run/docker.sock") && (on_mac() || !exists(path)) { return SOCK }
+    // Others, such as Testcontainers, take the path from the address where they reached the engine, which on a Mac is the Mac's.
+    if on_mac() && path.ends_with("/.capillary/capillary.sock") { return SOCK }
     if path.starts_with(vdir("")) { return vdir(volume_name(sub(path, vdir("").len(), path.len()))?) }
-    // In the VM on a Mac, any other folder would be the VM's own and not the Mac's.
-    if exists("/run/on-mac") && path != "/Users" && !path.starts_with("/Users/") { fail fault(400, "cannot mount ${path}: on a Mac, only folders below /Users can be mounted") }
-    path.clone()
+    if on_mac() { mac_path(path)? } else { path.clone() }
+}
+
+/// Where a folder of the Mac is in the VM, without links, because one can lead to a folder that is the VM's own and not the Mac's.
+/// The end of the path may not be there yet. The guest's init script shares these folders, and links /tmp and /var/folders to them.
+fn mac_path(path: str) -> str needs { C, std.sys.Fs } fails { Fault } {
+    let at = path.clone()
+    let rest = ""
+    loop {
+        if (try std.sys.Fs.resolve(at)) is .Ok(real) {
+            let full = "${real}${rest}"
+            for d in ["/Users", "/private/tmp", "/private/var/folders"] { if full == d || full.starts_with("${d}/") { return full } }
+            break
+        }
+        // A link to something that the VM does not have.
+        if (try std.sys.Fs.lstat(at)).is_ok() { break }
+        let up = std.path.parent(at) ?? "/"
+        rest = "${sub(at, if up == "/" { 0 } else { up.len() }, at.len())}${rest}"
+        at = up
+    }
+    fail fault(400, "cannot mount ${path}: on a Mac, only what is in /Users, /tmp or /var/folders can be mounted")
 }
 
 fn merge(base: Vec<str>, over: Vec<str>) -> Vec<str> {
@@ -542,7 +566,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
     } else if r.method == "GET" && what == "logs" {
         send_log(conn, r, s, mut carry)?
     } else if r.method == "GET" && what == "stats" {
-        watch(conn, s, param(r, "stream") != "0" && param(r, "stream") != "false", flag(r, "one-shot"))?
+        watch(conn, s, flag_or(r, "stream", true), flag(r, "one-shot"))?
     } else if r.method == "POST" && what == "start" {
         if paused(s.id) { fail fault(409, "container ${s.name} is paused: unpause it instead") }
         if pid_of(s.id) > 0 { send(conn, 304, json, "")? } else { start(s)?; send(conn, 204, json, "")? }
@@ -601,6 +625,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         if !c.str_or("WorkingDir", "")?.is_empty() { e.cwd = c.str_or("WorkingDir", "")? }
         if !c.str_or("User", "")?.is_empty() { e.user = c.str_or("User", "")? }
         if e.tty && !has(e.env, "TERM=") { e.env.push("TERM=xterm") }
+        e.size = console_size(c)?
         // Clients ask for the exit code after the end, so these files stay for a minute.
         for f in (try std.sys.Fs.list("${ROOT}/execs")).ok() ?? [] {
             if f.name.ends_with(".exit") { if (try std.sys.Fs.lstat("${ROOT}/execs/${f.name}")) is .Ok(st) { if aged(st) { drop_exec(sub(f.name, 0, f.name.len() - 5)) } } }
@@ -651,6 +676,19 @@ fn health_config(h: Option<Health>, signal: str) -> str {
     out
 }
 
+/// The height and width that a client wants for a new terminal, or nothing.
+fn console_size(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("ConsoleSize")? else { return [] }
+    if v.kind()? is .Null { return [] }
+    let size = v.decode<Vec<u64>>()?
+    if size.len() == 2 { size } else { [] }
+}
+
+/// Gives a new terminal its size before the program starts, because some programs only look once.
+pub fn set_size(pty: i32, size: Vec<u64>) needs { C } {
+    if size.len() == 2 { let _ = (try C.winsize(pty, 0x5414, WinSz { rows: (size[0] & 65535).to_u16(), cols: (size[1] & 65535).to_u16(), x: 0, y: 0 })).ok() }
+}
+
 fn resize(pid: i32, r: Req) needs { C } {
     if pid <= 0 { return }
     // The program can have put something else in the place of its terminal.
@@ -675,6 +713,8 @@ fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) 
         return false
     }
     if what == "resize" {
+        // Clients send this right after the start, and may be faster.
+        for _ in 0..1000u32 { if exists("${path}.pid") || exists("${path}.exit") { break }; let _ = C.usleep(1000) }
         resize((std.num.parse_i64(slurp("${path}.pid") ?? "0") ?? 0).to_i32(), r)
         send(conn, 200, "application/json", "")?
         return false
@@ -682,6 +722,7 @@ fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) 
     if what != "start" { fail fault(501, "capillary does not support this exec call yet") }
     let c = std.json.Cursor.new(r.body.view_of())
     let pid = pid_ready(e.container)?
+    if !console_size(c)?.is_empty() { e.size = console_size(c)? }
     if c.bool_or("Detach", false)? {
         run_detached(e, pid, path)?
         send(conn, 200, "application/json", "")?
@@ -748,6 +789,19 @@ pub fn enter_with(e: Exec, target: i32, input: i32, out: i32, err: i32, tty: i32
     helper
 }
 
+/// The same for an exec call, whose program's process number goes to a file, for `resize`.
+fn enter_exec(e: Exec, target: i32, input: i32, out: i32, err: i32, tty: i32, path: str) -> i32 needs { C, std.sys.Fs } fails { Fault } {
+    let up = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut up, O_CLOEXEC), "pipe")?
+    let helper = enter_with(e, target, input, out, err, tty, up.w)?
+    let _ = C.close(up.w)
+    let buf: [u8; 16] = [0; 16]
+    let n = C.read(up.r, mut buf) ?? 0
+    let _ = C.close(up.r)
+    spit("${path}.pid", std.text.from_utf8_lossy(buf[0..std.num.max<i64>(n, 0).to_u64()]))?
+    helper
+}
+
 /// Runs one more program inside a running container without a client. Returns once it is there.
 fn run_detached(e: Exec, target: i32, path: str) needs { C, std.sys.Fs } fails { Fault } {
     let up = Pair { r: 0, w: 0 }
@@ -757,9 +811,9 @@ fn run_detached(e: Exec, target: i32, path: str) needs { C, std.sys.Fs } fails {
         let null = C.open(z("/dev/null"), O_RDWR | O_CLOEXEC, 0) ?? -1
         let why = try {
             let pty = if e.tty { terminal_in(target)? } else { -1 }
+            set_size(pty, e.size)
             let tty = if e.tty { open_slave(pty)? } else { -1 }
-            let helper = enter_with(e, target, null, null, null, tty, -1)?
-            spit("${path}.pid", "${helper}")?
+            let helper = enter_exec(e, target, null, null, null, tty, path)?
             let _ = C.close(up.w)
             // Nobody sees the output, but the program would wait at some point if it stayed in the terminal.
             if e.tty { let _ = C.close(tty); let buf: [u8; 4096] = [0; 4096]; while (C.read(pty, mut buf) ?? 0) > 0 {} }
@@ -784,15 +838,15 @@ fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Byt
     let pty: i32 = -1
     if e.tty {
         pty = terminal_in(target)?
+        set_size(pty, e.size)
     } else {
         let _ = must(try C.pipe2(mut i, O_CLOEXEC), "pipe")?
         let _ = must(try C.pipe2(mut o, O_CLOEXEC), "pipe")?
         let _ = must(try C.pipe2(mut x, O_CLOEXEC), "pipe")?
     }
     let tty: i32 = if e.tty { open_slave(pty)? } else { -1 }
-    let helper = enter_with(e, target, i.r, o.w, x.w, tty, -1)?
+    let helper = enter_exec(e, target, i.r, o.w, x.w, tty, path)?
     for fd in [i.r, o.w, x.w, tty] { if fd >= 0 { let _ = C.close(fd) } }
-    spit("${path}.pid", "${helper}")?
     let input = if e.tty { pty } else { i.w }
     let a = if e.tty { pty } else { o.r }
     let b = x.r

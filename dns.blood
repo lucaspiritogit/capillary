@@ -233,6 +233,8 @@ fn answer(c: Served, ask: [u8], tcp: bool) -> Vec<u8> needs { C, std.sys.Fs } {
             if kind == 1 { found.push(bytes4(parse_ip(ip) ?? 0)) } else if parse_ip6(ip) is .Some(a) { found.push(bytes6(a)) }
         }
         return reply(question, 0, if kind == 28 { 28 } else { 1 }, found)
+    } else if mac_names(s).contains(name) {
+        return reply(question, 0, 1, if kind == 1 { [bytes4(parse_ip(host_gateway(s, [])) ?? 0)] } else { [] })
     }
     // A container that has no way out must not get one through name servers either.
     // "No such name" ends the search at once, where a failure (2) makes some programs wait and try again.
@@ -397,7 +399,14 @@ pub fn hosts_file(s: Spec) -> str needs { C, std.sys.Fs } {
         let ip = sub(h, cut + 1, h.len())
         out.push("${if ip == "host-gateway" { host_gateway(s, at) } else { ip }}\t${h[0..cut]}\n")
     }
+    for name in mac_names(s) { out.push("${host_gateway(s, at)}\t${name}\n") }
     out
+}
+
+/// Names for the Mac, as in Docker Desktop. On Linux, Docker does not define them. One that the user set is left out.
+fn mac_names(s: Spec) -> Vec<str> needs { C } {
+    if !on_mac() { return [] }
+    [n.clone() for n in ["host.docker.internal", "gateway.docker.internal"] if !s.hosts.any({ h => lower(h).starts_with("${n}:") })]
 }
 
 /// Where a container reaches the computer it runs on. On a Mac that is the gateway of the VM.

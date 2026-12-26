@@ -1,32 +1,40 @@
 #!/bin/bash
 # Builds the Linux guest that Capillary runs on a Mac: vm/guest/out/Image and vm/guest/out/initrd.
-# Needs only Blood, curl, the Xcode command line tools, and GitHub's gh for the kernel. Nothing downloaded is run here.
+# Needs only Blood, the Xcode command line tools, and GitHub's gh for the downloads. Nothing downloaded is run here.
 set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
-url=https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
 mkdir -p out/apk
 rm -rf out/alpine out/root out/musl out/src
 mkdir -p out/alpine out/root out/musl/usr/lib out/src
 
-# Alpine packages, checked against packages.txt, then unpacked over each other as on a real system.
+# Gets the file that a list names, with its hash, from the releases of this repository, unless it is already in out/apk. Sets f to it.
+fetch() {
+    read -r sum name <"$1"
+    f=out/apk/$name
+    [ -f "$f" ] || { gh release download "${name%.*}" -R lucaspiritogit/capillary -p "$name" --clobber -O "$f.part" && mv "$f.part" "$f"; } || {
+        rm -f "$f.part"
+        echo "Could not download $name. The repository is private, so this needs GitHub's gh, signed in to an account that can read it:" \
+            "brew install gh, then gh auth login. Or copy it to vm/guest/out/apk. vm/kernel/build.sh makes the kernel." >&2
+        exit 1
+    }
+    echo "$sum  $f" | shasum -a 256 -c - >/dev/null || { echo "vm/guest/$f does not have the expected contents. Remove it to download it again" >&2; exit 1; }
+}
+
+# Alpine packages, checked against packages.txt, then unpacked over each other as on a real system. All of them are in one archive in
+# a release, because Alpine deletes old versions. For newer ones, put the files from https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
+# into out/apk and their hashes into packages.txt. Then make packages-N.tar of them, and put its hash into packages.sha256.
+for f in $(sed "s|.* \(.*\)|out/apk/\1.apk|" packages.txt); do
+    [ -f "$f" ] || { fetch packages.sha256; tar -xf "$f" -C out/apk; break; }
+done
 while read -r sum name; do
     f=out/apk/$name.apk
-    [ -f "$f" ] || { curl -fsS -o "$f.part" "$url/$name.apk" && mv "$f.part" "$f"; }
     echo "$sum  $f" | shasum -a 256 -c - >/dev/null || { rm -f "$f"; echo "$name does not have the expected contents" >&2; exit 1; }
     tar -xf "$f" -C out/alpine
 done <packages.txt
 
-# The kernel, which ../kernel/build.sh makes on Linux. It is in the releases of this repository, or already in out/apk.
-read -r sum name <../kernel/release.sha256
-f=out/apk/$name
-[ -f "$f" ] || { gh release download "${name%.gz}" -R lucaspiritogit/capillary -p "$name" --clobber -O "$f.part" && mv "$f.part" "$f"; } || {
-    rm -f "$f.part"
-    echo "Could not download the kernel $name. The repository is private, so this needs GitHub's gh, signed in to an account that can read it:" \
-        "brew install gh, then gh auth login. Or make the kernel with vm/kernel/build.sh and copy it to vm/guest/out/apk." >&2
-    exit 1
-}
-echo "$sum  $f" | shasum -a 256 -c - >/dev/null || { echo "vm/guest/$f does not have the contents that vm/kernel/release.sha256 names. Remove it to download it again" >&2; exit 1; }
+# The kernel, which ../kernel/build.sh makes on Linux.
+fetch ../kernel/release.sha256
 gunzip -c "$f" >out/Image.part
 
 # Blood links static Linux programs by itself, given a C library.

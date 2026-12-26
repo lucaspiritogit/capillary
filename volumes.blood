@@ -2,7 +2,9 @@
 /// volume was made and its labels in `volume-info/NAME.json`.
 namespace capillary
 
-@derive(std.Json) struct VolumeInfo { created: i64, labels: str }
+/// `opts` are the driver's options as the user gave them. With some, `src` is a folder that the volume stands for, or `tmpfs` for
+/// files in memory with the options `how`.
+@derive(std.Json) struct VolumeInfo { created: i64 = 0, labels: str = "{}", opts: str = "{}", src: str = "", how: str = "" }
 
 pub fn vdir(name: str) -> str { "${ROOT}/volumes/${name}" }
 
@@ -29,9 +31,9 @@ pub fn lock_volumes() -> i32 needs { C } fails { Fault } {
 }
 
 /// Makes a volume unless it is already there.
-pub fn make_volume(name: str, labels: str) needs { C, std.sys.Fs } fails { Fault } {
+pub fn make_volume(name: str, info: VolumeInfo) needs { C, std.sys.Fs } fails { Fault } {
     if exists(vdir(name)) { return }
-    spit(info_path(name), std.json.encode<VolumeInfo>(VolumeInfo { created: C.time(0), labels: labels.clone() }))?
+    spit(info_path(name), std.json.encode<VolumeInfo>(VolumeInfo { created: C.time(0), ..info.clone() }))?
     mkdirs(vdir(name))
     emit("volume", "create", name, [("driver", "local")])
 }
@@ -66,7 +68,8 @@ pub fn fill_volumes(s: Spec, skip: Vec<str>) needs { C, std.sys.Fs } fails { Fau
     let todo: Vec<Bind> = []
     for b in s.binds {
         if volume_of(b).is_empty() || skip.contains(b.dst) { continue }
-        if ((try std.sys.Fs.list(b.src)).ok() ?? []).is_empty() { todo.push(b.clone()) }
+        let other = info_of(volume_of(b)).src
+        if other != "tmpfs" && ((try std.sys.Fs.list(if other.is_empty() { b.src } else { other })).ok() ?? []).is_empty() { todo.push(b.clone()) }
     }
     if todo.is_empty() { return }
     for d in ["upper", "work", "merged"] { mkdirs("${cdir(s.id)}/${d}") }
@@ -123,12 +126,27 @@ fn mounts(s: Spec) -> str {
 
 /// Volumes from before there was an info file have no date and no labels.
 fn info_of(name: str) -> VolumeInfo needs { C } {
-    std.json.decode<VolumeInfo>(slurp(info_path(name)) ?? "") ?? VolumeInfo { created: 0, labels: "{}" }
+    std.json.decode<VolumeInfo>(slurp(info_path(name)) ?? "") ?? VolumeInfo {}
+}
+
+/// Reads the options of Docker's `local` driver, for a folder elsewhere or for files in memory.
+fn volume_options(c: std.json.Cursor) -> VolumeInfo needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let all = entries(c, "DriverOpts")?
+    if all.is_empty() { return VolumeInfo {} }
+    let v = Map.new<str, str>()
+    for o in all { if !" type o device ".contains(" ${o.0} ") { fail fault(400, "invalid option: \"${o.0}\"") }; v.insert(o.0.clone(), o.1.clone()) }
+    for k in ["type", "device"] { if (v.get(k) ?? "").is_empty() { fail fault(400, "missing required option: \"${k}\"") } }
+    let (kind, how, device) = (v.get("type") ?? "", v.get("o") ?? "", v.get("device") ?? "")
+    let opts = std.json.encode<std.Map<str, str>>(v)
+    if kind == "tmpfs" { let _ = tmpfs(how)?; return VolumeInfo { opts, src: "tmpfs", how: how.clone() } }
+    if (kind != "none" && kind != "bind") || (how != "bind" && how != "rbind") { fail fault(501, "capillary only supports volumes with type=none and o=bind, or with type=tmpfs, and not with type=${kind} and o=${how}") }
+    if !device.starts_with("/") { fail fault(400, "the device of a volume must be an absolute path, and not ${device}") }
+    VolumeInfo { opts, src: host_path(std.path.normalize(device))? }
 }
 
 fn describe(name: str) -> str needs { C } {
     let i = info_of(name)
-    "{\"Name\":${q(name)},\"Driver\":\"local\",\"Mountpoint\":${q(vdir(name))},\"CreatedAt\":${q(if i.created == 0 { "" } else { rfc3339(i.created) })},\"Labels\":${i.labels},\"Scope\":\"local\",\"Options\":{}}"
+    "{\"Name\":${q(name)},\"Driver\":\"local\",\"Mountpoint\":${q(vdir(name))},\"CreatedAt\":${q(if i.created == 0 { "" } else { rfc3339(i.created) })},\"Labels\":${i.labels},\"Scope\":\"local\",\"Options\":${i.opts}}"
 }
 
 fn all_volumes() -> Vec<str> needs { std.sys.Fs } {
@@ -174,11 +192,12 @@ pub fn volume_call(conn: i32, r: Req, name: str) needs { C, std.sys.Fs } fails {
         let c = std.json.Cursor.new(r.body.view_of())
         let driver = c.str_or("Driver", "")?
         if !driver.is_empty() && driver != "local" { fail fault(501, "capillary only supports the local volume driver") }
-        if keys(c, "DriverOpts")?.len() > 0 { fail fault(501, "capillary does not support volume options yet") }
+        let info = volume_options(c)?
         let want = c.str_or("Name", "")?
         let made = if want.is_empty() { new_id()? } else { volume_name(want)? }
         let labels = match c.opt_field("Labels")? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "{}" }
-        make_volume(made, if labels == "null" { "{}" } else { labels })?
+        if labels != "null" { info.labels = labels }
+        make_volume(made, info)?
         send(conn, 201, json, describe(made))?
     } else if r.method == "POST" && name == "prune" {
         let all = false

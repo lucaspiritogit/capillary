@@ -329,6 +329,14 @@ fn figure(id: str, file: str, name: str) -> u64 needs { C } {
     0
 }
 
+/// True if the kernel ended a process of a container because there was no memory left, for the container or at all.
+pub fn ran_out(id: str) -> bool needs { C, std.sys.Fs } {
+    let all = folders(id)
+    if all.is_empty() { return false }
+    for l in (slurp("${all[0]}/${if unified() { "memory.events" } else { "memory.oom_control" }}") ?? "").lines() { if l.starts_with("oom_kill ") { return l != "oom_kill 0" } }
+    false
+}
+
 /// What a container reads from and writes to disks, in the form of `docker stats`.
 pub fn disk_traffic(id: str) -> str needs { C } {
     let out: Vec<str> = []

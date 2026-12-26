@@ -10,7 +10,7 @@ services:
     extra_hosts: ["far:10.1.2.3"]
     init: true
     tmpfs: ["/run:size=1m"]
-    volumes: ["kept:/kept", {type: tmpfs, target: /mem, tmpfs: {size: 2097152, mode: 01777}}]
+    volumes: ["kept:/kept", "memory:/memory", {type: tmpfs, target: /mem, tmpfs: {size: 2097152, mode: 01777}}]
     ulimits: {nofile: {soft: 1000, hard: 2000}}
     shm_size: 10m
     cap_drop: [ALL]
@@ -25,6 +25,6 @@ services:
   beat: {<<: *small, command: "sh -c 'sleep 1; touch /ok; exec sleep 1000'", healthcheck: {test: test -f /ok, interval: 200ms, retries: 100}}
   many: {<<: *small, deploy: {resources: {limits: {cpus: "0.25", memory: 30M, pids: 40}, reservations: {memory: 10M}}}}
   extra: {<<: *small, profiles: [more]}
-volumes: {kept: {}}
+volumes: {kept: {}, memory: {driver_opts: {type: tmpfs, device: tmpfs, o: size=3m}}}
 configs: {conf: {file: ./file.env}, inline: {content: "in the file"}}
 secrets: {password: {file: ./password}}
