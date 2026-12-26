@@ -8,8 +8,9 @@ namespace capillary
 @derive(std.Json) pub struct Form { kind: str, digest: str, size: u64, diff: str }
 
 /// What is known about a layer: the registry and repository it came from, and the blobs that hold it. The
-/// first one is the original. It is `sure` if this engine has itself seen the archive that `diff` stands for.
-@derive(std.Json) pub struct Kept { from: str = "", forms: Vec<Form> = [], sure: bool = false }
+/// first one is the original. It is `sure` if this engine has itself seen the archive that `diff` stands for. `bytes` is its size unpacked,
+/// or 0 if nobody has counted yet.
+@derive(std.Json) pub struct Kept { from: str = "", forms: Vec<Form> = [], sure: bool = false, bytes: u64 = 0 }
 
 const PLAIN: str = "application/vnd.oci.image.layer.v1.tar"
 const GZIP: str = "application/vnd.oci.image.layer.v1.tar+gzip"
@@ -447,7 +448,7 @@ fn write_blob(key: str, file: str, conn: i32, again: bool) -> Form needs { C, st
             "+${std.json.encode<Form>(Form { kind: if o.raw { PLAIN } else { GZIP }, digest, size: o.size, diff })}"
         } catch {
             Fault { msg, .. } => "-${msg}",
-            std.os.Errno { code } => "-write ${if file.is_empty() { "the archive" } else { file }}: errno ${code}",
+            std.os.Errno { code } => "-write ${if file.is_empty() { "the archive" } else { file }}: ${reason(code)}",
         }
         let _ = (try write_all(p.w, text)).ok()
         C.exit_now(0)

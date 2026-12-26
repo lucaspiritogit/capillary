@@ -5,6 +5,8 @@
 namespace capillary
 
 const NAMES: str = "/var/lib/capillary/dns.sock"
+/// Has the number of that process, so that the daemon notices when it dies.
+const NAMER: str = "/run/capillary.dns"
 
 /// How many questions of one container are answered at the same time. More have to wait, so a container that
 /// asks too much only holds up itself.
@@ -47,17 +49,41 @@ pub fn serve_names(pid: i32) needs { C, std.sys.Fs } fails { Fault } {
     fail fault(500, "could not serve container names")
 }
 
+/// Called when any child of the daemon has ended. If it was the server and did not end by itself, every running container has lost its
+/// names, so another one takes over. One that cannot work must not be started again and again without a pause.
+pub fn server_gone(pid: i32, broke: bool) needs { C, std.sys.Fs } {
+    if (slurp(NAMER) ?? "") != "${pid}" { return }
+    let _ = (try C.unlink(z(NAMER))).ok()
+    let me = C.getpid()
+    if !broke || (C.fork() ?? -1) != 0 { return }
+    end_with(me)
+    close_rest(-1, -1, -1)
+    let _ = C.usleep(50000)
+    if (try lock_nets()) is .Ok(_) { for id in running() { if asks(id) { let _ = (try serve_names(pid_of(id))).ok(); break } } }
+    C.exit_now(0)
+}
+
+/// True if a running container is on a network where containers have names. One without an address will ask by itself: before there is
+/// one, answers would come from 127.0.0.1.
+fn asks(id: str) -> bool needs { C, std.sys.Fs } {
+    let .Some(s) = load_spec(id) else { return false }
+    !addresses(id).is_empty() && endpoints(s).any({ e => custom(e.net) })
+}
+
 fn serve_all(door: i32) needs { C, std.sys.Fs } {
+    let _ = (try spit(NAMER, "${C.getpid()}")).ok()
     let home = C.open(z("/proc/self/ns/net"), O_RDONLY | O_CLOEXEC, 0) ?? -1
     let all: Vec<Served> = []
-    // Usually nobody is there yet. If an earlier server was killed, this one takes over. A container without an
-    // address will ask by itself: before there is one, answers would come from 127.0.0.1.
+    // Usually nobody is there yet. If an earlier server was killed, this one takes over, as soon as those who worked for it have let go
+    // of the port.
     for id in running() {
-        let .Some(s) = load_spec(id) else { continue }
-        for e in endpoints(s) {
-            if custom(e.net) && !addresses(id).is_empty() { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) }; break }
+        for _ in 0..10u32 {
+            if !asks(id) { break }
+            if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c); break }
+            let _ = C.usleep(10000)
         }
     }
+    let me = C.getpid()
     let buf: [u8; 4096] = [0; 4096]
     loop {
         let set: Vec<PollFd> = [pollfd(door)]
@@ -91,7 +117,7 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
                 if n > 0 {
                     let kid = C.fork() ?? -1
                     if kid == 0 {
-                        only(all, i, door)
+                        only(all, i, door, me)
                         let said = answer(all[i], buf[0..n.to_u64()], false)
                         if said.len() > 0 { let _ = (try C.sendto(all[i].udp, said, 0, from)).ok() }
                         C.exit_now(0)
@@ -103,7 +129,7 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
                 let conn = C.accept4(all[i].tcp, 0, 0, O_CLOEXEC) ?? -1
                 if conn >= 0 {
                     let kid = C.fork() ?? -1
-                    if kid == 0 { only(all, i, door); talk(all[i], conn); C.exit_now(0) }
+                    if kid == 0 { only(all, i, door, me); talk(all[i], conn); C.exit_now(0) }
                     if kid > 0 { all[i].busy.push(kid) }
                 }
                 if conn >= 0 { let _ = C.close(conn) }
@@ -127,8 +153,10 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
 }
 
 /// In a process that answers for one container: lets go of the others, whose networks would otherwise stay,
-/// and of `door`, where the next server would otherwise seem to be there still.
-fn only(all: Vec<Served>, mine: u64, door: i32) needs { C } {
+/// and of `door`, where the next server would otherwise seem to be there still. It also ends with the server `me`, because the next one
+/// could not open the port again.
+fn only(all: Vec<Served>, mine: u64, door: i32, me: i32) needs { C } {
+    end_with(me)
     let _ = C.close(door)
     for i in 0..all.len() { if i != mine { for fd in [all[i].life, all[i].udp, all[i].tcp] { let _ = C.close(fd) } } }
     let _ = C.alarm(20)
@@ -140,11 +168,14 @@ fn serve_one(id: str, pid: i32, home: i32) -> Served needs { C } fails { Fault }
     let ns = must(try C.open(z("/proc/${pid}/ns/net"), O_RDONLY | O_CLOEXEC, 0), "open network")?
     let _ = must(try C.setns(ns, NEWNET), "enter network")?
     let _ = C.close(ns)
-    let c = Served { id: id.clone(), life, udp: C.socket(2, 2 | O_CLOEXEC, 0) ?? -1, tcp: C.socket(2, 1 | O_CLOEXEC, 0) ?? -1 }
+    // 2048 is for not waiting: a client can be gone again before it is accepted.
+    let c = Served { id: id.clone(), life, udp: C.socket(2, 2 | O_CLOEXEC, 0) ?? -1, tcp: C.socket(2, 1 | O_CLOEXEC | 2048, 0) ?? -1 }
     // Staying in the container's network would send everybody's questions through it.
     if (try C.setns(home, NEWNET)) is .Err(_) { C.exit_now(1) }
     let at = sockaddr("127.0.0.11", 53)
     let done = try {
+        // The connections of an earlier server may not be quite over.
+        let _ = C.sockopt(c.tcp, 1, 2, Word { v: 1 }, 4)?
         for fd in [c.udp, c.tcp] {
             // The address only exists once the container brings up its loopback device (IP_FREEBIND).
             let _ = C.sockopt(fd, 0, 15, Word { v: 1 }, 4)?
@@ -354,9 +385,10 @@ fn reverse(s: Spec, ip: str) -> Option<str> needs { C, std.sys.Fs } {
     .None
 }
 
-/// The name servers for outside names: the container's own choice, or the host's.
-fn servers(s: Spec) -> Vec<str> needs { C } {
-    if s.dns.len() > 0 { return s.dns.clone() }
+/// The name servers for outside names: the container's own choice, that of the settings, or the host's.
+fn servers(of: Spec) -> Vec<str> needs { C } {
+    let s = with_names(of)
+    if s.dns.len() > 0 { return s.dns }
     let out: Vec<str> = []
     for l in (slurp("/etc/resolv.conf") ?? "").lines() {
         let f = [w.clone() for w in l.replace("\t", " ").split(" ") if !w.is_empty()]
@@ -366,7 +398,8 @@ fn servers(s: Spec) -> Vec<str> needs { C } {
 }
 
 /// The container's /etc/resolv.conf.
-pub fn resolv_conf(s: Spec) -> str needs { C } {
+pub fn resolv_conf(of: Spec) -> str needs { C } {
+    let s = with_names(of)
     let base = host_resolvers(s)
     let named = false
     for e in endpoints(s) { if custom(e.net) { named = true } }
@@ -433,7 +466,7 @@ fn check_names(s: Spec) fails { Fault } {
     for ip in s.dns { if parse_ip(ip).is_none() && !(asks && parse_ip6(ip).is_some()) { fail fault(if parse_ip6(ip).is_some() { 501 } else { 400 }, if parse_ip6(ip).is_some() { "the default network has no IPv6, so its containers cannot use the name server ${ip}: use one made with network create" } else { "invalid name server: ${ip}" }) } }
     for h in s.hosts {
         let cut = h.find(":") ?? 0
-        let ip = sub(h, cut + 1, h.len())
+        let ip = if cut == 0 { "" } else { sub(h, cut + 1, h.len()) }
         if cut == 0 || h.contains(" ") || h.contains("\n") || h.contains("\t") || !(ip == "host-gateway" || parse_ip(ip).is_some() || ip.contains(":")) { fail fault(400, "invalid extra host: ${h}") }
     }
     for v in [s.dns_search.clone(), s.dns_options.clone()] { for t in v { if t.contains("\n") { fail fault(400, "invalid DNS option: ${t}") } } }
@@ -441,8 +474,80 @@ fn check_names(s: Spec) fails { Fault } {
 
 /// Writes the name files of a running container again, in place, after its networks changed.
 pub fn refresh(s: Spec) needs { C, std.sys.Fs } {
-    for f in [("resolv.conf", resolv_conf(s)), ("hosts", hosts_file(s))] {
-        let fd = C.open(z("${cdir(s.id)}/${f.0}"), O_WRONLY | O_TRUNC | O_CLOEXEC, 0) ?? -1
-        if fd >= 0 { let _ = (try write_all(fd, f.1)).ok(); let _ = C.close(fd) }
+    write_names(s.id, "resolv.conf", resolv_conf(s))
+    write_names(s.id, "hosts", hosts_file(s))
+}
+
+fn write_names(id: str, name: str, text: str) needs { C, std.sys.Fs } {
+    let fd = C.open(z("${cdir(id)}/${name}"), O_WRONLY | O_TRUNC | O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return }
+    let _ = (try write_all(fd, text)).ok()
+    let _ = C.close(fd)
+    if name == "resolv.conf" { let _ = (try spit("${cdir(id)}/${GIVEN}", text)).ok() }
+}
+
+// ---- New name servers of this computer, after a change of Wi-Fi or VPN
+
+/// What the engine itself has written last into a container's resolv.conf.
+pub const GIVEN: str = "resolv.last"
+
+/// Has `ino` tell when the name servers of this computer change. The file can be a link, so that is about both ends of it. One that was
+/// replaced has to be watched anew.
+pub fn watch_resolvers(ino: i32) needs { C, std.sys.Fs } {
+    // Files in it that were written, made or moved there.
+    let _ = (try C.inotify_add(ino, z("/etc"), 392)).ok()
+    for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        // Written, replaced or removed.
+        if (try C.inotify_add(ino, z(f), 3084)).is_ok() { continue }
+        // It is away, so the folder behind the link has to tell when it is back. That may just have happened.
+        let to = std.sys.Fs.read_link(f) ?? f
+        if to.contains("/") { let _ = (try C.inotify_add(ino, z("${if to.starts_with("/") { "" } else { "/etc/" }}${sub(to, 0, to.rfind("/") ?? 0)}/"), 392)).ok() }
+        let _ = (try C.inotify_add(ino, z(f), 3084)).ok()
+    }
+}
+
+/// Reads what an inotify descriptor has to say: whether something happened in the folder `plans`, and to the name servers.
+pub fn take_news(ino: i32, plans: i32) -> (bool, bool) needs { C } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = (C.read(ino, mut buf) ?? 0).to_u64()
+    let (due, names) = (false, false)
+    let at: u64 = 0
+    // Each event has the number of what is watched, 8 bytes that do not matter here, the length of a name, and that name with zeros after it.
+    while at + 16 <= n {
+        let size = number_at(buf, at + 12, 4)
+        let what = number_at(buf, at, 4)
+        // This number says that some events were lost.
+        if what == plans.to_u64() || what == 0xffffffff { due = true }
+        // Without a name, it is about a file and not about a folder. A link can lead to another name, such as stub-resolv.conf.
+        if size == 0 || std.bytes.find(buf, at + 16, at + 16 + size, "resolv.conf\0") < at + 16 + size { names = true }
+        at = at + 16 + size
+    }
+    (due, names)
+}
+
+/// Gives the running containers the new name servers. One with a file that somebody has changed, or with servers of its own, keeps it.
+pub fn renew_resolvers() needs { C, std.sys.Fs } {
+    for id in running() {
+        let .Some(s) = load_spec(id) else { continue }
+        if !s.dns.is_empty() { continue }
+        let old = slurp("${cdir(id)}/${GIVEN}") ?? ""
+        let new = resolv_conf(s)
+        if !old.is_empty() && new != old && still_has("${cdir(id)}/resolv.conf", old) { write_names(id, "resolv.conf", new) }
+    }
+}
+
+/// Whether this is what a file holds. A container can make it as large as it likes, so nothing is read after the first difference.
+fn still_has(path: str, text: str) -> bool needs { C } {
+    let want = std.bytes.of_str(text)
+    let fd = C.open(z(path), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return false }
+    defer { let _ = C.close(fd) }
+    let buf: [u8; 4096] = [0; 4096]
+    let at: u64 = 0
+    loop {
+        let n = (C.read(fd, mut buf) ?? 0).to_u64()
+        if n == 0 { return at == want.len() }
+        if at + n > want.len() || !buf[0..n].eq(want[at..at + n]) { return false }
+        at = at + n
     }
 }

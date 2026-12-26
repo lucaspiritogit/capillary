@@ -29,6 +29,7 @@ pub fn parse_ref(name: str) -> Ref fails { Fault } {
         if tag == "latest" { tag = sub(rest, c + 1, rest.len()) }
         rest = sub(rest, 0, c)
     }
+    if !name.contains("@") && (tag.contains(":") || tag.contains("/")) { fail fault(400, "invalid image name") }
     if hub && !rest.contains("/") { rest = "library/${rest}" }
     Ref { host, repo: rest, tag }
 }
@@ -144,6 +145,7 @@ fn read_config(text: str, name: str, cid: str, said: str) -> (Image, Vec<str>) f
         env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
         cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?, labels, ports: keys(c, "ExposedPorts")?, volumes: keys(c, "Volumes")?,
         health: health_in(c, strs(c, "Shell")?)?, stop_signal: c.str_or("StopSignal", "")?, plat: noted(plat),
+        onbuild: strs(c, "OnBuild")?, shell: strs(c, "Shell")?,
     }
     (img, inside)
 }
@@ -151,9 +153,8 @@ fn read_config(text: str, name: str, cid: str, said: str) -> (Image, Vec<str>) f
 /// Downloads an image, for a platform if one is given. Progress goes to `conn` as Docker's JSON lines.
 pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs { C, std.sys.Fs } fails { Fault } {
     let ref = parse_ref(name)?
-    let r = remote(ref, logins, "pull")?
-    let m = read_from(mut r, "manifests/${ref.tag}", MANIFESTS)?
-    checked(m, ref.tag, "image ${name}")?
+    let from = sources(ref, logins)?
+    let m = read_from(mut from, "manifests/${ref.tag}", MANIFESTS, ref.tag, "image ${name}", conn)?
     let digest = sha(m.body.view_of())
     let text = ""
     let img = try {
@@ -163,15 +164,13 @@ pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs
             let d = one.digest.clone()
             said = one.plat.clone()
             if !is_digest(d) { fail fault(502, "bad manifest digest") }
-            m = read_from(mut r, "manifests/${d}", MANIFESTS)?
-            checked(m, d, "manifest")?
+            m = read_from(mut from, "manifests/${d}", MANIFESTS, d, "manifest", conn)?
         }
         let man = std.json.Cursor.new(m.body.view_of())
         let cid = man.field("config")?.field("digest")?.as_str()?
         if !is_digest(cid) { fail fault(502, "bad image config digest") }
         let layers = man.field("layers")?.decode<Vec<Layer>>()?
-        let conf = read_from(mut r, "blobs/${cid}", "")?
-        checked(conf, cid, "image config")?
+        let conf = read_from(mut from, "blobs/${cid}", "", cid, "image config", conn)?
         text = conf.body.to_str() ?? ""
         let (img, inside) = read_config(text, name, cid, said)?
         // Without a wish, an image for one other platform is taken as it is. Running it can need an emulator.
@@ -184,7 +183,7 @@ pub fn pull(name: str, asked: str, conn: i32, logins: Vec<Login>) -> Image needs
         }
         img.name = canonical(name)
         img.digest = digest
-        img.layers = fetch_layers(layers, inside, r, "${ref.host}/${ref.repo}", conn)?
+        img.layers = fetch_layers(layers, inside, from, "${ref.host}/${ref.repo}", conn)?
         img
     } catch {
         std.json.Bad { .. } => fail fault(502, "the registry sent a manifest this engine cannot read"),
@@ -203,8 +202,9 @@ pub fn progress(conn: i32, status: str, id: str) needs { C } {
     let _ = (try chunk(conn, "{\"status\":${q(status)},\"id\":${q(id)}}\r\n")).ok()
 }
 
-/// A layer that is on its way: its process, name and folder.
-struct Job { pid: i32, key: str, tmp: str, kept: Kept }
+/// A layer to fetch. While that goes on, `pid` leads the group of processes that do it, and `news` is where they say how many bytes have
+/// come: `got` so far. All else that they make until the layer is whole is below `tmp`.
+struct Job { l: Layer, key: str, tmp: str, kept: Kept, pid: i32 = 0, news: i32 = -1, got: u64 = 0 }
 
 /// Layers by the digest of their archive, as far as this engine has checked that itself. The same archive can have come compressed in
 /// another way before, or from a file. A digest that only an image claims must not lead here: it could pass off its files as another's.
@@ -226,12 +226,14 @@ pub fn busy_layers() -> Vec<str> needs { C, std.sys.Fs } {
     out
 }
 
-/// Fetches the missing layers side by side, one process each. Returns the names of all.
-fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, r: Remote, from: str, conn: i32) -> Vec<str> needs { C, std.sys.Fs } fails { Fault } {
+/// True if a layer need not be fetched. Older engines left out what now is in the notes and the recipe. Their layers are replaced, if
+/// nothing runs on them.
+fn has_layer(key: str, busy: Vec<str>) -> bool needs { C, std.sys.Fs } { exists("${ROOT}/layers/${key}") && (!kept(key).forms.is_empty() || busy.contains(key)) }
+
+/// Fetches the missing layers side by side. Returns the names of all. If one fails or the client leaves, the others stop too. Those that
+/// are whole by then stay for the next time.
+fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, sources: Vec<Remote>, from: str, conn: i32) -> Vec<str> needs { C, std.sys.Fs } fails { Fault } {
     let jobs: Vec<Job> = []
-    let bad = ""
-    let next: u64 = 0
-    let seen: Vec<str> = []
     let busy = busy_layers()
     let known = known_layers()
     let names: Vec<str> = []
@@ -240,26 +242,138 @@ fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, r: Remote, from: str, conn
         l.diff = inside[i].clone()
         let key = sub(l.digest, 7, 39)
         if !all_there([key.clone()])? { if known.get_cloned(l.diff) is .Some(same) { if all_there([same.clone()])? { key = same.clone() } } }
-        names.push(key.clone())
-        let short = sub(l.digest, 7, 19)
         // An image can have the same layer more than once.
-        if seen.contains(key) { continue }
-        seen.push(key.clone())
-        // Older engines left out what now is in the notes and the recipe. Their layers are replaced, if nothing runs on them.
-        let old = exists("${ROOT}/layers/${key}")
-        if old && (!kept(key).forms.is_empty() || busy.contains(key)) { progress(conn, "Already exists", short); continue }
+        let twice = names.contains(key)
+        names.push(key.clone())
+        if twice { continue }
+        let short = sub(l.digest, 7, 19)
+        if has_layer(key, busy) { progress(conn, "Already exists", short); continue }
         progress(conn, "Pulling fs layer", short)
-        // Each one can need memory, so a hostile image must not start hundreds.
-        if jobs.len() - next >= 8 { land(jobs[next], conn, mut bad); next = next + 1 }
-        let tmp = "${ROOT}/tmp/${key}.${C.getpid()}"
-        mkdirs(tmp)
-        let pid = must(try C.fork(), "fork")?
-        if pid == 0 { C.exit_now(try { unpack(r, l, tmp)?; 0 } catch { Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); 1 } }) }
-        jobs.push(Job { pid, key, tmp, kept: Kept { from: from.clone(), sure: true, forms: [Form { kind: l.mediaType.clone(), digest: l.digest.clone(), size: l.size, diff: inside[i].clone() }] } })
+        let form = Form { kind: l.mediaType.clone(), digest: l.digest.clone(), size: l.size, diff: l.diff.clone() }
+        jobs.push(Job { tmp: "${ROOT}/tmp/${key}.${C.getpid()}", kept: Kept { from: from.clone(), sure: true, forms: [form] }, l, key })
     }
-    while next < jobs.len() { land(jobs[next], conn, mut bad); next = next + 1 }
-    if !bad.is_empty() { fail fault(500, bad) }
+    let end = try gather(mut jobs, sources, busy, conn)
+    for j in jobs { if j.pid > 0 { give_up(j) } }
+    end?
     names
+}
+
+/// Does the work, and tells the client how far it is. Sleeps until there is news from a layer or the client leaves.
+fn gather(mut jobs: Vec<Job>, sources: Vec<Remote>, busy: Vec<str>, conn: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let next: u64 = 0
+    let going: Vec<u64> = []
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        // Each one can need memory, so a hostile image must not start hundreds.
+        while going.len() < 8 && next < jobs.len() { start_layer(mut jobs[next], sources, busy)?; going.push(next); next = next + 1 }
+        if going.is_empty() { return }
+        let set: Vec<PollFd> = [pollfd(conn)]
+        for n in going { set.push(pollfd(jobs[n].news)) }
+        let _ = (try C.poll_all(mut set, -1)).ok()
+        if set[0].revents != 0 && (C.read(conn, mut buf) ?? 0) <= 0 { fail fault(499, "the pull was cancelled") }
+        let still: Vec<u64> = []
+        for i in 0..going.len() {
+            let n = going[i]
+            if set[i + 1].revents == 0 { still.push(n); continue }
+            let size = (C.read(jobs[n].news, mut buf) ?? 0).to_u64()
+            // They close it when they are done.
+            if size < 8 { land(mut jobs[n], conn)?; continue }
+            still.push(n)
+            let got = std.bytes.load_u64_le(buf, size - 8)
+            if got == jobs[n].got { continue }
+            jobs[n].got = got
+            if (try chunk(conn, "{\"status\":\"Downloading\",\"progressDetail\":{\"current\":${got},\"total\":${jobs[n].l.size}},\"id\":${q(sub(jobs[n].key, 0, 12))}}\r\n")) is .Err(_) { fail fault(499, "the pull was cancelled") }
+        }
+        going = still
+    }
+}
+
+/// Starts to fetch a layer, in a group of processes of its own, so that all of them can be stopped at once.
+fn start_layer(mut j: Job, sources: Vec<Remote>, busy: Vec<str>) needs { C, std.sys.Fs } fails { Fault } {
+    need_dir(j.tmp)?
+    let p = Pair { r: 0, w: 0 }
+    let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
+    // Without waiting (2048), because a client that reads nothing must not hold up the download.
+    let _ = must(try C.fcntl(p.w, 4, 2048), "pipe")?
+    let me = C.getpid()
+    let pid = must(try C.fork(), "fork")?
+    if pid == 0 {
+        let _ = (try C.setpgid(0, 0)).ok()
+        end_with(me)
+        let _ = C.close(p.r)
+        C.exit_now(try { if bring(sources, j, busy, p.w)? { 0 } else { 2 } } catch { Fault { msg, .. } => { let _ = (try spit("${j.tmp}/note", msg)).ok(); failed(msg) } })
+    }
+    // Both do this, because either can be first.
+    let _ = (try C.setpgid(pid, pid)).ok()
+    let _ = C.close(p.w)
+    j.pid = pid
+    j.news = p.r
+}
+
+/// Fetches one layer and gives it its final place. Returns false if another pull has done so in the meantime.
+fn bring(sources: Vec<Remote>, j: Job, busy: Vec<str>, news: i32) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    let lock = lock_layer(j.key)?
+    defer { let _ = (try C.unlink(z(layer_lock(j.key)))).ok(); let _ = C.close(lock) }
+    if has_layer(j.key, busy) { return false }
+    unpack(sources, j.l, j.tmp, news, lock)?
+    if !put_layer("${j.tmp}/new", j.key, j.kept) { fail fault(500, "could not store a layer") }
+    true
+}
+
+fn layer_lock(key: str) -> str { "${ROOT}/tmp/${key}.lock" }
+
+/// Waits until no other pull is at work on a layer. Whoever is done takes the file of the lock away, so the lock only counts if that is
+/// still there.
+fn lock_layer(key: str) -> i32 needs { C } fails { Fault } {
+    loop {
+        let fd = must(try C.open(z(layer_lock(key)), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open the lock of a layer")?
+        let _ = must(try C.flock(fd, 2), "lock a layer")?
+        if is_file(fd, layer_lock(key)) { return fd }
+        let _ = C.close(fd)
+    }
+}
+
+/// True if an open file is still the one with this name.
+fn is_file(fd: i32, path: str) -> bool needs { C } {
+    let a = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    let b = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    (try C.statx(fd, z(""), 0x1000, 2047, mut a)).is_ok() && (try C.statx(-100, z(path), 256, 2047, mut b)).is_ok() && a.rest[0] == b.rest[0]
+}
+
+/// The end of a layer that has been fetched, or could not be.
+fn land(mut j: Job, conn: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let code = finish(j.pid)
+    j.pid = 0
+    let _ = C.close(j.news)
+    let note = slurp("${j.tmp}/note") ?? ""
+    let _ = (try std.sys.Fs.remove_tree(j.tmp)).ok()
+    if code == 28 { free_layer(j.key); fail fault(500, "unpacking layer ${sub(j.key, 0, 12)}: ${NO_SPACE}") }
+    if code != 0 && code != 2 { free_layer(j.key); fail fault(500, if note.is_empty() { "unpacking a layer failed" } else { note }) }
+    let short = sub(j.key, 0, 12)
+    for l in note.lines() { let _ = (try chunk(conn, "{\"status\":${q("${short}: ${l}")}}\r\n")).ok() }
+    progress(conn, if code == 2 { "Already exists" } else { "Pull complete" }, short)
+}
+
+/// Stops the work on a layer, and takes away what there is of it.
+fn give_up(j: Job) needs { C, std.sys.Fs } {
+    let _ = (try C.kill(-j.pid, 9)).ok()
+    // Until the last of them is gone, they could still write files.
+    let _ = read_fd(j.news)
+    let _ = C.close(j.news)
+    let _ = finish(j.pid)
+    let _ = (try std.sys.Fs.remove_tree(j.tmp)).ok()
+    free_layer(j.key)
+}
+
+/// Takes away the file of a lock whose owner was killed, unless another pull has it by now.
+fn free_layer(key: str) needs { C } {
+    let fd = C.open(z(layer_lock(key)), O_WRONLY | O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return }
+    let mine = false
+    // A killed process that was about to become curl can have it for a moment longer.
+    for _ in 0..10u32 { mine = (try C.flock(fd, 6)).is_ok(); if mine { break }; let _ = C.usleep(2000) }
+    if mine && is_file(fd, layer_lock(key)) { let _ = (try C.unlink(z(layer_lock(key)))).ok() }
+    let _ = C.close(fd)
 }
 
 /// Gives an unpacked layer its final place, and its recipe and notes. One that is there stays, unless an older engine made it.
@@ -268,53 +382,49 @@ pub fn put_layer(tmp: str, key: str, k: Kept) -> bool needs { C, std.sys.Fs } {
     let old = exists(to)
     if old && !kept(key).forms.is_empty() { return true }
     let _ = (try std.sys.Fs.rename("${tmp}.zst", recipe_path(key))).ok()
-    let _ = (try keep_forms(key, k)).ok()
+    let sized = k.clone()
+    sized.bytes = tree_size(tmp)
+    let _ = (try keep_forms(key, sized)).ok()
     if old { let _ = (try std.sys.Fs.rename(to, "${tmp}.old")).ok() }
     let _ = (try std.sys.Fs.rename(tmp, to)).ok()
     exists(to)
 }
 
-/// Waits for a layer and gives it its final place.
-fn land(j: Job, conn: i32, mut bad: str) needs { C, std.sys.Fs } {
-    let note = "${j.tmp}.err"
-    if finish(j.pid) == 0 {
-        if !put_layer(j.tmp, j.key, j.kept) { bad = "could not store a layer" }
-        for l in (slurp(note) ?? "").lines() { let _ = (try chunk(conn, "{\"status\":${q("${sub(j.key, 0, 12)}: ${l}")}}\r\n")).ok() }
-        progress(conn, "Pull complete", sub(j.key, 0, 12))
-    } else {
-        let why = slurp(note) ?? ""
-        bad = if why.is_empty() { "unpacking a layer failed" } else { why }
-    }
-    for f in [note, "${j.tmp}.zst"] { let _ = (try C.unlink(z(f))).ok() }
-    for d in [j.tmp.clone(), "${j.tmp}.old"] { let _ = (try std.sys.Fs.remove_tree(d)).ok() }
-}
+/// The exit code for this reason. On a full disk, there is no room for the reason itself.
+pub fn failed(why: str) -> i32 { if why.contains(NO_SPACE) { 28 } else { 1 } }
 
-/// Streams one layer: download, check, decompress and write, without holding it in memory.
-/// Runs in its own process and locks itself inside `dir` first, so no path can escape it.
-fn unpack(r: Remote, l: Layer, dir: str) needs { C, std.sys.Fs } fails { Fault } {
+/// Streams one layer: download, check, decompress and write, without holding it in memory. The files go to `new` below `dir`, by a process
+/// that locks itself inside of there first, so no path can escape it. What it left out, or why it failed, is in `note`.
+fn unpack(from: Vec<Remote>, l: Layer, dir: str, news: i32, lock: i32) needs { C, std.sys.Fs } fails { Fault } {
+    let new = "${dir}/new"
+    need_dir(new)?
     let p = Pair { r: 0, w: 0 }
     let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
-    let note = must(try C.open(z("${dir}.err"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
-    let recipe = must(try C.open(z("${dir}.zst"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
-    // Another process looks after the download, because this one can start no programs once it is locked in.
+    let note = must(try C.open(z("${dir}/note"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
+    let recipe = must(try C.open(z("${new}.zst"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open")?
+    let me = C.getpid()
     let pid = must(try C.fork(), "fork")?
     if pid == 0 {
-        let _ = C.close(p.r)
-        let my = Remote { base: r.base.clone(), repo: r.repo.clone(), scope: r.scope.clone(), login: r.login.clone(), auth: r.auth.clone() }
-        let code = try { if fetch(mut my, l.digest, l.size, p.w)? { 0 } else { 2 } } catch { Fault { msg, .. } => { let _ = (try write_all(note, msg)).ok(); 1 } }
-        C.exit_now(code)
+        end_with(me)
+        let _ = C.close(p.w)
+        // So that the lock ends with the process that took it.
+        let _ = C.close(lock)
+        // On disk before it gets its final name, so a layer that is there is whole, also after a crash.
+        match try { limit_memory()?; lock_in(new)?; let said = unpack_told(p.r, l, "/", false, recipe, [], news)?.said; sync_disk("/")?; said } {
+            .Ok(said) => { let _ = (try write_all(note, said)).ok(); C.exit_now(0) },
+            .Err(e) => { let _ = (try write_all(note, e.msg)).ok(); C.exit_now(failed(e.msg)) },
+        }
     }
-    let _ = C.close(p.w)
-    limit_memory()?
-    // On disk before it gets its final name, so a layer that is there is whole, also after a crash.
-    let end = try { let said = unpack_in(p.r, l, dir, recipe)?.said; sync_disk("/")?; said }
     let _ = C.close(p.r)
+    // By this process, because the other one can start no programs once it is locked in.
+    let my = from.clone()
+    let sent = try fetch(mut my, l.digest, l.size, p.w)
+    let _ = C.close(p.w)
+    let code = finish(pid)
     // If the download failed, its reason is the better one.
-    if finish(pid) == 1 { C.exit_now(1) }
-    match end {
-        .Ok(said) => { let _ = (try write_all(note, said)).ok(); C.exit_now(0) },
-        .Err(e) => { let _ = (try write_all(note, e.msg)).ok(); C.exit_now(1) },
-    }
+    let _ = sent?
+    if code == 28 { fail fault(502, NO_SPACE) }
+    if code != 0 { fail fault(502, slurp("${dir}/note") ?? "") }
 }
 
 /// No honest layer needs this much memory to unpack.
@@ -325,10 +435,15 @@ fn limit_memory() needs { C } fails { Fault } { let _ = must(try C.setrlimit(9, 
 @derive(std.Json) pub struct Got { said: str = "", digest: str = "", size: u64 = 0, diff: str = "", kind: str = "" }
 
 fn unpack_in(fd: i32, l: Layer, dir: str, recipe: i32) -> Got needs { C } fails { Fault } {
+    lock_in(dir)?
+    unpack_from(fd, l, "/", false, recipe, [])?
+}
+
+/// Locks this process inside of a folder.
+fn lock_in(dir: str) needs { C } fails { Fault } {
     let _ = must(try C.chroot(z(dir)), "chroot")?
     let _ = must(try C.chdir(z("/")), "chdir")?
     let _ = C.umask(0)
-    unpack_from(fd, l, "/", false, recipe)?
 }
 
 /// How an archive is compressed, by its first bytes. What a registry or a client says about that can be wrong.
@@ -397,14 +512,18 @@ pub fn digest_of(mut h: std.crypto.Sha256) -> str {
 pub const MADE_HERE: str = "made here"
 
 /// Unpacks an archive below `into`. With `keep_kind`, a folder and a file never replace each other. `recipe` is where
-/// to write how to make a layer's archive again, or -1.
-pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32) -> Got needs { C } fails { Fault } {
+/// to write how to make a layer's archive again, or -1. An `owner`, which is a user and a group, gets all of it.
+pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32, owner: Vec<u32>) -> Got needs { C } fails { Fault } { unpack_told(fd, l, into, keep_kind, recipe, owner, -1)? }
+
+/// The same, and says at `news` how many bytes have come: at the end, and before that at most five times a second.
+fn unpack_told(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32, owner: Vec<u32>, news: i32) -> Got needs { C } fails { Fault } {
+    let said: i64 = 0
     let h = std.crypto.Sha256.new()
     let inner = std.crypto.Sha256.new()
     let o = opener()
     let layer = !l.digest.is_empty()
     let checked = layer && l.digest != MADE_HERE
-    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer, into: into.clone(), keep_kind, recipe: recipe_to(recipe) }
+    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer, into: into.clone(), keep_kind, recipe: recipe_to(recipe), owner: owner.clone() }
     let buf: [u8; 65536] = [0; 65536]
     let total: u64 = 0
     let plain: Vec<u8> = []
@@ -414,6 +533,12 @@ pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32) -
         let n = must(try C.read(fd, mut buf), "read layer")?.to_u64()
         total = total + n
         if checked && total > l.size { fail fault(502, "a layer is larger than its manifest says") }
+        if news >= 0 && (n == 0 || now_ms() - said >= 200) {
+            said = now_ms()
+            let count: Vec<u8> = []
+            count.push_u64_le(total)
+            let _ = (try C.write(news, count)).ok()
+        }
         if layer { h.update(buf[0..n]) }
         let piece = o.take(buf[0..n])?
         twice = layer && o.known && !(o.kind is .Plain)
@@ -447,7 +572,7 @@ pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32) -
 /// bytes of the current file that came.
 struct Untar {
     tar: tar.Reader, fed: u64, out: i32, cur: tar.Header, layer: bool, into: str, keep_kind: bool, recipe: Recipe, told: u64 = 0,
-    before: Vec<u8> = [], attrs: Vec<(str, Vec<u8>)> = [], open: bool = false, folders: Vec<(str, i64)> = [], devices: u64 = 0, labels: Vec<str> = [], held: u64 = 0,
+    before: Vec<u8> = [], attrs: Vec<(str, Vec<u8>)> = [], open: bool = false, folders: Vec<(str, i64)> = [], devices: u64 = 0, labels: Vec<str> = [], held: u64 = 0, owner: Vec<u32> = [],
 }
 
 fn reader() -> tar.Reader { tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false, max_pax_bytes: 1048576, max_metadata_bytes: 1048576 }) }
@@ -505,6 +630,7 @@ fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
                 w.open = true
                 w.held = 0
                 header.path = std.path.normalize("${w.into}/${std.path.normalize("/${header.path}")}")
+                if !w.owner.is_empty() { header.uid = w.owner[0].to_u64(); header.gid = w.owner[1].to_u64() }
                 w.out = entry(header, w.layer, w.into, w.keep_kind)?
                 w.cur = move header
                 if w.out >= 0 && w.cur.size > 0 { w.recipe.file(w.cur.path, w.cur.size)? }
@@ -591,7 +717,7 @@ fn entry(h: tar.Header, layer: bool, into: str, keep_kind: bool) -> i32 needs { 
     }
     let fd: i32 = -1
     if h.kind is .Directory {
-        if (try C.mkdir(z(path), 493)) is .Err(e) { if keep_kind && !is_folder(path) { fail fault(400, "cannot replace ${path} with a folder: errno ${e.code}") } }
+        if (try C.mkdir(z(path), 493)) is .Err(e) { if is_full(e.code) || (keep_kind && !is_folder(path)) { fail fault(400, "cannot replace ${path} with a folder: ${reason(e.code)}") } }
     } else {
         if keep_kind && is_folder(path) { fail fault(400, "cannot replace the folder ${path} with a file") }
         let _ = (try C.unlink(z(path))).ok()

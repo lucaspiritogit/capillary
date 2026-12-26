@@ -13,8 +13,8 @@ export async function open(program) {
   // Also when a check throws or the test is stopped, no browser may stay behind.
   process.on('exit', () => { kid.kill('SIGKILL'); try { rmSync(home, {recursive: true, force: true, maxRetries: 5}) } catch {} })
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => process.exit(1))
+  let said = '', closing = false
   const port = await new Promise((go, no) => {
-    let said = ''
     kid.stderr.on('data', d => { const m = /ws:\/\/[^:]+:(\d+)\//.exec(said += d); if (m) go(m[1]) })
     kid.on('exit', () => no(Error('the browser ended: ' + said.slice(-500))))
     kid.on('error', no)
@@ -31,6 +31,8 @@ export async function open(program) {
     if (d.method == 'Log.entryAdded' && d.params.entry.level == 'error') errors.push(d.params.entry.text + ' ' + (d.params.entry.url || ''))
     if (d.method == 'Runtime.consoleAPICalled' && d.params.type == 'error') errors.push(d.params.args.map(a => a.value).join(' '))
   }
+  // Without this, the checks would wait forever for a browser that crashed.
+  kid.on('exit', (code, signal) => { if (!closing) { console.log(`FAIL  the browser ended: ${code ?? signal} ${said.slice(-1000)}`); process.exit(1) } })
   const send = (method, params = {}) => new Promise((go, no) => { waits.set(++n, [go, no]); ws.send(JSON.stringify({id: n, method, params})) })
   await Promise.all(['Page.enable', 'Runtime.enable', 'Log.enable'].map(m => send(m)))
   const run = async code => {
@@ -47,12 +49,12 @@ export async function open(program) {
     errors, send, run, key,
     // Waits until some code gives something true, and returns that.
     async until(code, ms = 15000) {
-      for (const end = Date.now() + ms; Date.now() < end; await nap(50)) { const v = await run(code); if (v) return v }
+      for (const end = Date.now() + ms * (process.env.SLOW || 1); Date.now() < end; await nap(50)) { const v = await run(code); if (v) return v }
       throw Error('waited in vain for ' + code)
     },
     size: (width, height, scale = 1, mobile = false) => send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: scale, mobile}),
     type: text => send('Input.insertText', {text}),
     async shot(file) { writeFileSync(file, Buffer.from((await send('Page.captureScreenshot')).data, 'base64')) },
-    async close() { ws.close(); const over = new Promise(go => kid.on('exit', go)); kid.kill(); await over; rmSync(home, {recursive: true, force: true, maxRetries: 5}) },
+    async close() { closing = true; ws.close(); const over = new Promise(go => kid.on('exit', go)); kid.kill(); await over; rmSync(home, {recursive: true, force: true, maxRetries: 5}) },
   }
 }

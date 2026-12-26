@@ -9,11 +9,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { C, std.os.Libc, std.sys.SystemFs } {
         let args = std.os.args()
         if !args.is_empty() && !args[0].starts_with("-") { return command(args) }
-        try { daemon()?; 0 } catch {
+        if args == ["--version"] { return print_out("capillary ${VERSION}\n") }
+        if args == ["--help"] { return print_out("${HELP}\n") }
+        try { if args == ["--link"] { return print_out("${dashboard_link()?}\n") }; daemon()?; 0 } catch {
             Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
         }
     }
 }
+
+/// Prints what somebody asked for.
+fn print_out(text: str) -> u8 needs { C } { if (try write_all(1, text)).is_ok() { 0 } else { 1 } }
 
 /// `capillary ps` and the like. The script takes the place of this process.
 fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
@@ -26,12 +31,17 @@ fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
 
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
     if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
+    let set = config()?
+    let group: Option<u32> = if set.group.is_empty() { .None } else { .Some(group_number(set.group)?) }
+    if set.check { let _ = print_out("The settings are fine.\n"); return }
     protect_self()
-    let port = start_options()?
+    stay_alive()
+    let port = set.dashboard.to_u16()
     // This process holds the output of every container, but the containers get the usual limit.
     let files = Rlimit { soft: 1024, hard: 1024 }
     let _ = (try C.getrlimit(7, mut files)).ok()
     let _ = (try C.setrlimit(7, Rlimit { soft: files.hard, hard: files.hard })).ok()
+    allow_watchers()
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
     for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info", "due", "networks", "recipes", "configs", "caches", "holds"] { mkdirs("${ROOT}/${d}") }
@@ -46,12 +56,18 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     }
     let _ = (try C.unlink(z(SOCK))).ok()
     make_nest()
+    keep_ballast()
     recover()
     let desk = open_desk()?
     let old = C.umask(127)
     let listener = try { std.os.unix_listen(SOCK, 128)? } catch { std.os.Errno { code } => fail fault(500, "cannot listen on ${SOCK}, errno ${code} (run as root)") }
     let _ = C.umask(old)
     defer std.os.close_quiet(move listener)
+    // Only root could open it until here, and it only gets more open once it belongs to the right group.
+    if group is .Some(number) {
+        let _ = must(try C.lchown(z(SOCK), 0, number), "give ${SOCK} to the group ${set.group}")?
+        let _ = must(try C.chmod(z(SOCK), 432), "open ${SOCK} to the group ${set.group}")?
+    }
     let door = listener.borrow().raw_fd()
 
     let _ = C.signal(13, 1)
@@ -74,9 +90,15 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     if page >= 0 {
         let _ = (try C.fcntl(page, 2, 1)).ok()
         // By a process of its own, because every container starts as a copy of this one, which must not know the token.
+        // Only a person may see the link, and not a log that others can read.
+        let open = std.sys.Fs.read_link("/proc/self/fd/2") ?? ""
         let kid = must(try C.fork(), "fork")?
         if kid == 0 {
-            let link = try { "Dashboard: http://127.0.0.1:${port}/#token=${token()?}" } catch { Fault { msg, .. } => "The dashboard does not work: ${msg}" }
+            // This also makes the token if there is none yet, so that nobody has to do that later while others ask for it.
+            let link = try {
+                let t = token()?
+                if open.starts_with("/dev/pts/") || open.starts_with("/dev/tty") { "Dashboard: http://127.0.0.1:${port}/#token=${t}" } else { "Dashboard: sudo capillary --link prints the link to it" }
+            } catch { Fault { msg, .. } => "The dashboard does not work: ${msg}" }
             std.sys.Stdio.eprintln(link)
             C.exit_now(0)
         }
@@ -85,40 +107,62 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         std.sys.Stdio.eprintln("The dashboard is off because port ${port} is taken. Pick another with --dashboard PORT.")
     }
 
+    let names = open_domains(set.domains.to_u16())
+
     // Restarts and health checks are files that say when. A new one wakes this process too.
     let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
-    let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
+    let due = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
+    watch_resolvers(plans)
+    // When containers get new name servers. A change often comes in several steps.
+    let renew: i64 = -1
     let next = run_due(files)
+    note_port(DESK_PORT, if page < 0 { -1 } else { port.to_i64() })
+    note_port(NAME_PORT, if names < 0 { -1 } else { set.domains.to_i64() })
+    tell_systemd("READY=1")
 
     let me = C.getpid()
     let later: i64 = -1
     let buf: [u8; 4096] = [0; 4096]
     // The processes that talk to the dashboard. Every local user can reach its port, so there is a limit to them.
     let guests: Vec<i32> = []
+    // The same for those that show pages of containers. A browser holds up to six connections for each, and more for WebSockets.
+    let visitors: Vec<i32> = []
     // Once it stops: until when containers may take their time.
     let leave: i64 = -1
     while true {
         if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
-        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door)]
-        let fixed = set.len()
-        watch_doors(desk, mut set)
+        if visitors.len() >= 256 { visitors = visitors.filter({ p => (try C.kill(p, 0)).is_ok() }) }
+        watch_doors(mut desk)
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line), pollfd(desk.crowd), pollfd(if visitors.len() < 256 { names } else { -1 })]
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
         if later >= 0 && (nap < 0 || later < nap) { nap = later }
+        if renew >= 0 { let rest = std.num.max<i64>(renew - now_ms(), 0); if nap < 0 || rest < nap { nap = rest } }
         let _ = (try C.poll_all(mut set, nap.to_i32())).ok()
         // Before the end of a container is noticed, because it announced its output before it began.
         hear(mut desk)
-        if set[3].revents != 0 { let _ = (try C.read(plans, mut buf)).ok() }
-        if set[3].revents != 0 || (next >= 0 && now_ms() >= next) { next = run_due(files) }
+        let news = if set[3].revents != 0 { take_news(plans, due) } else { (false, false) }
+        if news.1 && renew < 0 { renew = now_ms() + 500 }
+        if renew >= 0 && now_ms() >= renew {
+            renew = -1
+            watch_resolvers(plans)
+            if (C.fork() ?? -1) == 0 { end_with(me); close_rest(-1, -1, -1); renew_resolvers(); C.exit_now(0) }
+        }
+        if news.0 || (next >= 0 && now_ms() >= next) { next = run_due(files) }
         if set[1].revents != 0 {
             let n = C.read(bell, mut buf) ?? 0
             // Each signal is 128 bytes and begins with its number. A second one means at once.
             for i in 0..n.to_u64() / 128 { if buf[i * 128] != 17 { leave = if leave < 0 { say_stop(); now_ms() + 10000 } else { now_ms() } } }
             reap(mut desk, me)
         }
-        answer_doors(mut desk, set, fixed, me)
+        if set[5].revents != 0 { hear_rules(mut desk.guard) }
+        if set[6].revents != 0 { answer_doors(mut desk, me) }
         later = pass_on(mut desk)
         let rest = door_rest(desk)
         if rest >= 0 && (later < 0 || rest < later) { later = rest }
+        let ends = write_late(mut desk)
+        if ends >= 0 && (later < 0 || ends < later) { later = ends }
+        let look = if leave < 0 { guard_nets(mut desk.guard, me) } else { -1 }
+        if look >= 0 && (later < 0 || look < later) { later = look }
         if leave >= 0 {
             let up = running()
             if up.is_empty() && (desk.held.is_empty() || now_ms() > leave) && desk.doors.is_empty() { break }
@@ -137,20 +181,60 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
                 close_but([conn])
                 let _ = (try C.setrlimit(7, files)).ok()
                 let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
+                keep_ballast()
                 serve(conn, if local { .None } else { .Some(token() ?? "") })
                 C.exit_now(0)
             }
             if !local && kid > 0 { guests.push(kid) }
             let _ = C.close(conn)
         }
+        if set[7].revents != 0 {
+            let conn = C.accept4(names, 0, 0, O_CLOEXEC) ?? -1
+            if conn < 0 { continue }
+            let kid = C.fork() ?? -1
+            if kid == 0 {
+                end_with(me)
+                close_but([conn])
+                reset_signals()
+                let _ = C.signal(13, 1)
+                visit(conn)
+                C.exit_now(0)
+            }
+            if kid > 0 { visitors.push(kid) }
+            let _ = C.close(conn)
+        }
     }
+    // One that is just repairing the rules would put them back.
+    if desk.guard.pid > 0 { let _ = finish(desk.guard.pid) }
     drop_nets()
+    for f in [DESK_PORT, NAME_PORT] { note_port(f, -1) }
     let _ = (try C.unlink(z(SOCK))).ok()
+}
+
+/// The engine waits for changes of files, and so do many programs in containers, all as the same user for the kernel. The usual limits
+/// are used up by a few projects that build again after each edit. Without this, the engine works too, but looks ten times a second.
+fn allow_watchers() needs { C } {
+    let want: Vec<(str, i64)> = [("max_user_instances", 1024), ("max_user_watches", 524288)]
+    for l in want {
+        let path = "/proc/sys/fs/inotify/${l.0}"
+        if (std.num.parse_i64((slurp(path) ?? "").trim()) ?? l.1) < l.1 { let _ = (try put(path, "${l.1}")).ok() }
+    }
+}
+
+/// Listens for `--domains`, or returns -1.
+fn open_domains(port: u16) -> i32 needs { C, std.os.Libc, std.sys.Stdio } {
+    if port == 0 { return -1 }
+    let fd = try { std.os.into_raw(std.os.tcp_listen(2130706433, port, 64)?) } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { std.sys.Stdio.eprintln("Containers have no names in the browser because port ${port} is taken. Pick another with --domains PORT."); return -1 }
+    let _ = (try C.fcntl(fd, 2, 1)).ok()
+    std.sys.Stdio.eprintln("Containers by name: http://NAME.capillary.localhost${if port == 80 { "" } else { ":${port}" }}/")
+    fd
 }
 
 /// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.
 fn say_stop() needs { C, std.sys.Fs } {
     let _ = (try spit(STOPPING, "1")).ok()
+    tell_systemd("STOPPING=1")
     for id in running() {
         let .Some(s) = load_spec(id) else { continue }
         let sig = (try signal_number(if s.stop_signal.is_empty() { "TERM" } else { s.stop_signal })).ok() ?? 15
@@ -180,23 +264,11 @@ fn protect_self() needs { C } {
     let _ = (try C.prctl_text(15, name)).ok()
 }
 
-/// Checks the options, and returns the port of the dashboard. `--dashboard PORT` picks it and `--dashboard off` turns
-/// it off, which is 0. `insecure_registries` reads the other option again when somebody needs it.
-fn start_options() -> u16 needs { C } fails { Fault } {
-    let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
-    let port: u64 = 7117
-    let i: u64 = 1
-    while i < args.len() && !args[i].is_empty() {
-        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
-        if args[i] == "--dashboard" {
-            port = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
-            if (port == 0 && v != "off") || port > 65535 { fail fault(400, "--dashboard needs a port number or off") }
-        } else if args[i] == "--insecure-registry" {
-            if v.is_empty() || v.starts_with("-") || v.contains("/") || v.contains("@") { fail fault(400, "--insecure-registry needs the name of a registry, such as registry.lan:5000, and not ${if v.is_empty() { "nothing" } else { v }}") }
-        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps") }
-        i = i + 2
-    }
-    port.to_u16()
+/// When memory runs out, the kernel should rather pick a program in a container: without this process, all of them end with the next start.
+/// The collector of the logs keeps this too. Everyone else that this process starts gives it up in `end_with`.
+fn stay_alive() needs { C } {
+    let path = "/proc/self/oom_score_adj"
+    if (std.num.parse_i64((slurp(path) ?? "").trim()) ?? 0) > -500 { let _ = (try put(path, "-500")).ok() }
 }
 
 /// After a crash or reboot, marks containers that are no longer running as stopped, and starts those

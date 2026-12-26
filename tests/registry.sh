@@ -117,6 +117,44 @@ check "a layer that a pull relies on stays" "kept" "$(t cp regcp:/common - | tar
 t rm regcp >/dev/null; t rmi $F/late/two >/dev/null; check "the layer goes with the last image" "0 0" "$(cat $ROOT/holds/* 2>/dev/null | grep -c "$k") $(ls $ROOT/layers | grep -c "$k")"
 }
 
+moved() { # a tag that is another image the next time
+t pull -q $F/moved/x >/dev/null; one=$(id $F/moved/x); t create --name regmoved --network none $F/moved/x x >/dev/null
+t pull -q $F/moved/x >/dev/null; c=$(t inspect -f '{{.Image}}' regmoved)
+check "the old image stays"  "$one [] 2" "$(t image inspect -f '{{.Id}} {{.RepoTags}}' "$c") $(file $F/moved/x:latest x)"
+t rm regmoved >/dev/null; check "until it is removed" "Deleted: $one" "$(t rmi "$one")"
+}
+
+pulls() { # how layers arrive: progress, side by side, and only once
+api() { exec curl -s -X POST --unix-socket /run/capillary.sock "http://x/images/create?fromImage=$1"; }
+(api $F/steps/x:latest) >"$d/steps"
+check "progress in bytes"    "rises to the end" "$(python3 -I - "$d/steps" <<'P'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+of = {}
+for r in rows:
+    if r.get("status") == "Downloading": of.setdefault(r["id"], []).append((r["progressDetail"]["current"], r["progressDetail"]["total"]))
+big = max(of.values(), key=lambda v: v[0][1])
+now = [c for c, _ in big]
+print("rises" if now == sorted(set(now)) and len(now) > 3 else now, "to the end" if now[-1] == big[0][1] > 3000000 else big)
+P
+)"
+gets() { grep -c "^5018 GET /v2/$1/.*/blobs/sha256:$2.* $" "$all/log"; }
+key() { curl -s -H 'Authorization: Bearer tok-nobody' --noproxy '*' http://$F/v2/$1/manifests/latest | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["layers"][0]["digest"][7:39])'; }
+until_() { local n; for n in $(seq $((100*SLOW))); do "$@" && return; sleep .05; done; return 1; } # at most 5 seconds
+t pull -q $F/ten/x >/dev/null
+check "nobody waits for the oldest layer" "10" "$(grep '/v2/ten/x/blobs/' "$all/log" | awk -v k="$(key ten/x)" '$0 ~ k { if (/ whole$/) exit; next } / $/ { n++ } END { print n+0 }')" # with the config
+k=$(key both/left); t pull -q $F/both/left >/dev/null & t pull -q $F/both/right >/dev/null; wait $!
+check "two pulls fetch a layer once" "1 yes yes" "$(gets both "$k") $(for i in left right; do t image inspect $F/both/$i >/dev/null && echo yes; done | xargs)"
+k=$(key wait/left); got() { [ "$(gets wait "$1")" == "$2" ]; }; jobs_of() { [ "$(ls -d $ROOT/tmp/"$1".[0-9]* 2>/dev/null | wc -l)" == "$2" ]; }
+api $F/wait/left:latest >/dev/null & one=$!; until_ got "$k" 1
+api $F/wait/right:latest >/dev/null & two=$!; until_ jobs_of "$k" 2; sleep .3; first=$(gets wait "$k")
+kill -9 $one; wait $one 2>/dev/null; wait $two
+check "a pull goes on for one that was killed" "1 2 yes" "$first $(gets wait "$k") $(t image inspect $F/wait/right >/dev/null && echo yes)"
+k=$(key wait/quit); api $F/wait/quit:latest >/dev/null & one=$!; until_ got "$k" 1; sleep .3
+kill -9 $one; wait $one 2>/dev/null; s=$(date +%s%N); until_ jobs_of "$k" 0; ms=$(( ($(date +%s%N)-s)/1000000 ))
+check "a pull ends with its client" "yes 0 yes" "$([ $ms -lt $((1000*SLOW)) ] && echo yes || echo "$ms ms") $(ls $ROOT/tmp | grep -c "$k") $(until_ grep -q "^5018 GET /v2/wait/quit/.* broke off" "$all/log" && echo yes)"
+}
+
 broken() { # connections that break, and archives that want to do harm
 for i in cut whole busy; do check "goes on after a break: $i" "fine" "$(t pull -q $F/$i/x >/dev/null; file $F/$i/x:latest x)"; done
 check "goes on where it stopped" "2 0"   "$(grep -c 'GET /v2/cut/.*\[bytes=[1-9]' "$all/log") $(grep 'GET /v2/busy/' "$all/log" | grep -c 'bytes=')"
@@ -133,6 +171,31 @@ check "another processor"    "1 1 s390x" "$(says 'only for linux/s390x' pull $F/
 check "contents that the config does not name" "1" "$(says 'does not have the contents that the image config names' pull $F/bad/inside)"
 check "unknown image"        "1"         "$(says 'not found: manifest unknown' pull $F/no/x)"
 }
+
+settings() { # in the file that the engine reads
+  mkdir -p "${set%/*}"; echo "$1" >"$set.new"; mv "$set.new" "$set"; }
+mirrors() { # registry.py stands in for two mirrors of Docker Hub: the first one fails in the way that the name says, the second one helps out
+pid=$(pgrep -xo capillary); set=$(tr '\0' '\n' <"/proc/$pid/cmdline" | grep -A1 -x -e --config | tail -n +2); set=${set:-/etc/capillary/config.json}
+[ ! -e "$set" ] || cp -p "$set" "$all/settings"; echo "$set" >"$all/set"
+settings '{"registry-mirrors": ["http://localhost:5018/", "http://127.0.0.2:5019"]}'
+check "mirrors are in info"  "[http://localhost:5018 http://127.0.0.2:5019]" "$(t info -f '{{.RegistryConfig.Mirrors}}')"
+mkdir "$d/hub"; echo "{\"auths\":{\"https://index.docker.io/v1/\":{\"auth\":\"$(printf 'hub:%s' $PASS | base64 -w0)\"}}}" >"$d/hub/config.json"
+DOCKER_CONFIG=$d/hub t pull here/x >"$d/out" 2>&1
+check "a mirror has it"      "fine 0 0"  "$(file here/x:latest x) $(grep -c Mirror "$d/out") $(grep -c '^5019 .*/here/' "$all/log")"
+for i in gone sick half limit torn; do t pull $i/x >"$d/$i" 2>&1; check "the next one helps out: $i" "fine" "$(file $i/x:latest x)"; done
+check "and the client hears why" "1 1"   "$(grep -c 'Mirror localhost:5018: .*not found: not here' "$d/gone") $(grep -c 'Mirror localhost:5018: .*answered 500: not now' "$d/sick")"
+check "in the middle of a layer" "1"     "$(grep -c '^5019 GET /v2/torn/x/blobs/.*\[bytes=[1-9]' "$all/log")"
+check "wrong contents of a mirror" "1 0" "$(says 'digest does not match\|corrupt gzip' pull changed/x) $(t images -q changed/x | wc -l)"
+check "no login for Docker Hub at a mirror" "0" "$(grep -c "$(printf 'hub:%s' $PASS | base64 -w0)" "$all/log")"
+settings '{"registry-mirrors": ["http://localhost:1"]}'
+t pull no-such-user-here/x >"$d/down" 2>&1
+check "Docker Hub is the last" "1 1"     "$(grep -c 'Mirror localhost:1: could not reach' "$d/down") $(tail -1 "$d/down" | grep -c 'not found\|docker.io\|no more requests')"
+settings '{"registry-mirrors": "http://localhost:1"}'
+check "a mistake in the settings" "1"    "$(says "$set: registry-mirrors needs a list" pull here/x)"
+t rmi here/x gone/x sick/x half/x limit/x torn/x >/dev/null
+restore
+}
+restore() { [ -s "$all/set" ] || return; set=$(cat "$all/set"); if [ -e "$all/settings" ]; then cp -p "$all/settings" "$set"; else rm -f "$set"; fi; rm "$all/set"; }
 
 secret() { # where a password must not be
 t pull -q $F/slow/x >/dev/null & p=$!
@@ -163,7 +226,7 @@ else echo "skipped: real Docker. REAL=1 tries it"; fi
 
 all=$(mktemp -d) || exit 1; mkdir "$all/none" "$all/auth" "$all/config"; export DOCKER_CONFIG=$all/config
 [ ! -d ~/.docker/cli-plugins ] || { mkdir -p "$all/config/cli-plugins"; cp -r ~/.docker/cli-plugins/. "$all/config/cli-plugins/"; }
-trap 'docker rm -fv regserver >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "${all:?}"' EXIT; trap 'exit 1' INT TERM
+trap 'restore; docker rm -fv regserver >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "${all:?}"' EXIT; trap 'exit 1' INT TERM
 for i in "$IMG" "$REG" "$CAPS" "$DEV"; do docker image inspect "$i" >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q "$i" >/dev/null & done; wait
 # The hash of the password above, by bcrypt with little work.
 echo 'tester:$2b$05$abcdefghijklmnopqrstuu2zE97znrEsIndGfyCxPi7hUwTKg/86a' >"$all/auth/htpasswd"
@@ -173,7 +236,7 @@ python3 -I tests/registry.py 5018 "$all" >"$all/ready" 2>"$all/errors" &
 for _ in $(seq $((300*SLOW))); do grep -q ready "$all/ready" && [ "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://$R/v2/)" == 401 ] && break; sleep .1; done
 grep -q ready "$all/ready" || { echo "tests/registry.py did not start"; cat "$all/errors"; exit 1; }
 check "login"                "1 1"       "$(login tester $PASS $R | grep -c Succeeded) $(login tester $PASS $F | grep -c Succeeded)"
-ALL="login_ push formats shared broken secret"; [ $# == 0 ] || ALL=$*
+ALL="login_ push formats shared pulls moved broken mirrors secret"; [ $# == 0 ] || ALL=$*
 for i in $ALL; do ( d=$all/$i.d; me=$i; mkdir "$d"; pass=0; fail=0; "$me" >"$all/$me" 2>&1; echo "$pass $fail" >"$all/$me.sum" ) & pids="$pids$! "; done
 for i in $ALL; do wait ${pids%% *} 2>/dev/null; pids=${pids#* }; cat "$all/$i"; read -r p f <"$all/$i.sum" || { echo "FAIL  $i did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); done
 [ $# != 0 ] || nowhere

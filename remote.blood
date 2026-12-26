@@ -8,7 +8,8 @@ const HUB: str = "registry-1.docker.io"
 pub struct Login { host: str, user: str = "", pass: str = "", refresh: str = "", bearer: str = "" }
 
 /// One repository of a registry. `auth` is the header that proves the login, once the registry has asked for one.
-pub struct Remote { base: str, repo: str, scope: str, login: Login, auth: str = "" }
+/// A `mirror` only helps out: what it does not have at once is asked of the registry itself.
+pub struct Remote { base: str, repo: str, scope: str, login: Login, auth: str = "", mirror: bool = false }
 
 /// What to ask. `auth` goes only to the address in `url`, and curl drops it if that sends it on to another host.
 /// `file` is sent as the body, and `form` as the fields of a form.
@@ -18,17 +19,6 @@ pub struct Reply { status: u64, head: str, body: std.bytes.Bytes }
 
 /// How a request ended: curl's exit code, the last HTTP status, the bytes that arrived, and what went wrong.
 struct Outcome { code: i32, status: u64, got: u64, said: str }
-
-/// The options that name a registry: `--insecure-registry HOST[:PORT]`.
-pub fn insecure_registries() -> Vec<str> needs { C } {
-    let out: Vec<str> = []
-    let next = false
-    for a in (slurp("/proc/self/cmdline") ?? "").split("\0") {
-        if next { out.push(a.clone()) }
-        next = a == "--insecure-registry"
-    }
-    out
-}
 
 /// The host and port in a web address.
 fn host_of(url: str) -> str {
@@ -53,6 +43,37 @@ fn is_local(host: str) -> bool {
 /// True if plain http, or a certificate that nobody has signed, will do for this registry. As in Docker, that is
 /// only so for this computer and for the registries that the engine was started with.
 fn is_open(host: str) -> bool needs { C } { is_local(host) || insecure_registries().contains(host) }
+
+/// The container of the BuildKit that `capillary build` starts.
+const BUILDKIT: str = "buildx_buildkit_capillary"
+
+/// The certificates that this computer trusts, in one file, whose place depends on the distribution. curl reads the same variables.
+fn trusted() -> str needs { C } {
+    let own = own_env()
+    let all = [sub(e, (e.find("=") ?? 0) + 1, e.len()) for e in own if e.starts_with("CURL_CA_BUNDLE=") || e.starts_with("SSL_CERT_FILE=")]
+    for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"] { all.push(p.clone()) }
+    for p in all { if p.starts_with("/") && !(slurp(p) ?? "").is_empty() { return p.clone() } }
+    ""
+}
+
+/// BuildKit downloads by itself, so it gets the proxy settings and the certificates that the engine's own downloads use. This happens
+/// at each start, because they can change. No other container gets them. What the user has set for the builder stays.
+/// On a Mac, the engine's VM has neither a proxy nor other certificates than BuildKit itself.
+pub fn equip(mut s: Spec) needs { C } {
+    if s.name != BUILDKIT || on_mac() { return }
+    let had = [lower(sub(e, 0, e.find("=") ?? e.len())) for e in s.env]
+    for e in own_env() {
+        let eq = e.find("=") ?? 0
+        if eq == 0 || eq + 1 == e.len() || !PROXIES.contains(" ${sub(e, 0, eq)} ") || had.contains(lower(sub(e, 0, eq))) { continue }
+        // A proxy that only listens on this computer itself cannot be reached from a container.
+        let host = host_of(sub(e, (e.find("@") ?? eq) + 1, e.len()))
+        if !lower(e).starts_with("no_proxy=") && (is_local(host) || host.starts_with("[::1]")) { continue }
+        s.env.push(e.clone())
+    }
+    let list = trusted()
+    let at = "/etc/ssl/certs/ca-certificates.crt"
+    if !list.is_empty() && !s.binds.any({ b => at == b.dst || at.starts_with("${b.dst}/") }) { s.binds.push(Bind { src: list, dst: at.clone(), ro: true }) }
+}
 
 /// A value for curl's configuration.
 fn quote(name: str, value: str) -> str fails { Fault } {
@@ -181,7 +202,7 @@ fn ask(mut r: Remote, a: Ask) -> Reply needs { C } fails { Fault } {
         let b = Ask { url: a.url.clone(), method: a.method.clone(), accept: a.accept.clone(), auth: if mine { r.auth.clone() } else { "" }, file: a.file.clone(), kind: a.kind.clone() }
         let (end, reply) = once(b)?
         let again = if end.code == 0 { reply.status == 408 || (reply.status >= 500 && reply.status != 501) } else { passing(end.code) && end.code != 6 && end.code != 7 }
-        if again && tries < 3 && a.method != "POST" { tries = tries + 1; let _ = C.usleep((500000 * tries).to_u32()); continue }
+        if again && tries < (if r.mirror { 0 } else { 3 }) && a.method != "POST" { tries = tries + 1; let _ = C.usleep((500000 * tries).to_u32()); continue }
         if end.code != 0 {
             let hint = if end.code == 35 || end.code == 60 { ". For a registry without a valid certificate, start capillary with --insecure-registry ${host_of(a.url)}" } else { "" }
             fail fault(502, "could not reach ${host_of(a.url)}: ${end.said}${hint}")
@@ -281,22 +302,54 @@ pub fn remote(r: Ref, logins: Vec<Login>, may: str) -> Remote needs { C } fails 
     Remote { base: base_of(r.host)?, repo: r.repo.clone(), scope: if r.repo.is_empty() { "" } else { "repository:${r.repo}:${may}" }, login }
 }
 
+/// Where to download from: the mirrors in the settings, if this is an image of Docker Hub, and then its registry. A mirror gets a login
+/// only if there is one for its own name.
+pub fn sources(r: Ref, logins: Vec<Login>) -> Vec<Remote> needs { C } fails { Fault } {
+    let out: Vec<Remote> = []
+    if r.host == HUB {
+        for m in config()?.mirrors {
+            let host = host_of(m)
+            let login = Login { host: host.clone() }
+            for l in logins { if l.host == host { login = l.clone() } }
+            out.push(Remote { base: m.clone(), repo: r.repo.clone(), scope: "repository:${r.repo}:pull", login, mirror: true })
+        }
+    }
+    out.push(remote(r, logins, "pull")?)
+    out
+}
+
 /// The start of every address. A registry that may do without https is tried with it first, as in Docker.
 fn base_of(host: str) -> str needs { C } fails { Fault } {
     if is_open(host) && (once(Ask { url: "https://${host}/v2/", method: "HEAD" })?).0.code != 0 { return "http://${host}" }
     "https://${host}"
 }
 
-/// Reads a manifest, a tag or a small blob.
-pub fn read_from(mut r: Remote, path: str, accept: str) -> Reply needs { C } fails { Fault } {
-    ask(mut r, Ask { url: "${r.base}/v2/${r.repo}/${path}", accept: accept.clone() })?
+/// Reads a manifest, a tag or a small blob from the first source that has it, and drops those before it: each could need long to
+/// fail once more. `digest` is what the contents must have, or a tag, `what` names them, and `conn` hears about mirrors that fail.
+pub fn read_from(mut from: Vec<Remote>, path: str, accept: str, digest: str, what: str, conn: i32) -> Reply needs { C } fails { Fault } {
+    loop {
+        let why = try {
+            let r = ask(mut from[0], Ask { url: "${from[0].base}/v2/${from[0].repo}/${path}", accept: accept.clone() })?
+            checked(r, digest, what)?
+            return r
+        } catch { Fault { status, msg } => { if from.len() == 1 { fail fault(status, msg) }; msg } }
+        let _ = (try chunk(conn, "{\"status\":${q("Mirror ${host_of(from[0].base)}: ${why}")}}\r\n")).ok()
+        from = from.slice(1, from.len())
+    }
 }
 
-/// Copies a blob of `size` bytes to `out`. If the connection breaks, it goes on where it stopped.
+/// Copies a blob of `size` bytes to `out`. If the connection breaks, it goes on where it stopped, or with the next source.
 /// Returns false if nobody reads `out` any more.
-pub fn fetch(mut r: Remote, digest: str, size: u64, out: i32) -> bool needs { C } fails { Fault } {
-    let url = "${r.base}/v2/${r.repo}/blobs/${digest}"
+pub fn fetch(mut from: Vec<Remote>, digest: str, size: u64, out: i32) -> bool needs { C } fails { Fault } {
     let got: u64 = 0
+    for i in 0..from.len() {
+        try { return fetch_rest(mut from[i], digest, size, out, mut got)? } catch { Fault { status, msg } => { if i + 1 == from.len() { fail fault(status, msg) } } }
+    }
+    false
+}
+
+fn fetch_rest(mut r: Remote, digest: str, size: u64, out: i32, mut got: u64) -> bool needs { C } fails { Fault } {
+    let url = "${r.base}/v2/${r.repo}/blobs/${digest}"
     let tries: u64 = 0
     let total: u64 = 0
     let ranges = true
@@ -322,7 +375,7 @@ pub fn fetch(mut r: Remote, digest: str, size: u64, out: i32) -> bool needs { C 
         let again = end.code == 0 || passing(end.code) || (end.code == 22 && (end.status == 408 || end.status == 429 || end.status >= 500))
         tries = tries + 1
         total = total + 1
-        if !again || tries > 4 || total > 20 { fail fault(502, "could not download ${sub(digest, 0, 19)}: ${why}${if again { ", also after trying again" } else { "" }}") }
+        if !again || r.mirror || tries > 4 || total > 20 { fail fault(502, "could not download ${sub(digest, 0, 19)}: ${why}${if again { ", also after trying again" } else { "" }}") }
         let _ = C.usleep((500000 << tries).to_u32())
     }
 }

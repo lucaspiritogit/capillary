@@ -13,8 +13,8 @@ fn Mounts.release(mut m: Mounts) needs { C } {
     m.locks.clear()
 }
 
-/// Reads one `--mount` and prepares it. `n` is the number of the step.
-fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.Fs } fails { Fault } {
+/// Splits a `--mount` into its settings, by their full names, and refuses what no mount or only BuildKit has.
+fn mount_parts(text: str) -> Map<str, str> fails { Fault } {
     if text.contains("\"") { fail refer("quotes in RUN --mount") }
     let v = Map.new<str, str>()
     for f in text.split(",") {
@@ -23,7 +23,7 @@ fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.
         let name = if key == "src" { "source" } else if key == "dst" || key == "destination" { "target" } else if key == "ro" { "readonly" } else if key == "rw" { "readwrite" } else { key.clone() }
         if !" type source target from id sharing mode uid gid size readonly readwrite required env ".contains(" ${name} ") { fail fault(400, "unexpected key '${key}' in '${text}'") }
         if eq == f.len() && !name.starts_with("read") && name != "required" { fail fault(400, "invalid field '${f}' must be a key=value pair") }
-        v.insert(name, if eq < f.len() { single(b, sub(f, eq + 1, f.len()))? } else { "true" })
+        v.insert(name, if eq < f.len() { sub(f, eq + 1, f.len()) } else { "true" })
     }
     let kind = lower(given(v, "type", "bind"))
     if kind == "secret" || kind == "ssh" { fail refer("RUN --mount=type=${kind}") }
@@ -31,6 +31,17 @@ fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.
     let known = " type target readonly readwrite ${if kind == "cache" { "id sharing mode uid gid from source" } else if kind == "tmpfs" { "size" } else { "from source" }} "
     v.for_each({ k, _ => if !known.contains(" ${k} ") { known = "${k}" } })
     if !known.starts_with(" ") { fail fault(400, "unexpected key '${known}' for mount type '${kind}'") }
+    if kind == "cache" && v.contains("from") { fail refer("RUN --mount=type=cache with from or source") }
+    if given(v, "target", "").is_empty() { fail fault(400, "a mount needs a target: ${text}") }
+    v
+}
+
+/// Reads one `--mount` and prepares it. `n` is the number of the step.
+fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.Fs } fails { Fault } {
+    let v = Map.new<str, str>()
+    let raw = mount_parts(text)?
+    for k in raw.keys() { v.insert(k.clone(), single(b, given(raw, k, ""))?) }
+    let kind = lower(given(v, "type", "bind"))
     let to = given(v, "target", "")
     if to.is_empty() { fail fault(400, "a mount needs a target: ${text}") }
     let dst = under(b.img.cwd, to)
@@ -84,7 +95,7 @@ fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.
             b.apart = true
         }
         let work = "${b.dir}/view${n}.${m.binds.len()}"
-        for d in ["merged", "upper", "work"] { mkdirs("${work}/${d}") }
+        for d in ["merged", "upper", "work"] { need_dir("${work}/${d}")? }
         place = "${work}/merged"
         let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
         mnt("overlay", place, "overlay", 4, "lowerdir=${lower},upperdir=${work}/upper,workdir=${work}/work")?
@@ -113,7 +124,7 @@ fn cache_folder(mut m: Mounts, id: str, share: str, mode: u32, uid: u32, gid: u3
     for h in m.held { if h.0 == key { return h.1.clone() } }
     for i in 0..1000u64 {
         let dir = "${ROOT}/caches/${key}${if i == 0 { "" } else { "-${i}" }}"
-        mkdirs(dir)
+        need_dir(dir)?
         let lock = must(try C.open(z("${dir}/used"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "open a cache")?
         if (try C.flock(lock, if share == "locked" { 2 } else if share == "shared" { 1 } else { 6 })) is .Err(_) { let _ = C.close(lock); continue }
         // `prune` may have removed it in the meantime.

@@ -68,7 +68,7 @@ pub fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs
             } else if f.0 == "id" { if s.id.starts_with(v) { hit = true }
             } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
             } else if f.0 == "health" { if health_of(s) == v { hit = true }
-            } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
+            } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && s.image_id.starts_with("sha256:${v}")) { hit = true }
             } else if f.0 == "label" { if !labelled(s.labels, v) { hit = false }
             } else if f.0 == "before" { if age(s) < (std.num.parse_i64(v) ?? 0) { hit = true }
             } else if f.0 == "since" { if age(s) > (std.num.parse_i64(v) ?? 0) { hit = true }
@@ -218,15 +218,12 @@ pub fn prune_images(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, st
     for f in filters(r)? { if f.0 == "dangling" { every = f.1.contains("false") || f.1.contains("0") } else { want.push(f.clone()) } }
     let _ = spared(want, 0, "{}")?
     if every { nothing_under_way()? }
-    let gone: Vec<str> = []
-    let freed: u64 = 0
+    let go: Vec<Image> = []
     let busy = [s.image_id.clone() for s in all_specs()]
     for i in all_images() {
-        if busy.contains(i.id) || !(every || i.name.is_empty()) || !spared(want, epoch(i.created), i.labels)? { continue }
-        freed = freed + drop_image(i)
-        if !i.name.is_empty() { gone.push("{\"Untagged\":${q(i.name)}}") }
-        if load_image(i.id).is_none() { gone.push("{\"Deleted\":${q(i.id)}}") }
+        if !busy.contains(i.id) && (every || i.name.is_empty()) && spared(want, epoch(i.created), i.labels)? { go.push(i.clone()) }
     }
+    let (gone, freed) = drop_images(go)
     pruned("image", freed)
     send(conn, 200, "application/json", "{\"ImagesDeleted\":[${std.text.join(gone, ",")}],\"SpaceReclaimed\":${freed}}")?
 }
@@ -244,6 +241,7 @@ pub fn prune_layers(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, st
     nothing_under_way()?
     let freed: u64 = 0
     let gone: Vec<str> = []
+    let notes: Vec<str> = []
     let lock = lock_layers(2)?
     let used = used_layers()
     for e in (try std.sys.Fs.list("${ROOT}/layers")).ok() ?? [] {
@@ -251,14 +249,17 @@ pub fn prune_layers(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, st
             if !exists("${ROOT}/layers/${sub(e.name, 0, e.name.len() - 6)}") { let _ = (try C.unlink(z("${ROOT}/layers/${e.name}"))).ok() }
             continue
         }
+        if e.name.ends_with(".now") { notes.push(sub(e.name, 0, e.name.len() - 4)); continue }
         if used.contains(e.name) { continue }
         let path = "${ROOT}/layers/${e.name}"
         let made = if (try std.sys.Fs.lstat("${path}.built")) is .Ok(st) { st.modified.ns / 1000000000 } else { 0 }
         if !spared(want, made, "{}")? { continue }
-        freed = freed + tree_size(path)
+        freed = freed + layer_size(e.name)
         drop_layer(e.name)
         gone.push(e.name.clone())
     }
+    // Which layer is the newest for a step does not matter once none of them is left.
+    for n in notes { if !exists("${ROOT}/layers/${n}") && !exists("${ROOT}/layers/${slurp("${ROOT}/layers/${n}.now") ?? ""}") { let _ = (try C.unlink(z("${ROOT}/layers/${n}.now"))).ok() } }
     let _ = C.close(lock)
     sweep(gone)
     for e in (try std.sys.Fs.list("${ROOT}/caches")).ok() ?? [] {

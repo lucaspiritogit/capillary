@@ -11,11 +11,14 @@ A capillary is the smallest blood vessel. This is the smallest container engine 
 You need Linux, or Windows with WSL2, on x86-64. ARM64 Linux works too, see [below](#arm64-linux). For a Mac, see [On macOS](#on-macos). Ubuntu 24.04 is the easiest choice. On Windows, `wsl --install -d Ubuntu-24.04` sets that up, and everything below runs inside Ubuntu.
 
 ```sh
-./install.sh        # installs the Blood compiler, then builds capillary
-sudo capillary      # leave this running
+./install.sh        # installs the Blood compiler, builds capillary, and starts it as a service
 ```
 
-In a second terminal, use the normal Docker CLI. If you don't have it, this gets the CLI alone:
+The script installs what it needs with `apt-get`, `dnf`, `pacman` or `zypper`, and Blood needs clang 16 or newer. For a computer without a compiler, build `./capillary` on another one with the same kind of processor, copy it into a clone of this repository, and run `./install.sh --binary ./capillary`. That needs glibc 2.34 or newer.
+
+The engine then also starts with the computer. Without systemd, as in some setups of WSL2, or with `./install.sh --no-service`, start it yourself with `sudo capillary` and leave it running in its terminal. See [The service](#the-service).
+
+Now use the normal Docker CLI. If you don't have it, this gets the CLI alone:
 
 ```sh
 curl -fsSL https://download.docker.com/linux/static/stable/$(uname -m)/docker-29.10.1.tgz | sudo tar xz -C /usr/local/bin --strip-components=1 docker/docker
@@ -103,7 +106,7 @@ Each container gets its own address on a private network, internet access, and t
 - **The container sees who connects:** the kernel passes the packets on, so the client's address stays. There are two exceptions. Connections from this computer come from the network's gateway address, as in Docker. So do IPv6 clients of a container that has only an IPv4 address, because the engine has to translate for them.
 - **A port that is taken** gives an error, and the container does not start.
 - **Your firewall may not apply.** As in Docker, published ports are open to other computers even if `ufw` or `firewalld` blocks them. Use `127.0.0.1` for what should stay on this computer.
-- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed.
+- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed. If another program takes them away, for example with `nft flush ruleset` or `iptables -F`, the engine writes them again within a second. With the older `iptables-legacy`, whose changes the kernel does not report, that happens when the next container starts.
 - **Next to Docker,** both engines keep their containers apart. A container of one reaches the published ports of the other, and nothing else there.
 
 On a network that you make, containers find each other by name:
@@ -117,11 +120,30 @@ capillary run --rm --network shop redis:alpine redis-cli -h db ping
 - **Names:** the container's name, its short ID and any `--network-alias` work, also as `db.shop`. Several containers can share an alias. On the default network there are only IP addresses, as in Docker.
 - **Isolation:** networks cannot reach each other. With `--internal`, a network has no way out either, and outside names do not resolve on it. As in Docker, its containers can still reach this computer at the network's gateway address, and ports of a container that is only on internal networks are not published. The CLI prints a warning then. If you connect it to another network later, restart it to open them.
 - **Several networks:** give `--network` more than once, or use `network connect` and `network disconnect`, also while the container runs. `--network container:NAME` shares the network of another container.
+- **Another Wi-Fi or VPN:** when the name servers of this computer change, running containers use the new ones about half a second later. Those with `--dns`, or whose `/etc/resolv.conf` was changed inside of the container, keep theirs.
 - **IPv6:** `network create --ipv6` gives containers an IPv6 address too, from a private range or from an IPv6 `--subnet` that you name. Names then have both addresses. If this computer has no IPv6, this is refused.
 - **The host's network:** `--network host` uses it directly. Compose files can name it as an external network.
 - **Addresses:** networks get a /24 from `10.214.0.0/16`, or from `192.168.0.0/16` if this computer already has routes there, unless you give a `--subnet`. `--ip`, `--add-host` with `host-gateway`, and `--dns` work too. On a Mac, `host-gateway` is the Mac. It reaches programs there that listen on all addresses, not only on `127.0.0.1`. Every container on a Mac also knows it as `host.docker.internal` and `gateway.docker.internal`, unless you give these names another address with `--add-host`. The names are in `/etc/hosts`. Programs that only ask a DNS server find them on networks that you made, but not on the default one.
 
 SCTP ports are refused, and so are network drivers such as `macvlan` and `overlay`. The default network is IPv4 only, as in Docker. A container on a network of your own cannot run a DNS server on port 53 of all its addresses, because the engine answers names at `127.0.0.11:53` there.
+
+### Names in the browser
+
+Write `"domains": 8000` into the [settings](#settings) and restart the engine with `sudo systemctl restart capillary`. If you start it by hand, `sudo capillary --domains 8000` does the same. Then every container has an address of its own, without publishing a port:
+
+| Address | What it leads to |
+|---|---|
+| `http://web.capillary.localhost:8000` | The container `web` |
+| `http://api.shop.capillary.localhost:8000` | The service `api` of the Compose project `shop` |
+
+- **Nothing to set up:** browsers, curl and most systems know that names below `localhost` are this computer. With port 80, the address needs no port.
+- **The port in the container** is the one that the label `capillary.port` names, or else the only TCP port that the image or container exposes, or else 80. It must speak plain HTTP. WebSockets work too.
+- **It is off by default,** because it reaches ports that nobody published. It only answers on `127.0.0.1`, and never leads to this computer itself. Every program on this computer can use it.
+- **Web pages:** a website can link to such an address or show a picture from it, as with any address, but it cannot read anything there, send data or open a WebSocket. Pages on `localhost` can. The page of a container can do so with containers that share a network with it.
+- **Left out:** containers that are only on internal networks, and those with `--network host`, `none` or `container:NAME`.
+- **A new connection for each request:** the answer always says `Connection: close`, so that a kept connection never leads to another container.
+
+The dashboard shows the address in the details of a container. On a Mac, this option is not there yet.
 
 ### Compose
 
@@ -153,17 +175,21 @@ capillary run --rm my-app
 
 There are two builders:
 
-- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The Docker CLI prints a deprecation note each time, which you can ignore.
-- **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, `ONBUILD`, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
+- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, `ONBUILD`, heredocs, `# escape=`, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, patterns such as `[a-c]*` and, with `--parents`, `**`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The options `--add-host`, `--ulimit`, `--shm-size`, `--memory`, those for processors, and `--network` with a network of yours hold for each `RUN` step. `--cache-from` takes names of images, but only layers on this computer are used again. Stages that the target does not need are skipped, and mistakes such as an unknown target or a wrong tag are reported before the first step. The Docker CLI prints a deprecation note each time, which you can ignore.
+- **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
 
 ```sh
 DOCKER_BUILDKIT=1 capillary build -t my-app .
 capillary build -t my-app --secret id=token,src=token.txt .   # an option that only BuildKit has is enough
 ```
 
+`capillary build` also takes BuildKit if there is a file such as `app.Dockerfile.dockerignore` next to the Dockerfile, or if that asks for another syntax. The own builder refuses such a file by name, so nothing that it should keep out gets into an image. With `docker build` or Compose, it can only see that if your `.dockerignore` does not leave out the file itself. `--progress`, `--provenance=false` and `--sbom=false` mean nothing to the own builder, so they are left out, with a note.
+
 The first such build downloads BuildKit (114 MB) and starts it as the container `buildx_buildkit_capillary`. Nothing of it is there before. Idle it takes about 80 MB of memory, so the engine stops it after five minutes without a build. The next build starts it again, which takes about a second, and finds its cache in a volume. BuildKit's container is privileged, as with Docker. To remove it with its cache, run `capillary buildx rm capillary`.
 
-With both builders, unchanged steps are reused. `capillary builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `capillary buildx prune -a` does it for BuildKit.
+On Linux, this BuildKit gets the certificates that your computer trusts, read-only, and the proxy settings that Capillary itself was started with, such as `https_proxy`. So it also works behind a company's proxy that signs connections again. Both are read again each time BuildKit starts, and no other container gets them. Your `RUN` steps do not get them either: use `--build-arg https_proxy=...` for those, and a secret for the certificates. A proxy at `localhost` or `127.0.0.1` cannot be reached from a container, so BuildKit does without it. Give Capillary an address that containers can reach.
+
+With both builders, unchanged steps are reused. After `--no-cache`, the new results are the ones that count. `capillary builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `capillary buildx prune -a` does it for BuildKit.
 
 **With plain `docker build`** and the buildx plugin, BuildKit runs in the same way, but it keeps the image to itself unless you add `--load`. To avoid that, make a builder with the name of your Docker context, before you make the context. On a Mac, Capillary does this when it creates its context:
 
@@ -188,7 +214,7 @@ Registries with a user name and password work, and those that hand out tokens, s
 - **Your password** is kept by the Docker CLI, as always, in `~/.docker/config.json` or in your system's password store. It sends the password along with each request. Capillary never writes it to disk, to a log or to a command line, and does not pass it on when a registry sends a download to another server.
 - **What `push` sends:** layers of a pulled image arrive with the same content, so the image keeps its ID. They are compressed again, so their digests in the registry can differ from where you pulled them. Layers that the registry has are skipped.
 - **Images pulled by an older version** of Capillary must be pulled again before you can push them, or an image built from them.
-- **Registries without TLS:** plain `http` is only used for `localhost` and `127.0.0.1`. For another one, start Capillary with `capillary --insecure-registry registry.lan:5000`, once for each. This also accepts a certificate that cannot be checked. Anyone on the network between can then read your password and change your images.
+- **Registries without TLS:** plain `http` is only used for `localhost` and `127.0.0.1`. For another one, start Capillary with `capillary --insecure-registry registry.lan:5000`, once for each, or name it in the [settings](#settings). This also accepts a certificate that cannot be checked. Anyone on the network between can then read your password and change your images.
 
 A download that breaks off goes on where it stopped, and is tried again a few times. Layers can be compressed with gzip or zstd.
 
@@ -257,6 +283,7 @@ capillary system prune -a --filter until=24h
 
 These work as in Docker, with its filters: `docker ps -f before=web -f exited=1 -f 'name=^web-[0-9]+$'`, or `docker images 'my-*:1.*'`. A filter that does not exist is refused, because scripts often remove what they get back. `prune` refuses to remove images and build layers while a build or a download runs.
 
+- **Images that lose their name** to a new build, pull or `load` stay as `<none>`, as in Docker, until `capillary image prune` or `rmi` with their ID. A running container keeps its image in any case.
 - `commit` leaves out device files, as `pull` does.
 - `top` uses this computer's own `ps`, so it takes the same options. In the VM on a Mac there is none, so there it only gives the usual list.
 
@@ -269,10 +296,11 @@ capillary run -d --log-opt max-size=10m --log-opt max-file=3 nginx:alpine
 
 `docker logs` works as in Docker, with `-f`, `-t`, `--since`, `--until`, `--tail` and `--details`.
 
-- **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`.
+- **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`. The [settings](#settings) can have others for all new containers.
 - **Drivers:** `json-file`, `local` and `none`. The first two store the same thing here, in a format of Capillary's own, which `docker logs` reads. `none` shows output to whoever is attached and never writes it to disk. Other drivers and options are refused by name.
 - **Nothing is lost for `docker run` and `attach`.** If such a client reads slowly, its container waits, as in Docker. `docker logs -f` does not hold up a container. It skips ahead if it falls behind by more than the limit.
-- **On a full disk,** containers go on, and what they print is not kept.
+- **On a full disk,** containers go on, and what they print is not kept. `stop`, `kill`, `rm -f`, `wait` and `system prune` still work, because the engine keeps 4 MB for that in `/var/lib/capillary/ballast`. `pull` and `build` fail with a clear message and leave nothing behind.
+- **Limits for watching files:** the engine raises `fs.inotify.max_user_instances` to 1024 and `fs.inotify.max_user_watches` to 524288 if they are lower. Programs in containers that wait for edits count towards them. If they are used up all the same, `run`, `wait`, `stop`, `logs -f` and `events` still work, but look for news ten times a second.
 
 Logs from an older version of Capillary, which had no times, are converted when the engine starts. Their lines get the time of the last one. If one is larger than 100 MB, the newest part stays.
 
@@ -299,6 +327,7 @@ A container is confined as in Docker's default:
 - **Devices:** the kernel lets each container open only the usual devices, such as `/dev/null`, and those named with `--device` or `--device-cgroup-rule`. This also holds for device files that a program makes itself or finds in a volume, whatever other rights it has.
 
 - **Limits:** as many open files, processes and as large core files as in Docker's own service. `--ulimit`, `--pids-limit` and `--memory` set others.
+- **When memory runs out,** the kernel ends a program in a container before the engine or its log collector. `--oom-score-adj` sets how likely that is for one container.
 - **A new container starts clean:** connections of an earlier container with the same address are forgotten before it can get them.
 
 Seccomp and AppArmor can each be turned off with `unconfined`. `--privileged` turns all of this off, and gives the container every device of this computer. Docker itself runs in such a container (`docker run --privileged docker:dind`), with containers and BuildKit builds of its own.
@@ -307,9 +336,64 @@ Seccomp and AppArmor can each be turned off with `unconfined`. `--privileged` tu
 
 Where the kernel cannot enforce rules for devices, which needs BPF for cgroup v2, all that a container can write to is mounted so that device files do not work. Options that need the rules, such as `--device` and `--cap-add SYS_ADMIN`, are then refused.
 
-Only root can open the engine's socket. Whoever can use it controls the computer. That is also true for a container that gets it with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. So does the socket's path on the Mac, `~/.capillary/capillary.sock`, which tools such as Testcontainers and `act` pass on. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
+Only root can open the engine's socket. Whoever can use it controls the computer. If you want to use the engine without `sudo`, for example from an IDE or with Testcontainers, name a group:
+
+```sh
+./install.sh --group capillary    # makes the group, adds you to it, and writes it to the settings
+```
+
+Log out and in again. If the engine was running already, restart it too. **Every member of that group is as powerful as root,** because a container can mount all of this computer's files. So only add people whom you would also give the root password. Without a group, only root gets in. `capillary --group NAME` does the same for a group that exists.
+
+A container that gets the socket is as powerful too, for example with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. So does the socket's path on the Mac, `~/.capillary/capillary.sock`, which tools such as Testcontainers and `act` pass on. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
 
 This version was reviewed for ways out of a container, for hostile images, registries and web pages, and for other users and computers. No way from a default container to the host was found. That was a review by the same kind of tool that wrote most of the code, not by an independent expert.
+
+### The service
+
+Where systemd runs, `install.sh` sets up `capillary.service`:
+
+```sh
+systemctl status capillary
+journalctl -u capillary             # its log
+sudo systemctl restart capillary    # stops all containers. Those with a restart policy start again
+sudo systemctl disable --now capillary
+```
+
+- **After a crash** of the engine, systemd starts it again. Containers with a restart policy come back, also after the computer has restarted.
+- **An update:** `git pull` and `./install.sh`. That never stops an engine that is running. It says that you have to restart it, and which containers that stops.
+- **To remove Capillary:** `./uninstall.sh` stops the engine and removes the program and the service. Your images, containers, volumes and settings stay. `./uninstall.sh --data` deletes them too, after it has said how much that is and you have typed `yes`.
+- **Behind a proxy,** write lines such as `HTTPS_PROXY=http://proxy.lan:3128` into `/etc/capillary/environment`, and restart it.
+- **Without the service,** the engine ends with its terminal, and with it all containers.
+
+`capillary --help` lists the engine's options. The service takes them from the [settings](#settings).
+
+### Settings
+
+On Linux, the engine reads `/etc/capillary/config.json`, if it is there. The names are those of Docker's `daemon.json`:
+
+```json
+{
+    "registry-mirrors": ["https://mirror.gcr.io"],
+    "dns": ["192.168.1.1"],
+    "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+```
+
+| Setting | What it does |
+|---|---|
+| `registry-mirrors` | Addresses that are asked first for images of Docker Hub, in this order. See below |
+| `insecure-registries` | Registries that may do without TLS, like the option `--insecure-registry` |
+| `dns`, `dns-search`, `dns-opts` | Name servers, search domains and options for containers that have none of their own |
+| `log-driver`, `log-opts` | The logging driver and its options, for new containers that have none of their own |
+| `dashboard` | The dashboard's port, or `"off"` |
+| `domains` | The port for [names in the browser](#names-in-the-browser), like the option `--domains`, or `"off"` |
+| `group` | A group whose members may use the engine without `sudo`, like the option `--group`. See [Security](#security) |
+
+- **Mistakes:** an unknown name or a wrong value stops the start, and the error says which one. `capillary --check-config` only checks the settings. `--config FILE` reads another file. An option such as `--dashboard` wins over the file.
+- **Changes** work at once, except for `dashboard`, `domains` and `group`, which need a restart. Name servers reach a container when it starts. If the file has a mistake by then, `run`, `create` and `pull` fail and name it.
+- **Mirrors** help against Docker Hub's limit for pulls. If a mirror cannot be reached or does not have an image or a layer, the next one is asked, and in the end Docker Hub. `pull` says so. Your login for Docker Hub is never sent to a mirror. Digests are checked as always, but which image a tag stands for is the mirror's decision, so only name one that you trust. One with plain `http` has to be in `insecure-registries` too. BuildKit downloads by itself and does not use these mirrors.
+
+On a Mac there is no such file yet.
 
 ### ARM64 Linux
 
@@ -373,19 +457,21 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 
 ### Dashboard
 
-`sudo capillary` prints a link such as `http://127.0.0.1:7117/#token=...`. Open it to run and look after containers in the browser:
+`sudo capillary --link` prints a link such as `http://127.0.0.1:7117/#token=...`. An engine that you start in a terminal prints it there too, but never into a log. Open it to run and look after containers in the browser:
 
 - **Containers:** CPU and memory with a line for the last 2 minutes, health, search, sorting, and buttons to start, stop, pause, restart and remove.
 - **Compose projects:** their containers stand together below the project's name, with buttons for the whole project. Starting and stopping keeps the order of `depends_on` and waits for health checks, as Compose does. Removing a project keeps its volumes, unless you tick them.
-- **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
+- **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve, and so does its [name](#names-in-the-browser) with `--domains`. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
+- **Shell:** a terminal in a running container, next to its log. `vi`, `less` and `top` work in it. It uses `bash` if the image has it, or else `sh`, and ends when you close the details or the page. Shift and Tab leaves it for keyboard users.
 - **Images:** pull with progress for each layer, see which containers use an image, and clean up untagged ones.
 - **Volumes and networks:** see which containers use them, create, remove, and clean up unused ones. Before a volume goes, the page says that its data is lost. When it cleans up, it only takes volumes with a name if you pick them.
+- **Disk:** how much room images, containers, volumes and the build cache take, as `docker system df` counts it, and what can go. Each kind has a button of its own, which first lists what it would remove. The page also warns when less than a tenth of the disk is free.
 - **Run a container:** a form for networks, TCP and UDP ports, variables, volumes, limits and the restart policy. It also shows the same run as a `capillary` command to copy.
 - **Private images:** sign in to a registry from the form or after a failed pull. The page keeps the password in memory until you close or reload it. It is not saved, and not part of the command that the form shows.
 
 It works on a phone-sized window, in light and dark, and with the keyboard alone. Press `?` for the shortcuts. The lines start when you open the page, because the engine keeps no history.
 
-The page only answers on this computer, and only with the token from the link. Treat that link like a root password. Change the port with `sudo capillary --dashboard 8000`, or turn the page off with `--dashboard off`.
+The page only answers on this computer, and only with the token from the link. Treat that link like a root password. A shell also needs the token, and only opens for the page itself, not for other websites. Change the port with `sudo capillary --dashboard 8000` or in the [settings](#settings), or turn the page off with `off` instead of the port.
 
 It can run next to Docker. It has its own socket, and keeps its files in `/var/lib/capillary`.
 
@@ -421,28 +507,31 @@ These tools were tried with the engine's socket too:
 - **[Testcontainers](https://testcontainers.com) for Node 12:** Postgres, Redis, networks, copying files, building an image, and its own cleanup.
 - **The [devcontainer](https://github.com/devcontainers/cli) command:** a dev container with a Dockerfile, a feature and a command after creation, with `DOCKER_BUILDKIT=0 devcontainer up --buildkit never`. With BuildKit it fails, for the reason [below](#known-problems).
 
-Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`. On Linux they need `sudo`, because only root can open that socket.
+Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`. On Linux they need `sudo`, because only root can open that socket, unless you name a [group](#security) for it.
 
 ## How it works
 
 - **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections, for finished containers, and for the next restart or health check that is due.
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
 - **No helper per container.** The daemon adopts each container directly. Published ports need none either.
-- **The kernel forwards published ports.** The engine writes a firewall rule for each. The daemon also holds a socket for each, so that no other program can take the port. What the rules cannot pass on arrives at that socket: connections to `::1`, and IPv6 clients of a container without IPv6. For those, the daemon starts a small process that copies the data and ends ten seconds after the last one.
+- **The kernel forwards published ports.** The engine writes a firewall rule for each, or one for a whole range such as `-p 10000-12000:10000-12000/udp`. The daemon also holds a socket for each, so that no other program can take the port. What the rules cannot pass on arrives at that socket: connections to `::1`, and IPv6 clients of a container without IPv6. For those, the daemon starts a small process that copies the data and ends ten seconds after the last one.
 - **A group for each container,** at `/sys/fs/cgroup/capillary/ID`. It has the limits and the rules for devices. A program starts right inside of its group, because moving it there later would take up to 30 ms.
 - **One process for all logs.** It reads the output of every container, also from terminals, and adds the time to it. It runs only while there are containers. The daemon holds a copy of every pipe, and of what is just being written. So if this process dies, the next one goes on where it stopped, and no container notices. Only a terminal can lose the few bytes read in that very moment.
-- **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
+- **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. If it dies, the daemon starts another one. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
 - **No waiting for the disk where nothing has to last.** Containers with `--rm` and the steps of a build are deleted after a crash of the computer anyway. So `fsync` does nothing in their files, and their end does not write out the disk. Containers with a volume or a mounted folder are left out of this, because what they write there stays. Linux before 5.10 cannot do this, so there they are slower.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks. That happens in a process of its own, locked into the new layer's folder and limited to 1 GB of memory.
+- **Layers are downloaded side by side,** up to 8 at a time, and one that two pulls need only once. If you stop a pull, its downloads end at once. Layers that are whole by then stay for the next time.
 - **Layers are not kept twice.** `push` needs the exact archive that a layer came from. The engine only keeps what the unpacked files don't tell, such as their order and the headers, compressed in `recipes`. For five common images with 525 MB of files, that took 0.7 MB.
 
 | File | What it does |
 |---|---|
 | `main.blood` | The daemon loop |
+| `config.blood` | The options of the engine, and its file with settings |
 | `api.blood` | The Docker API calls |
 | `http.blood` | A small HTTP server |
 | `build.blood` | Building images from a Dockerfile |
 | `caches.blood` | `RUN --mount` in it, and the caches that stay |
+| `socket.blood` | WebSockets, for the shell of the dashboard and for `attach/ws` |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
 | `settings.blood` | Limits, capabilities and other options of a container, and refusing the rest |
 | `run.blood` | Namespaces, overlayfs, devices, starting and stopping |
@@ -463,6 +552,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `networks.blood` | Networks, and which containers are on them |
 | `net.blood` | Bridges and firewall rules |
 | `ports.blood` | Published ports: reading `-p`, holding the ports, and what the firewall rules cannot pass on |
+| `domains.blood` | Containers by name in the browser, for `--domains` |
 | `address.blood` | IPv4 and IPv6 addresses |
 | `dns.blood` | Container names |
 | `registry.blood` | Downloading and unpacking images |
@@ -472,7 +562,9 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `archive.blood` | `docker save`, `load` and `import` |
 | `platform.blood` | Images for another processor, and finding an emulator |
 | `store.blood` | The files on disk |
-| `sys.blood` | System calls |
+| `install.sh`, `uninstall.sh` | Installing on Linux and macOS, and removing on Linux |
+| `sys.blood` | System calls, and telling systemd that the engine is ready |
+| `capillary.service` | The service for systemd |
 | `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
 | `vm/decide.blood` | Its options |
 | `vm/order.blood` | The guest's syncs, in order. `vm/kernel/20-disk-flush.patch` is the guest's side of it |
@@ -493,10 +585,10 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **`--platform` for `save`, `load`, `push` and `image inspect`.** The Docker CLI wants a newer version of the API for those. They work on all platforms of an image.
 - **These options of `docker run`:** `--gpus`, `--cgroup-parent`, `--userns` other than `host`, `--runtime` other than `runc`, `--storage-opt`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--oom-kill-disable`, `--link-local-ip`, `--isolation`, `--umask`, `--volume-driver` other than `local`, and `--link` on the default network. `--memory-swappiness` only works with cgroup v1, and `--blkio-weight-device` depends on the disk's scheduler.
 - **Mounts of an image** (`--mount type=image`), which came with a later version of Docker's API, and mount propagation other than `rprivate`.
-- **In Capillary's own builder:** options for limits, extra hosts, security or a cache from another image, `RUN --mount` with a secret or SSH key, `ONBUILD`, `ADD` from Git, and another `# syntax`. [BuildKit](#build-an-image) does all of these.
+- **In Capillary's own builder:** the options `--security-opt`, `--cgroup-parent` and `--squash`, a cache from another image or a registry, `RUN --mount` with a secret or SSH key, `ADD` from Git or with an archive in xz or bzip2 format, `ADD --chmod` with an archive, exceptions such as `--exclude=!name`, heredocs behind `ONBUILD`, and another `# syntax`. [BuildKit](#build-an-image) does all of these but `--squash`.
 - **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
 - **User namespaces, running without root, and SELinux.** See [Security](#security).
-- **On macOS:** Macs with an Intel processor, and ports on IPv6 addresses.
+- **On macOS:** a file with [settings](#settings), Macs with an Intel processor, ports on IPv6 addresses, and [names in the browser](#names-in-the-browser).
 - **A Windows app.**
 
 Options it does not support are refused with an error, not ignored. `tests/options.sh` tries every option that `docker run --help` lists.
@@ -508,7 +600,6 @@ Capillary speaks version 1.44 of the [Docker Engine API](https://docs.docker.com
 | Calls | Used by |
 |---|---|
 | `GET /images/search` | `docker search` |
-| `GET /containers/{id}/attach/ws` | Web pages. The dashboard has a way of its own |
 | `GET /distribution/{name}/json` | Swarm, and some tools that look at an image before they pull it |
 | `POST /session`, `POST /grpc` | A BuildKit inside of the engine. buildx sees that there is none, and starts one in a container |
 | `PUT /volumes/{name}` | Cluster volumes |
@@ -522,7 +613,7 @@ In the calls that are there, these settings are refused by name:
 | `POST /containers/create` | The options above, `NetworkDisabled`, `KernelMemoryTCP`, lists of your own for `MaskedPaths` and `ReadonlyPaths`, `BindOptions` other than `CreateMountpoint`, `Mounts` of the types `npipe` and `cluster`, `GwPriority` and `DriverOpts` of a network |
 | `POST /containers/{id}/update` | Everything but the restart policy and the limits for memory, processors and processes |
 | `POST /commit` | A config in the body. `changes` works |
-| `POST /build` | `remote`, `extrahosts`, `cachefrom`, `memory`, `memswap`, `cpushares`, `cpusetcpus`, `cpuperiod`, `cpuquota`, `shmsize`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
+| `POST /build` | `remote`, `cachefrom` other than plain names, `networkmode=container:ID`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
 | `POST /build/prune` | `keep-storage`, and filters other than `until` and labels |
 | `POST /volumes/create` | `Driver` other than `local`, `DriverOpts`, `ClusterVolumeSpec` |
 | `POST /networks/create` | See [Networking](#networking) |
@@ -531,8 +622,6 @@ In the calls that are there, these settings are refused by name:
 ### Known problems
 
 - **BuildKit does not see images that are only in Capillary.** It runs in a container of its own, so a `FROM my-base` that you built or loaded fails there with `pull access denied`. Capillary's own builder uses them: `DOCKER_BUILDKIT=0`, which `capillary build` sets. With Docker, both work.
-- `docker images` and `image inspect` show the size of the download, and not that of the unpacked files. `docker system df` shows real sizes.
-- If another program clears the whole firewall, published ports and the separation of networks are gone until Capillary is started again.
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
 - A container that is only on `--internal` networks cannot reach the published ports of other containers.
 - On a Mac, a container does not see the address of a client, but the one of its network's gateway.
@@ -552,13 +641,16 @@ sudo ./tests/network.sh  # Linux, with the daemon running. Published ports, IPv6
 sudo ./tests/build.sh    # Linux, with the daemon running. Both builders, compared with each other, and BuildKit's idle stop
 sudo ./tests/logs.sh     # Linux, with the daemon running. Logs, their limits, and the process that writes them
 sudo -E ./tests/dashboard.sh # Linux, with the daemon running. The dashboard in a real browser: CHROME=/path/to/chrome names it
-sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which stops all containers
+sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which stops all containers. Settings, the group and the service too
+sudo ./tests/install.sh  # Linux, with the daemon running and ./capillary built. install.sh and uninstall.sh in four distributions
 ./tests/mac.sh           # macOS, after vm/package.sh app. Starts its own virtual machine
 sudo ./tests/images.sh   # Linux, with the daemon running. 66 popular images, about 12 GB of downloads. Goes on after a stop
 sudo ./tests/projects.sh # Linux, with the daemon running. 18 real Compose projects, about 5 GB. Goes on after a stop
 sudo ./tests/guest.sh    # Linux, after vm/guest/build.sh. The Mac's virtual machine in QEMU: its connections, clock and disk
 sudo ./tests/fakemac.sh  # Linux, after vm/guest/build.sh. The Mac's program, with a stand-in for macOS
 ```
+
+`restart.sh` and `network.sh` want an engine that you started by hand, because systemd would start its own one again. So run `sudo systemctl stop capillary` first if you have the service.
 
 `e2e.sh` and `mac.sh` include Compose, with a Postgres, Redis and web app stack, if its plugin is installed, on Linux for root. Otherwise they say that they skip it. On a slow or busy machine, `sudo SLOW=5 ./tests/e2e.sh` makes the time limits and pauses 5 times longer.
 

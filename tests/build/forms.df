@@ -1,0 +1,39 @@
+FROM BASE AS early
+RUN false
+FROM BASE AS early
+SHELL ["/bin/ash", "-c"]
+ENV KEPT=yes
+WORKDIR /waiting
+ONBUILD COPY src/*.txt .
+ONBUILD RUN echo "$0 $KEPT" >later
+ONBUILD ENV SET=${KEPT}
+RUN echo now >early
+FROM early
+RUN echo "$0 $SET" >/shell
+COPY --chmod=u=rwX,go=rX src /c1/
+COPY --chmod=go-rwx,u+x src/a.txt /c2/new/a.txt
+COPY --chmod=+x root.txt /c3/
+COPY --chmod=+w root.txt /c4
+COPY --chmod==r root.txt /c5
+COPY --chmod=g=u,o=g-x pk/run.sh /c6
+COPY --chmod=a+rwxt src/sub /c7
+COPY --chmod=u+s,g-r+w pk/run.sh /c8
+COPY --chmod=go= src /c9
+COPY --chmod=ug+X pk /c10
+COPY --chmod=0640 src /c11
+COPY --chmod=0 pk /c12/new/
+COPY --chmod=o+t,u+x,o+X root.txt /c13
+COPY --chmod=g+t,a-x+X pk/run.sh /c14
+COPY root.[a-m]* src/[^b]*.txt src/[a-c].* /p1/
+COPY root.txt nothing.* /n1/
+COPY nothing.* /n2/
+COPY arr[[]0].txt src/[!b]* /n4/
+COPY nothing.* src/n[a-b] /n3
+COPY --exclude=[a-b].* --exclude=**/[^c]*.md src /p2/
+COPY --parents src/**/*.md /p3/
+COPY --parents **/a.txt ./src/./**/d.md /p4/
+COPY --parents src/s*/** /p5/
+COPY --parents src/su[a-c] /p6/
+ADD --chown=5:6 t.tgz /a1/
+ADD --chown=bin t.tar root.txt /a2/
+ADD --chown=0:7 --chmod=go-r root.txt /a3/

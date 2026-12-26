@@ -120,7 +120,7 @@ mkdir -p "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib" "$root/$mods"
 for d in bin sbin lib; do ln -s "usr/$d" "$root/$d"; done
 for d in dev proc sys run tmp var/lib/capillary etc/ssl/certs; do mkdir -p "$root/$d"; done
 for f in $PROGRAMS $PLUGINS; do take "$f"; done
-for t in iptables iptables-restore ip6tables ip6tables-restore; do ln -s xtables-nft-multi "$root/usr/sbin/$t"; done
+for t in iptables iptables-restore iptables-save ip6tables ip6tables-restore ip6tables-save; do ln -s xtables-nft-multi "$root/usr/sbin/$t"; done
 ln -s dash "$root/usr/bin/sh"
 cp "$work/initrd/bin/busybox" "$root/usr/bin/"
 for a in $APPLETS; do ln -s busybox "$root/usr/bin/$a"; done

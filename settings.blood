@@ -63,19 +63,7 @@ pub fn adjust(mut s: Spec, h: std.json.Cursor) needs { C, std.sys.Fs } fails { F
         } else if o.replace(":", "=") != "label=disable" { fail fault(501, "capillary does not support the security option ${if o.len() > 100 { name } else { o.clone() }} yet") }
     }
 
-    if h.opt_field("Ulimits")? is .Some(found) { if !(found.kind()? is .Null) {
-        let list = found
-        loop {
-            let .Some(u) = list.next_elem()? else { break }
-            let name = u.str_or("Name", "")?
-            let what: i32 = -1
-            for i in 0..LIMITS.len() { if LIMITS[i] == name { what = i.to_i32() } }
-            if what < 0 { fail fault(400, "unknown ulimit ${name}") }
-            let l = Limit { what, soft: u.i64_or("Soft", 0)?, hard: u.i64_or("Hard", 0)? }
-            if l.hard >= 0 && (l.soft < 0 || l.soft > l.hard) { fail fault(400, "the soft limit of ulimit ${name} is above its hard limit") }
-            s.limits.push(l)
-        }
-    } }
+    ulimits(mut s, h)?
     for v in entries(h, "Sysctls")? { s.sysctls.push("${v.0}=${v.1}") }
     for t in entries(h, "Tmpfs")? { s.binds.push(in_memory(t.0, t.1)?) }
     s.shm = h.i64_or("ShmSize", 0)?
@@ -96,7 +84,7 @@ pub fn adjust(mut s: Spec, h: std.json.Cursor) needs { C, std.sys.Fs } fails { F
         for t in items(h, k.0)? { let l = std.json.Cursor.new(t); s.groups.push("io.max ${disk_number(l.str_or("Path", "")?)?} ${k.1}=${l.u64_or("Rate", 0)?}") }
     }
     if s.res.swappiness >= 0 && unified() { fail fault(501, "this computer has cgroup v2, which has no MemorySwappiness (--memory-swappiness) for a container") }
-    if !unified() { for v in [("CPU limits", s.res.nano + s.res.quota + s.res.period + s.res.shares), ("CpusetCpus", s.res.cpus.len().to_i64()), ("CpusetMems", s.res.mems.len().to_i64()), ("MemoryReservation", s.res.kept), ("MemorySwap", s.res.swap), ("BlkioWeight", weight), ("limits for disks", s.groups.len().to_i64())] { if v.1 != 0 { fail fault(501, "capillary only supports ${v.0} on a system with cgroup v2") } } }
+    only_v2(s)?
 
     s.oom = h.i64_or("OomScoreAdj", 0)?
     if s.oom < -1000 || s.oom > 1000 { fail fault(400, "Invalid value ${s.oom}, range for oom score adj is [-1000, 1000]") }
@@ -123,12 +111,66 @@ pub fn adjust(mut s: Spec, h: std.json.Cursor) needs { C, std.sys.Fs } fails { F
     spaces(mut s, h)?
 }
 
+/// The limits of each process.
+fn ulimits(mut s: Spec, h: std.json.Cursor) fails { Fault, std.json.Bad } {
+    if h.opt_field("Ulimits")? is .Some(found) { if !(found.kind()? is .Null) {
+        let list = found
+        loop {
+            let .Some(u) = list.next_elem()? else { break }
+            let name = u.str_or("Name", "")?
+            let what: i32 = -1
+            for i in 0..LIMITS.len() { if LIMITS[i] == name { what = i.to_i32() } }
+            if what < 0 { fail fault(400, "unknown ulimit ${name}") }
+            let l = Limit { what, soft: u.i64_or("Soft", 0)?, hard: u.i64_or("Hard", 0)? }
+            if l.hard >= 0 && (l.soft < 0 || l.soft > l.hard) { fail fault(400, "the soft limit of ulimit ${name} is above its hard limit") }
+            s.limits.push(l)
+        }
+    } }
+}
+
+/// Refuses limits that only the newer control groups have.
+fn only_v2(s: Spec) needs { C, std.sys.Fs } fails { Fault } {
+    if !unified() { for v in [("CPU limits", s.res.nano + s.res.quota + s.res.period + s.res.shares), ("CpusetCpus", s.res.cpus.len().to_i64()), ("CpusetMems", s.res.mems.len().to_i64()), ("MemoryReservation", s.res.kept), ("MemorySwap", s.res.swap), ("BlkioWeight", s.res.weight), ("limits for disks", s.groups.len().to_i64())] { if v.1 != 0 { fail fault(501, "capillary only supports ${v.0} on a system with cgroup v2") } } }
+}
+
 /// True for a list without elements, and false for none at all. One with elements is not supported.
 fn is_empty_list(h: std.json.Cursor, key: str) -> bool fails { Fault, std.json.Bad } {
     let .Some(v) = h.opt_field(key)? else { return false }
     if v.kind()? is .Null { return false }
     if !strings(h, key)?.is_empty() { fail fault(501, "capillary does not support a list of its own for ${key} yet") }
     true
+}
+
+/// The container of a step in a build, without anything that is its own.
+pub fn plain_step() -> Spec {
+    Spec {
+        id: "", name: "", image: "build", image_id: "", created: 0, layers: [], argv: [], env: [], cwd: "", user: "", hostname: "build", labels: "{}",
+        tty: false, open_stdin: false, attach_stdin: false, auto_remove: false, privileged: false, readonly: false, net: "", binds: [], memory: 0, pids: 0, publish: [],
+    }
+}
+
+/// The limits and names that the steps of a build get, from the parameters of its request.
+pub fn step_settings(r: Req) -> Spec needs { C, std.sys.Fs } fails { Fault, std.json.Bad } {
+    let s = plain_step()
+    for p in r.query.split("&") { if p.starts_with("extrahosts=") { s.hosts.push(decode(sub(p, 11, p.len()))) } }
+    check_names(s)?
+    let all: Vec<str> = []
+    for k in [("memory", "Memory"), ("memswap", "MemorySwap"), ("shmsize", "ShmSize"), ("cpushares", "CpuShares"), ("cpuperiod", "CpuPeriod"), ("cpuquota", "CpuQuota")] {
+        let v = param(r, k.0)
+        if v.is_empty() { continue }
+        let n = try { std.num.parse_i64(v)? } catch { _ => fail fault(400, "invalid value for ${k.0}: ${v}") }
+        all.push("${q(k.1)}:${n}")
+    }
+    for k in [("cpusetcpus", "CpusetCpus"), ("cpusetmems", "CpusetMems")] { all.push("${q(k.1)}:${q(param(r, k.0))}") }
+    if !param(r, "ulimits").is_empty() { all.push("\"Ulimits\":${param(r, "ulimits")}") }
+    let text = "{${std.text.join(all, ",")}}"
+    let h = std.json.Cursor.new(text)
+    ulimits(mut s, h)?
+    s.shm = h.i64_or("ShmSize", 0)?
+    if s.shm < 0 { fail fault(400, "the size of /dev/shm cannot be negative") }
+    resources(mut s, h)?
+    only_v2(s)?
+    s
 }
 
 /// The elements of a list of objects, each as text.

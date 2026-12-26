@@ -90,6 +90,23 @@ check "/dev of the host"     "ok no"     "$(run -v /dev:/dev $IMG sh -c 'echo x 
 check "read-only includes what is below" "0" "$(mkdir -p "$d/r/s"; mount -t tmpfs x "$d/r/s"; run -v "$d/r":/r:ro $IMG touch /r/s/x 2>/dev/null; ls "$d/r/s" | wc -l; umount "$d/r/s")"
 }
 
+memory() { # who ends first when memory runs out
+adj() { for p in "$@"; do cat "/proc/$p/oom_score_adj"; done | xargs; }
+t rm -f secm >/dev/null 2>&1; t run -d --name secm --network none --health-interval 1s --health-cmd 'cat /proc/self/oom_score_adj' $IMG sleep 100 >/dev/null
+check "the engine and its log collector come last" "-500 -500" "$(adj "$(pgrep -ox capillary)" $(for p in $(pgrep -x capillary); do for f in /proc/$p/fd/*; do [ "$(readlink "$f")" == /var/lib/capillary/logs.lock ] && echo $p; done; done))"
+for _ in $(seq $((50*SLOW))); do [ "$(t inspect -f '{{len .State.Health.Log}}' secm)" != 0 ] && break; sleep .1; done
+printf "FROM $IMG\nRUN echo in a step: \$(cat /proc/self/oom_score_adj)\n" >"$d/Dockerfile"
+check "containers do not"    "0 0 0 in a step: 0" "$(run $IMG cat /proc/self/oom_score_adj) $(t exec secm cat /proc/self/oom_score_adj) $(t inspect -f '{{(index .State.Health.Log 0).Output}}' secm | xargs) $(b --no-cache "$d" | grep -o '^in a step.*')"
+check "--oom-score-adj"      "-300 -300 300" "$(run --init --oom-score-adj -300 $IMG cat /proc/1/oom_score_adj /proc/self/oom_score_adj | xargs) $(run --oom-score-adj 300 $IMG cat /proc/self/oom_score_adj)"
+# A registry that never answers holds a pull.
+python3 -I -c 'import socket, time; s = socket.create_server(("127.0.0.1", 5067)); c = s.accept(); time.sleep(99)' & r=$!; sleep 1
+docker pull 127.0.0.1:5067/x >/dev/null 2>&1 & p=$!
+of() { ss -Htnp state established "dport = :5067" | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -1; }
+for _ in $(seq $((50*SLOW))); do [ "$(of)" ] && break; sleep .1; done; c=$(of)
+check "nor does a pull"      "0 0"       "$(adj "$c" "$(awk '{print $4}' "/proc/$c/stat")")"
+kill $p $r; t rm -f secm >/dev/null
+}
+
 escape() { # ways out through the engine's own processes and files
 t rm -f sece >/dev/null 2>&1; t run -d --name sece --network none --init --cap-add SYS_PTRACE $IMG sleep 100 >/dev/null
 none() { for i in $(seq 3 20); do t "$@" -w /proc/self/fd/$i ${N:-$IMG} ls -d ../containers ../../containers ../../../lib/capillary 2>/dev/null; done; }
@@ -141,7 +158,46 @@ w() { curl -s --noproxy '*' -m $((10*SLOW)) -o /dev/null -w '%{http_code} ' "$@"
 check "dashboard: token"     "200 401 401 401 " "$(w -H "$T"; w; w -H 'X-Capillary-Token;'; w -H "${T}0")"
 check "dashboard: host name" "403 403 403 200 " "$(w -H "$T" -H 'Host: evil.example'; w -H "$T" -H 'Host: 127.0.0.1.evil.example:7117'; w -H "$T" -H 'Host;'; w -H "$T" -H "Host: localhost:${W#*:}")"
 check "dashboard: origin"    "403 403 403 200 " "$(w -H "$T" -H 'Origin: http://evil.example'; w -H "$T" -H 'Origin: null'; w -H "$T" -H 'Origin: http://127.0.0.1:1'; w -H "$T" -H "Origin: http://$W")"
+check "dashboard: what its page may do" "default-src 'none' script-src 'unsafe-inline' connect-src 'self' ws://$W frame-ancestors 'none'" "$(curl -si --noproxy '*' "http://$W/" | tr -d '\r' | sed -n 's/^Content-Security-Policy: //p' | tr ';' '\n' | grep -E 'default|script|connect|frame' | xargs -d '\n' | tr -s ' ' | sed 's/^ //')"
 check "dashboard is only here" "127.0.0.1:${W#*:}" "$(ss -Hltn "sport = :${W#*:}" | awk '{print $4}' | xargs)"
+t rm -f secw >/dev/null 2>&1; t run -d --name secw --network none $IMG sleep 100 >/dev/null
+tok=${T#*: } python3 -I - "$W" >"$d/ws" <<'P'
+import base64, hashlib, http.client, json, os, socket, struct, sys
+W, tok = sys.argv[1], os.environ["tok"]; host, port = W.split(":")
+def new():
+    c = http.client.HTTPConnection(host, int(port), timeout=60)
+    c.request("POST", "/containers/secw/exec", json.dumps({"Tty": True, "AttachStdin": True, "Cmd": ["cat"]}), {"X-Capillary-Token": tok, "Content-Type": "application/json"})
+    return json.loads(c.getresponse().read())["Id"]
+key = base64.b64encode(b"0123456789abcdef").decode(); wanted = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+def dial(path=None, send=b"", **change):
+    h = {"Host": W, "Origin": "http://" + W, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key, "Sec-WebSocket-Protocol": "capillary, token." + tok}
+    for k, v in change.items(): h[k.replace("_", "-")] = v
+    s = socket.create_connection((host, int(port)), 60)
+    s.sendall((f"GET {path or '/exec/' + new() + '/ws'} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items() if v is not None) + "\r\n").encode() + send)
+    f = s.makefile("rb"); code = f.readline().split()[1].decode(); head = {}
+    while (l := f.readline().strip()): k, v = l.decode().split(": ", 1); head[k.lower()] = v
+    return code, head, f, s
+def end(frame): # the code that the engine closes with after such a frame
+    _, _, f, s = dial(send=frame)
+    while True:
+        a, n = f.read(2); n = n if n < 126 else struct.unpack(">H", f.read(2))[0]; data = f.read(n)
+        if a == 0x88: return struct.unpack(">H", data[:2])[0]
+def codes(*all): print(*(c if isinstance(c, (str, int)) else c[0] for c in all))
+c = dial(); print(c[0], c[1]["sec-websocket-accept"] == wanted, c[1]["sec-websocket-protocol"], tok in str(c[1]))
+codes(*(dial(Sec_WebSocket_Protocol=p) for p in ("capillary", "capillary, token." + tok + "0", "capillary, token.", tok, None)), dial(Sec_WebSocket_Protocol="capillary", X_Capillary_Token=tok))
+codes(*(dial(Origin=o) for o in (None, "null", "http://evil.example", "http://127.0.0.1:1", "http://secw.capillary.localhost:8000", "https://" + W)))
+codes(*(dial(Host=o) for o in ("evil.example", "secw.capillary.localhost:" + port, None)), dial(Host="evil.example", Origin="http://evil.example"))
+codes(dial("/containers/json"), dial("/containers/secw/attach/ws?stream=1", Origin=None), dial("/v1.44/containers/secw/attach/ws?stream=1", Sec_WebSocket_Protocol=None))
+codes(end(b"\x82\x01a"), end(b"\x82\xff" + struct.pack(">Q", 65537)), end(b"\x82\xff\xff" + b"\xff" * 7), end(b"\xc2\x80abcd"), end(b"\x09\x80abcd"), end(b"\x80\x80abcd"), end(b"\x83\x80abcd"))
+P
+ws() { sed -n "$1p" "$d/ws"; }
+check "a terminal in the dashboard" "101 True capillary False" "$(ws 1)"
+check "refused: a wrong token" "401 401 401 401 401 401" "$(ws 2)"
+check "refused: another origin, or none" "403 403 403 403 403 403" "$(ws 3)"
+check "refused: another host" "403 403 403 403" "$(ws 4)"
+check "that token is for terminals, which are strict" "401 403 401" "$(ws 5)"
+check "refused: frames without a mask, too long or malformed" "1002 1009 1009 1002 1002 1002 1002" "$(ws 6)"
+t rm -f secw >/dev/null
 api() { curl -s --path-as-is --unix-socket /run/capillary.sock -m $((20*SLOW)) -o /dev/null -w '%{http_code} ' "$@"; }
 new() { api -X POST -H 'Content-Type: application/json' "http://x/$1" -d "$2"; }
 check "volume names"         "400 400 400 400 " "$(for n in .. ../x a/b .x; do new volumes/create "{\"Name\":\"$n\"}"; done)"
@@ -164,7 +220,7 @@ check "ping with su's rights" "1 received" "$(run -u 0 secsudo sh -c 'chmod 4755
 t rmi secsudo >/dev/null
 }
 
-ALL="filter rights escape surface programs"
+ALL="filter rights memory escape surface programs"
 for i in "$IMG" "$BIG"; do docker image inspect "$i" >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q "$i" >/dev/null & done; wait
 all=$(mktemp -d "$HOME/.capsec.XXXXXX") || exit 1; trap 'rm -rf --one-file-system "${all:?}"' EXIT; trap 'kill $(jobs -p) 2>/dev/null; exit 1' INT TERM
 for i in ${*:-$ALL}; do ( d=$all/$i.d; mkdir "$d"; "$i" >"$all/$i" 2>&1; echo "$pass $fail" >"$all/$i.sum" ) & done; wait

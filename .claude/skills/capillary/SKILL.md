@@ -19,11 +19,12 @@ capillary version
 - **`capillary: not found`:** Capillary is not installed. On a Mac, look for `/Applications/Capillary.app/Contents/MacOS/capillary` first, which takes the same commands. If `capillary version` shows a `usage:` line instead, the command is from an old version. In a clone of its repository, run `./install.sh`. The Docker CLI is also needed: see the README.
 - **`commands need the Docker CLI`:** only the CLI is missing. The README has the command that installs it alone.
 - **Cannot connect:** on Linux, the engine is not running. Start it as below. On macOS, every command starts it if needed.
-- **`sudo` asks for a password:** you cannot type it. Ask the user to run `sudo capillary` in their own terminal.
+- **`sudo` asks for a password:** you cannot type it. Ask the user to run `sudo systemctl start capillary`, or `sudo capillary` without the service, in their own terminal.
 
-Start the engine in the background on Linux:
+Start the engine in the background on Linux. Without the service that `install.sh` sets up, the second command does it:
 
 ```sh
+sudo systemctl start capillary ||
 sudo sh -c 'umask 077; setsid capillary >/var/log/capillary.log 2>&1 </dev/null &'
 sleep 1; capillary version
 ```
@@ -135,7 +136,9 @@ The first time, this downloads 114 MB and starts the container `buildx_buildkit_
 
 `capillary login`, `pull`, `push` and builds from private images work as in Docker. Let the user log in by themselves: never ask for a password, and never put one in a command. If a pull says that the image needs a login, tell the user to run `capillary login HOST`. Only push when the user asks for it.
 
-Plain `http` works for `localhost` only. For another registry, the user has to start Capillary with `--insecure-registry HOST:PORT`.
+Plain `http` works for `localhost` only. For another registry, the user has to start Capillary with `--insecure-registry HOST:PORT`, or name it below `insecure-registries` in `/etc/capillary/config.json` on Linux.
+
+If Docker Hub allows no more requests, the user can name a mirror in that file, which works at once: `{"registry-mirrors": ["https://mirror.gcr.io"]}`. `capillary --check-config` checks the file.
 
 ## Images from another engine or for another processor
 

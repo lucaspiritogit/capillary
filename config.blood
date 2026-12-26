@@ -1,0 +1,188 @@
+/// The engine's settings: the options it was started with, and a file with the same names as Docker's `daemon.json`. The processes that
+/// answer requests read the file again when they need it, so most changes work without a restart.
+namespace capillary
+
+const SETTINGS: str = "/etc/capillary/config.json"
+const USAGE: str = "usage: capillary [OPTION]..., or capillary COMMAND, such as ps. See capillary --help"
+pub const HELP: str = """
+usage: capillary [OPTION]...     starts the engine, as root
+       capillary COMMAND         runs a command of Docker against it, such as capillary ps
+
+  --config FILE                  reads the settings from FILE instead of /etc/capillary/config.json
+  --check-config                 only checks the settings and the other options
+  --dashboard PORT|off           the port of the dashboard on 127.0.0.1, which is 7117, or no dashboard
+  --domains PORT|off             shows containers at http://NAME.capillary.localhost:PORT, or not, which is usual
+  --group NAME                   lets the members of this group use the engine. Each of them can do what root can
+  --insecure-registry HOST[:PORT]
+                                 a registry that may do without TLS. Give it once for each
+  --link                         prints the link to the dashboard of the running engine
+  --version                      prints the version
+  --help                         prints this
+"""
+
+/// `dashboard` and `domains` are ports, and 0 for none. `group` is who may use the engine besides root. `check` is true if the engine shall only say whether all of this is right.
+pub struct Config {
+    mirrors: Vec<str> = [], insecure: Vec<str> = [], dns: Vec<str> = [], dns_search: Vec<str> = [], dns_options: Vec<str> = [],
+    log: str = "json-file", log_opts: Vec<(str, str)> = [], dashboard: u64 = 7117, domains: u64 = 0, group: str = "", check: bool = false,
+}
+
+/// Reads and checks all settings. An option wins over the file, and registries of both count.
+pub fn config() -> Config needs { C } fails { Fault } {
+    let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
+    let file = ""
+    for i in 1..args.len() { if args[i] == "--config" && i + 1 < args.len() { file = args[i + 1].clone() } }
+    let o = Config {}
+    // Mirrors are checked at the end, because an option can name one of them as insecure.
+    read_settings(mut o, file)?
+    read_options(mut o, args)?
+    for m in o.mirrors { check_mirror(m, o.insecure)? }
+    o
+}
+
+fn read_options(mut o: Config, args: Vec<str>) fails { Fault } {
+    let i: u64 = 1
+    while i < args.len() && !args[i].is_empty() {
+        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if args[i] == "--check-config" { o.check = true; i = i + 1; continue }
+        if args[i] == "--config" {
+            // Processes of the engine read it from other folders too.
+            if !v.starts_with("/") { fail fault(400, "--config needs the full path of a file") }
+        } else if args[i] == "--dashboard" { o.dashboard = port_of(v, "--dashboard")?
+        } else if args[i] == "--domains" { o.domains = port_of(v, "--domains")?
+        } else if args[i] == "--group" {
+            if v.is_empty() || v.starts_with("-") { fail fault(400, "--group needs the name of a group") }
+            o.group = v
+        } else if args[i] == "--insecure-registry" {
+            check_registry(v, "--insecure-registry")?
+            o.insecure.push(v)
+        } else { fail fault(400, USAGE) }
+        i = i + 2
+    }
+}
+
+/// Reads the file. Without a name, it is the usual one, which need not be there.
+fn read_settings(mut o: Config, name: str) needs { C } fails { Fault } {
+    let path = if name.is_empty() { SETTINGS } else { name.clone() }
+    let text = match (try C.open(z(path), O_RDONLY | O_CLOEXEC, 0)) {
+        .Ok(fd) => { let all = read_fd(fd); let _ = C.close(fd); all },
+        .Err(e) => { if name.is_empty() && e.code == 2 { return }; fail fault(400, "could not read ${path}: errno ${e.code}") },
+    }
+    try {
+        let c = std.json.Cursor.new(text.view_of())
+        let rest = c
+        rest.skip_value()?
+        if !rest.at_end() { fail fault(400, "more follows after the last brace") }
+        if !(c.kind()? is .Object) { fail fault(400, "it has to hold an object in braces") }
+        loop {
+            let .Some(f) = c.next_field()? else { break }
+            read_setting(mut o, f.key_str()?, f.value)?
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail fault(400, "${path}: not valid JSON in line ${json_line(text.view_of(), at)}"),
+        Fault { msg, .. } => fail fault(400, "${path}: ${msg}"),
+    }
+}
+
+fn json_line(d: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min<u64>(at, d.len()) { if d[i] == 10 { n = n + 1 } }
+    n
+}
+
+fn read_setting(mut o: Config, key: str, v: std.json.Cursor) fails { Fault, std.json.Bad } {
+    if key == "registry-mirrors" { o.mirrors = [if m.ends_with("/") { sub(m, 0, m.len() - 1) } else { m.clone() } for m in texts(v, key)?]
+    } else if key == "insecure-registries" {
+        o.insecure = texts(v, key)?
+        for r in o.insecure { check_registry(r, key)? }
+    } else if key == "dns" {
+        o.dns = texts(v, key)?
+        for ip in o.dns { if parse_ip(ip).is_none() && parse_ip6(ip).is_none() { fail fault(400, "${key} needs IP addresses, and not ${ip}") } }
+        if !o.dns.is_empty() && !o.dns.any({ ip => parse_ip(ip).is_some() }) { fail fault(400, "${key} needs at least one IPv4 address, because the default network has no IPv6") }
+    } else if key == "dns-search" || key == "dns-opts" {
+        let all = texts(v, key)?
+        for t in all { for b in std.bytes.of_str(t) { if b <= 32 || b == 127 { fail fault(400, "${key} has a value with a space in it: ${q(t)}") } } }
+        if key == "dns-opts" { o.dns_options = all } else { o.dns_search = all }
+    } else if key == "log-driver" {
+        o.log = text_of(v, key)?
+        let _ = log_wish(o.log, o.log_opts)?
+    } else if key == "log-opts" {
+        if !(v.kind()? is .Object) { fail fault(400, "${key} needs an object, such as {\"max-size\": \"10m\"}") }
+        let all = v
+        o.log_opts = []
+        loop {
+            let .Some(f) = all.next_field()? else { break }
+            let name = f.key_str()?
+            o.log_opts.push((name.clone(), text_of(f.value, "${key}: ${name}")?))
+        }
+        let _ = log_wish(o.log, o.log_opts)?
+    } else if key == "dashboard" {
+        o.dashboard = port_of(port_text(v, key)?, key)?
+    } else if key == "domains" { o.domains = port_of(port_text(v, key)?, key)?
+    } else if key == "group" { o.group = text_of(v, key)?
+    } else { fail fault(400, "capillary does not know the setting ${key}") }
+}
+
+fn text_of(v: std.json.Cursor, key: str) -> str fails { Fault, std.json.Bad } {
+    if !(v.kind()? is .Str) { fail fault(400, "${key} needs a text in quotes") }
+    v.as_str()?
+}
+
+fn texts(v: std.json.Cursor, key: str) -> Vec<str> fails { Fault, std.json.Bad } {
+    if !(v.kind()? is .Array) { fail fault(400, "${key} needs a list of texts in brackets") }
+    let out: Vec<str> = []
+    let all = v
+    loop {
+        let .Some(e) = all.next_elem()? else { break }
+        out.push(text_of(e, key)?)
+    }
+    out
+}
+
+/// A port can be a number or a text in quotes, which `off` needs.
+fn port_text(v: std.json.Cursor, key: str) -> str fails { Fault, std.json.Bad } {
+    if v.kind()? is .Number { std.text.from_utf8_lossy(v.raw()?).trim().clone() } else { text_of(v, key)? }
+}
+
+/// A port, which is 0 for `off`.
+fn port_of(v: str, name: str) -> u64 fails { Fault } {
+    let port = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
+    if (port == 0 && v != "off") || port > 65535 { fail fault(400, "${name} needs a port number or off") }
+    port
+}
+
+fn check_registry(v: str, name: str) fails { Fault } {
+    let odd = v.is_empty() || v.starts_with("-") || v.contains("/") || v.contains("@") || v.contains("\"") || v.contains(" ")
+    if odd { fail fault(400, "${name} needs the name of a registry, such as registry.lan:5000, and not ${if v.is_empty() { "nothing" } else { v.clone() }}") }
+}
+
+/// A mirror is only a scheme and a host. One without https has to be named as insecure too, unless it is on this computer.
+fn check_mirror(m: str, insecure: Vec<str>) fails { Fault } {
+    let host = host_of(m)
+    let plain = m == "http://${host}"
+    if host.is_empty() || !(plain || m == "https://${host}") { fail fault(400, "registry-mirrors needs addresses without a path, such as https://mirror.example.com, and not ${m}") }
+    check_registry(host, "registry-mirrors")?
+    if plain && !is_local(host) && !insecure.contains(host) { fail fault(400, "the mirror ${m} has no https, so insecure-registries has to name ${host} too") }
+}
+
+/// The number of a group of this computer.
+pub fn group_number(name: str) -> u32 needs { C } fails { Fault } {
+    for l in (slurp("/etc/group") ?? "").lines() {
+        let f = l.split(":")
+        if f.len() > 2 && f[0] == name { return (std.num.parse_u64(f[2]) ?? fail fault(500, "/etc/group has no number for ${name}")).to_u32() }
+    }
+    fail fault(400, "there is no group ${name} on this computer. Make it with: sudo groupadd ${name}")
+}
+
+/// The registries that may do without https or a valid certificate. If the settings are wrong by now, there are none.
+pub fn insecure_registries() -> Vec<str> needs { C } { match (try config()) { .Ok(o) => o.insecure.clone(), .Err(_) => [] } }
+
+/// The container with the engine's name servers where it has no choice of its own. As in Docker, `inspect` does not show them. If the
+/// settings are wrong by now, the ones of this computer have to do.
+pub fn with_names(s: Spec) -> Spec needs { C } {
+    let out = s.clone()
+    let .Ok(o) = (try config()) else { return out }
+    if out.dns.is_empty() { out.dns = o.dns.clone() }
+    if out.dns_search.is_empty() { out.dns_search = o.dns_search.clone() }
+    if out.dns_options.is_empty() { out.dns_options = o.dns_options.clone() }
+    out
+}

@@ -107,5 +107,5 @@ fn take_files(fd: i32, path: str, keep_kind: bool) needs { C, std.sys.Fs } fails
     let into = tidy(path)
     let .Some(k) = kind_of(into, true) else { fail fault(404, "Could not find the file ${path} in the container") }
     if !(k is .Dir) { fail fault(400, "${path} is not a folder") }
-    let _ = unpack_from(fd, Layer { mediaType: "", digest: "", size: 0 }, into, keep_kind, -1)?
+    let _ = unpack_from(fd, Layer { mediaType: "", digest: "", size: 0 }, into, keep_kind, -1, [])?
 }
