@@ -57,19 +57,47 @@ pub fn leads_to(id: str, six: bool) -> str needs { C, std.sys.Fs } {
     ""
 }
 
-/// The rules for the published ports of one container. What they leave out reaches a socket of the daemon, see ports.blood.
+/// Neighbouring published ports that lead to neighbouring ports of a container.
+struct Stretch { ip: str, proto: str, from: u16, to: u16, port: u16 }
+
+fn stretches(id: str, six: bool) -> Vec<Stretch> needs { C } {
+    let ports = [p.clone() for p in ports_of(id) if p.ip.contains(":") == six && p.ip != "::1"]
+    ports.sort_by({ (a: Port, b: Port) -> Ordering => if a.proto != b.proto { a.proto.cmp(b.proto) } else if a.ip != b.ip { a.ip.cmp(b.ip) } else { a.host.cmp(b.host) } })
+    let out: Vec<Stretch> = []
+    for p in ports {
+        if !out.is_empty() {
+            let l = out[out.len() - 1].clone()
+            let next = l.to.to_u32() + 1
+            if l.ip == p.ip && l.proto == p.proto && p.host.to_u32() == next && p.port.to_u32() == l.port.to_u32() + next - l.from.to_u32() { out[out.len() - 1].to = p.host; continue }
+        }
+        out.push(Stretch { ip: p.ip.clone(), proto: p.proto.clone(), from: p.host, to: p.host, port: p.port })
+    }
+    out
+}
+
+/// The rules for the published ports of one container, one for each range. What they leave out reaches a socket of the daemon, see
+/// ports.blood.
 fn port_rules(id: str, six: bool) -> str needs { C, std.sys.Fs } {
     let out = ""
     let to = leads_to(id, six)
     if to.is_empty() { return out }
     if six { to = "[${to}]" }
-    for p in ports_of(id) {
-        if p.ip.contains(":") != six || p.ip == "::1" { continue }
-        let every = p.ip == "0.0.0.0" || p.ip == "::"
-        let chain = if p.ip.starts_with("127.") { "CAPILLARY-LOCAL" } else { "CAPILLARY-PORTS" }
-        out.push("-A ${chain} ${if every { "" } else { "-d ${p.ip} " }}-p ${p.proto} --dport ${p.host} -j DNAT --to-destination ${to}:${p.port}\n")
+    let all = stretches(id, six)
+    let shifts = !all.any({ s => s.to > s.from && s.port != s.from }) || can_shift(six)
+    for s in all {
+        let every = s.ip == "0.0.0.0" || s.ip == "::"
+        let head = "-A ${if s.ip.starts_with("127.") { "CAPILLARY-LOCAL" } else { "CAPILLARY-PORTS" }} ${if every { "" } else { "-d ${s.ip} " }}-p ${s.proto} --dport"
+        let n = s.to.to_u32() - s.from.to_u32()
+        if n > 0 && s.port == s.from { out.push("${head} ${s.from}:${s.to} -j DNAT --to-destination ${to}\n") }
+        else if n > 0 && shifts { out.push("${head} ${s.from}:${s.to} -j DNAT --to-destination ${to}:${s.port}-${s.port.to_u32() + n}/${s.from}\n") }
+        else { for i in 0..n + 1 { out.push("${head} ${s.from.to_u32() + i} -j DNAT --to-destination ${to}:${s.port.to_u32() + i}\n") } }
     }
     out
+}
+
+/// Linux before 4.18 and older versions of iptables have no rule for a range that leads to other numbers.
+fn can_shift(six: bool) -> bool needs { C } {
+    (try tool([if six { "ip6tables-restore" } else { "iptables-restore" }, "-w", "--noflush", "--test"], "*nat\n-A PREROUTING -p tcp --dport 2:3 -j DNAT --to-destination ${if six { "[::1]" } else { "127.0.0.1" }}:4-5/2\nCOMMIT\n", 0, [])).is_ok()
 }
 
 fn all_port_rules(six: bool) -> str needs { C, std.sys.Fs } {
@@ -188,7 +216,8 @@ fi
 hooks ip6tables <<'E'
 ${hooks(true)}E
 ") }
-    tool(["sh", "-c", script], "", 0, [])?
+    // Not as an argument, whose size has a limit. The braces have the shell read all of it before it begins.
+    tool(["sh", "-s"], "{\n${script}\n}\n", 0, [])?
     for id in running() { allow_local(id) }
     mkdirs(USED)
     spit(NET_READY, "1")?
@@ -351,12 +380,41 @@ fn hear_tool(argv: Vec<str>, input: str, inside: i32, settings: Vec<(str, str)>)
     }
     let _ = C.close(give.r)
     let _ = C.close(take.w)
-    let _ = (try write_all(give.w, input)).ok()
-    let _ = C.close(give.w)
-    let said = (read_fd(take.r).to_str() ?? "").trim().clone()
-    let _ = C.close(take.r)
+    let said = (converse(give.w, input, take.r).to_str() ?? "").trim().clone()
     if finish(pid) != 0 { fail fault(500, "could not set up the container network: ${said}. --network host and --network none work without it.") }
     said
+}
+
+/// Writes all of the input and reads at the same time, because a tool that cannot get rid of what it says stops reading. Closes both.
+fn converse(to: i32, input: str, from: i32) -> std.bytes.Bytes needs { C } {
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let at: u64 = 0
+    // 2048 is for not waiting.
+    let _ = (try C.fcntl(to, 4, 2048)).ok()
+    let open = true
+    loop {
+        if open && at >= data.len() { let _ = C.close(to); open = false }
+        // 4 is for room to write.
+        let set: Vec<PollFd> = [PollFd { fd: if open { to } else { -1 }, events: 4, revents: 0 }, pollfd(from)]
+        let _ = (try C.poll_all(mut set, -1)).ok()
+        if set[0].revents != 0 {
+            match (try C.write(to, data.view_of()[at..data.len()])) {
+                .Ok(n) => { at = at + n.to_u64() },
+                // 11 is for no room after all. Otherwise nobody reads any more.
+                .Err(e) => { if e.code != 11 { at = data.len() } },
+            }
+        }
+        if set[1].revents != 0 {
+            let n = C.read(from, mut buf) ?? 0
+            if n <= 0 { break }
+            out.push_bytes(buf[0..n.to_u64()])
+        }
+    }
+    if open { let _ = C.close(to) }
+    let _ = C.close(from)
+    out
 }
 
 /// Connects a container to networks, right before it starts or, if it is not `new`, while it runs.

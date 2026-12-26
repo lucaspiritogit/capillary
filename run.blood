@@ -142,10 +142,15 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
         let _ = (try C.unlink(z("${dir}/restarting"))).ok()
         if bridged(s) {
             blocked = try {
+                // A range can have thousands of ports, each with a socket or two.
+                let files = Rlimit { soft: 1024, hard: 1024 }
+                let _ = (try C.getrlimit(7, mut files)).ok()
+                let _ = (try C.setrlimit(7, Rlimit { soft: files.hard, hard: files.hard })).ok()
                 let doors = open_ports(s)?
                 let taken = try hand_ports(s.id, pid, doors)
                 // From here on, only the daemon has them.
                 for d in doors { let _ = C.close(d.fd) }
+                let _ = (try C.setrlimit(7, files)).ok()
                 taken?
                 connect(s, endpoints(s), pid, true)?
                 ""

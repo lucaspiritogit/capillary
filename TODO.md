@@ -12,7 +12,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
 - [ ] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
 - [x] **10. Repair the network after another program flushes the firewall**
-- [ ] **11. Large port ranges: network setup without the argument limit, and one rule per range**
+- [x] **11. Large port ranges: network setup without the argument limit, and one rule per range**
 - [ ] **12. Configuration file with registry mirrors and defaults for logs and DNS**
 - [ ] **13. Opt-in group for using the engine without sudo**
 - [ ] **14. systemd service, readiness message, --version and --help, and no token in the log**

@@ -102,9 +102,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let leave: i64 = -1
     while true {
         if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
-        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line)]
-        let fixed = set.len()
-        watch_doors(desk, mut set)
+        watch_doors(mut desk)
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line), pollfd(desk.crowd)]
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
         if later >= 0 && (nap < 0 || later < nap) { nap = later }
         let _ = (try C.poll_all(mut set, nap.to_i32())).ok()
@@ -119,7 +118,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             reap(mut desk, me)
         }
         if set[5].revents != 0 { hear_rules(mut desk.guard) }
-        answer_doors(mut desk, set, fixed, me)
+        if set[6].revents != 0 { answer_doors(mut desk, me) }
         later = pass_on(mut desk)
         let rest = door_rest(desk)
         if rest >= 0 && (later < 0 || rest < later) { later = rest }

@@ -13,8 +13,9 @@ const FLOW_MS: i64 = 90000
 const IDLE_MS: i64 = 10000
 
 /// A socket on a published port. `port` is the container's. While `pid` is there, that process looks after the socket: a relay, or,
-/// once the container is `over`, the one that removes its rules. `rest` is a time before which no relay is started.
-pub struct Door { id: str, fd: i32, port: u16, udp: bool, pid: i32 = 0, over: bool = false, rest: i64 = 0 }
+/// once the container is `over`, the one that removes its rules. `rest` is a time before which no relay is started. `heard` says that
+/// the daemon wakes up for it.
+pub struct Door { id: str, fd: i32, port: u16, udp: bool, pid: i32 = 0, over: bool = false, rest: i64 = 0, heard: bool = false }
 
 /// The ports a container is published on right now, one for each address. The file is there until the daemon has let go of all of them.
 pub fn ports_of(id: str) -> Vec<Port> needs { C } {
@@ -123,7 +124,7 @@ pub fn open_ports(s: Spec) -> Vec<Door> needs { C, std.sys.Fs } fails { Fault } 
                 for d in doors { let _ = C.close(d.fd) }
                 let at = if p.ip.contains(":") { "[${p.ip}]" } else if p.ip.is_empty() { "0.0.0.0" } else { p.ip.clone() }
                 let why = if code == 98 && last > p.host { "all of these ports are already allocated" } else if code == 98 { "port is already allocated" }
-                    else if code == 97 { "this computer has no IPv6" } else if code == 99 { "this computer does not have that address" } else { "errno ${code}" }
+                    else if code == 97 { "this computer has no IPv6" } else if code == 99 { "this computer does not have that address" } else if code == 24 { "this computer does not allow the engine more open files" } else { "errno ${code}" }
                 fail fault(500, "cannot publish ${at}:${p.host}${if last > p.host { "-${last}" } else { "" }}/${p.proto}: ${why}")
             }
             let _ = C.usleep(20000)
@@ -212,16 +213,32 @@ pub fn take_ports(mut d: Desk, text: str, fds: Vec<i32>) needs { C } {
     }
 }
 
-/// What the daemon watches for each socket. Nothing, while somebody else looks after it.
-pub fn watch_doors(d: Desk, mut set: Vec<PollFd>) needs { C } {
+/// Has the daemon wake up for what arrives at each socket, except while somebody else looks after it. All of them are behind one
+/// descriptor, because there can be thousands.
+pub fn watch_doors(mut d: Desk) needs { C } {
     let now = now_ms()
-    for o in d.doors { set.push(pollfd(if o.pid != 0 || o.over || o.rest > now { -1 } else { o.fd })) }
+    for i in 0..d.doors.len() {
+        let want = d.doors[i].pid == 0 && !d.doors[i].over && d.doors[i].rest <= now
+        if want != d.doors[i].heard { d.doors[i].heard = listen_to(d.crowd, d.doors[i].fd, want) }
+    }
 }
 
-/// Starts a relay for each container that has traffic at its sockets. Those are in `set` from `from` on.
-pub fn answer_doors(mut d: Desk, set: Vec<PollFd>, from: u64, me: i32) needs { C, std.sys.Fs } {
+/// Adds a socket to that descriptor or removes it. Closing it is not enough for that while another process still has it too.
+fn listen_to(crowd: i32, fd: i32, want: bool) -> bool needs { C } {
+    let event: [u8; 16] = [0; 16]
+    event[0] = 1
+    // The number comes back with the event. Its place depends on the processor, so it is in both.
+    for i in 0..4u64 { let b = ((fd.to_u32() >> (i.to_u32() * 8)) & 255).to_u8(); event[4 + i] = b; event[8 + i] = b }
+    (try C.epoll_ctl(crowd, if want { 1 } else { 2 }, fd, event)).is_ok() && want
+}
+
+/// Starts a relay for a container that has traffic at its sockets. If there is another one, the daemon wakes up again at once.
+pub fn answer_doors(mut d: Desk, me: i32) needs { C, std.sys.Fs } {
+    let event: [u8; 16] = [0; 16]
+    if (C.epoll_wait(d.crowd, mut event, 1, 0) ?? 0) != 1 { return }
+    let fd = number_at(event, 8, 4)
     for i in 0..d.doors.len() {
-        if from + i >= set.len() || set[from + i].revents == 0 || d.doors[i].pid != 0 { continue }
+        if d.doors[i].fd.to_u64() != fd || d.doors[i].pid != 0 { continue }
         let id = d.doors[i].id.clone()
         let fds = [o.fd for o in d.doors if o.id == id]
         let kid = C.fork() ?? -1
@@ -234,6 +251,7 @@ pub fn answer_doors(mut d: Desk, set: Vec<PollFd>, from: u64, me: i32) needs { C
             C.exit_now(0)
         }
         for k in 0..d.doors.len() { if d.doors[k].id == id { if kid > 0 { d.doors[k].pid = kid } else { d.doors[k].rest = now_ms() + 100 } } }
+        return
     }
 }
 
@@ -270,8 +288,8 @@ fn drop_ports(ports: Vec<Port>) needs { C, std.sys.Fs } fails { Fault } {
 fn release(mut d: Desk, id: str) needs { C } {
     let left: Vec<Door> = []
     while !d.doors.is_empty() {
-        let .Ok(o) = try d.doors.remove(0) else { break }
-        if o.id == id { let _ = C.close(o.fd) } else { left.push(move o) }
+        let .Ok(o) = try d.doors.pop() else { break }
+        if o.id == id { if o.heard { let _ = listen_to(d.crowd, o.fd, false) }; let _ = C.close(o.fd) } else { left.push(move o) }
     }
     d.doors = left
     let _ = (try C.unlink(z("${cdir(id)}/ports.json"))).ok()

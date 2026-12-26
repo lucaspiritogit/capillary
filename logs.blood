@@ -143,9 +143,9 @@ fn pick_up(from: i32) -> Option<(str, Vec<i32>)> needs { C } {
 struct Held { what: str, fds: Vec<i32>, told: bool = false, ended: bool = false, end_told: bool = false }
 
 /// What the daemon knows about logs: where containers announce themselves, its line to the collector, and the memory in which
-/// that keeps what it is about to write. `doors` are the published ports, `late` the ends for which the disk had no room, and
-/// `guard` watches the firewall.
-pub struct Desk { door: i32, line: i32 = -1, spare: i32 = -1, pid: i32 = 0, rest: i64 = 0, held: Vec<Held> = [], doors: Vec<Door> = [], late: Vec<Late> = [], guard: Guard = Guard {} }
+/// that keeps what it is about to write. `doors` are the published ports, and `crowd` the one descriptor that stands for all of them.
+/// `late` are the ends for which the disk had no room, and `guard` watches the firewall.
+pub struct Desk { door: i32, line: i32 = -1, spare: i32 = -1, pid: i32 = 0, rest: i64 = 0, held: Vec<Held> = [], doors: Vec<Door> = [], crowd: i32 = -1, late: Vec<Late> = [], guard: Guard = Guard {} }
 
 pub fn open_desk() -> Desk needs { C } fails { Fault } {
     let _ = (try C.unlink(z(TELL))).ok()
@@ -153,7 +153,7 @@ pub fn open_desk() -> Desk needs { C } fails { Fault } {
     let _ = must(try C.bind_unix(door, desk_address(), 110), "open ${TELL}")?
     // An unnamed file in memory. Without it, only a collector that breaks off while it writes loses something.
     let spare = C.memfd(if arch() == "arm64" { 279 } else { 319 }, z("capillary-logs"), 1) ?? -1
-    Desk { door, spare: spare.to_i32(), guard: new_guard() }
+    Desk { door, spare: spare.to_i32(), guard: new_guard(), crowd: must(try C.epoll_create(O_CLOEXEC), "epoll")? }
 }
 
 fn desk_address() -> UnixAddr {

@@ -233,6 +233,18 @@ s=$(date +%s%N); t start capt-k >/dev/null
 check "and the next start is quick" "true yes" "$(docker inspect -f '{{.State.Running}}' capt-k) $([ $((($(date +%s%N)-s)/1000000)) -lt $((2000*SLOW)) ] && echo yes)"
 t rm -f capt-k >/dev/null
 
+# ---- Thousands of ports
+until_ fds "$had" >/dev/null; s=$(date +%s%N)
+t run -d --name capt-many --network capt-a -p 20000-21999:20000-21999 -p 20000-21999:30000-31999/udp -v "$d:/t:ro" "$IMG" python3 -I /t/who.py 20000 21999 30000 31999 >/dev/null
+check "2000 TCP and 2000 UDP ports start in a few seconds" "yes" "$([ $((($(date +%s%N)-s)/1000000)) -lt $((5000*SLOW)) ] && echo yes)"
+listens capt-many 31999
+check "the first and the last answer" "198.18.7.2 20000 198.18.7.2 21999 198.18.7.2 30000 198.18.7.2 31999" "$(away tcp/$H4/20000 tcp/$H4/21999 udp/$H4/20000 udp/$H4/21999)"
+[ $six ] && check "also over ::1"  "21999 31999" "$(here tcp/::1/21999 udp/::1/21999 | awk '{print $2, $4}')"
+check "networks come and go meanwhile" "0 0" "$(t network create capt-q >/dev/null; echo $?) $(t network rm capt-q >/dev/null; echo $?)"
+check "one rule for each range"  "2" "$(iptables-save | grep -c -- '--dport 2[01][0-9][0-9][0-9]')"
+t rm -f capt-many >/dev/null
+check "nothing is left of them"  "0 $had free" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c -- '--dport 2[01][0-9][0-9][0-9]') $(until_ fds "$had") $(python3 -I -c 'import socket; s = socket.create_server(("0.0.0.0", 21999)); print("free")')"
+
 # ---- Another program clears the firewall
 who capt-f1 "80 81" --network capt-a -p 18200:80 -p 127.0.0.1:18201:81 >/dev/null; who capt-f2 80 --network capt-b >/dev/null; listens capt-f1 81; listens capt-f2 80
 answers() { echo "$(away tcp/$H4/18200) $(here tcp/127.0.0.1/18201 | cut -d' ' -f2) $(away tcp/$H4/18201) $(in_ capt-f1 tcp/$(addr capt-f2 capt-b)/80) $(iptables -S FORWARD | head -1)"; }
