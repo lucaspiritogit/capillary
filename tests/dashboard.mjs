@@ -50,6 +50,10 @@ check('pause', 'paused', is('{{.State.Status}}', 'capd-one'))
 await run("press(row('ct','capd-one'),'Unpause capd-one')"); await until("badge_of('capd-one')=='Healthy'")
 check('unpause', 'running', is('{{.State.Status}}', 'capd-one'))
 
+// Both take 7 seconds to end, which goes on while the project below stops and starts.
+const since = Math.floor(Date.now() / 1000) - 1
+await run("press(row('ct','capd-stop'),'Stop capd-stop');press(row('ct','capd-again'),'Restart capd-again')")
+
 const fold = `[...document.querySelectorAll('.fold')].find(f=>f.textContent=='${P}')`, group = `${fold}.closest('tr')`
 await run(`${fold}.focus()`); await key('Enter')
 check('fold with the keyboard', 'false true', await run(`${fold}.getAttribute('aria-expanded')+' '+!row('ct','${P}-db-1')`))
@@ -69,6 +73,11 @@ check('start a project', 'running healthy', is('{{.State.Status}} ', `${P}-web-1
 check('who needs others starts last', true, at('StartedAt', 'web') > at('StartedAt', 'db') && !(at('StartedAt', 'web') < healthy - 5000))
 for (let i = 0; i < 50 && await web() != 200; i++) await nap(100)
 check('and it works again', 200, await web())
+
+await until("!doing.size&&/^Exited/.test(badge_of('capd-stop'))&&badge_of('capd-again')=='Running'", 60000)
+const ends = docker('events', '--since', `${since}`, '--until', `${Math.floor(Date.now() / 1000) + 1}`, '-f', 'event=die', '--format', '{{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}').split('\n')
+check('Stop and Restart give a container the time it asks for', 'capd-again 3,capd-stop 3', ends.filter(l => /stop|again/.test(l)).sort().join())
+check('what it saves at its end is there', 'saved saved', docker('exec', 'capd-again', 'cat', '/saved') + ' ' + execFileSync('sh', ['-c', 'docker cp capd-stop:/saved - | tar xO'], {encoding: 'utf8'}).trim())
 
 // ---- Volumes
 await go('volumes')
@@ -162,6 +171,10 @@ check('the time is that of the engine', docker('logs', '-t', 'capd-one').split('
 check('lines in pieces', ['100%', '2026-01-02T03:04:05.123456789Z', '', 'no time', '', '42'], await run(`(()=>{
   const g={lines:[],dirty:[],drop:[],size:0,from:{}},s='2026-01-02T03:04:05.123456789Z 1%\\r100%\\n2026-01-02T03:04:06.123456789Z \\nno time\\n42\\n';for(const c of new TextEncoder().encode(s))feed(g,1,new Uint8Array([c]));
   return[text_of(g.lines[0]),g.lines[0].t,text_of(g.lines[1]),text_of(g.lines[2]),g.lines[2].t||'',text_of(g.lines[3])]})()`))
+check('colours and lines in every spelling', [{f: 'rgb(1,2,3)'}, {f: 'rgb(1,2,3)'}, {b: 'rgb(1,2,3)', 1: true}, {4: true}, {4: false}, {1: true}, {f: 'rgb(255,0,0)', 3: true}],
+  await run(`['38:2::1:2:3','38:2:1:2:3','48;2;1;2;3;1','4:3','4:0','58;5;9;1','38;5;196;58:2::1:2:3;3'].map(c=>sgr({},c))`))
+check('a line in such a colour', 'rgb(1, 2, 3)', await run(`(()=>{
+  const g={lines:[],dirty:[],drop:[],size:0,from:{}};feed(g,1,new TextEncoder().encode('2026-01-02T03:04:05.123456789Z \\x1b[38:2::1:2:3mhello\\n'));return piece(g.lines[0].parts[0]).style.color})()`))
 await run("stamps.click()")
 check('no errors in the console', [], b.errors.filter(e => !/(401|404|409) \(/.test(e)))
 

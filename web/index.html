@@ -861,8 +861,8 @@ function look(c){
 function controls(id,name,text){
   const u='/containers/'+id,cls=text?'small':'icon',word=w=>text?w:'';let on,still;
   const hold=button(cls,()=>still?act(id,'Unpausing','Unpaused '+name,()=>call('POST',u+'/unpause')):act(id,'Pausing','Paused '+name,()=>call('POST',u+'/pause')));
-  const flip=button(cls,()=>on?act(id,'Stopping','Stopped '+name,()=>call('POST',u+'/stop?t=5')):act(id,'Starting','Started '+name,()=>call('POST',u+'/start')));
-  const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart?t=5')));
+  const flip=button(cls,()=>on?act(id,'Stopping','Stopped '+name,()=>call('POST',u+'/stop')):act(id,'Starting','Started '+name,()=>call('POST',u+'/start')));
+  const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart')));
   const del=button(cls+' danger',()=>{if(sure(id,name))act(id,'Removing','Removed '+name,async()=>{await call('DELETE',u);if(shown==id)close_panel()})});
   return{all:[hold,flip,again,del],paint(c,busy){
     on=alive(c);still=c.State=='paused';const f=document.activeElement,w=on?'Stop':'Start',h=still?'Unpause':'Pause';
@@ -1400,12 +1400,16 @@ async function connect(g){
 const COLORS='#9a8d90 #ff7b86 #7fd99a #f0c05a #7db4ff #e29bf0 #62d0d8 #ece3e2 #b5a9ac #ffa3ab #a5ecb8 #ffdc8a #a9ceff #f0bff9 #96e7ec #ffffff'.split(' ');
 const xterm=n=>n<16?COLORS[n]:n<232?'rgb('+[(n-16)/36,(n-16)/6%6,(n-16)%6].map(x=>(x|=0)&&x*40+55)+')':'rgb('+Array(3).fill(n*10-2312)+')';
 function sgr(old,codes){
-  const n=codes.split(/[;:]/).map(Number);let s={...old};
+  const n=codes.split(';');let s={...old};
   for(let i=0;i<n.length;i++){
-    const c=n[i],k=c<40||c>=90&&c<98?'f':'b';
+    // What follows a colon belongs to the code in front of it, as in 4:3 for a wavy line or 38:2::R:G:B.
+    const[c,...own]=n[i].split(':').map(Number),k=c<40||c>=90&&c<98?'f':'b';
     if(!c)s={};
-    else if(c==38||c==48){if(n[i+1]==2){s[k]='rgb('+n.slice(i+2,i+5)+')';i+=4}else{s[k]=xterm(n[i+2]);i+=2}}
-    else if(c<10)s[c]=true;
+    // A colour is 5 and a number, or 2 and three of them. After a colon, those have the colour space in front. 58 is for underlines.
+    else if(c==38||c==48||c==58){
+      let v=own;if(v.length>4)v.splice(1,1);else if(!v.length){v=n.slice(i+1,i+5).map(Number);i+=v[0]==2?4:2}
+      if(c<58)s[k]=v[0]==2?'rgb('+v.slice(1,4)+')':xterm(v[1])}
+    else if(c<10)s[c]=own[0]!==0;
     else if(c==22)s[1]=s[2]=false;
     else if(c>22&&c<28)s[c-20]=false;
     else if(c==39||c==49)s[k]='';
