@@ -387,8 +387,9 @@ pub fn is_on(fd: i32, kind: u64) -> bool needs { C } {
 }
 
 /// Runs in a child of the daemon: it ends together with it, so that nothing of an old engine changes the
-/// files behind the back of the next one. Processes that the child starts itself may finish.
+/// files behind the back of the next one. Processes that the child starts itself may finish. When memory runs out, it counts like any other.
 pub fn end_with(daemon: i32) needs { C } {
+    let _ = (try put("/proc/self/oom_score_adj", "0")).ok()
     let _ = C.prctl(1, 9, 0, 0, 0) ?? 0
     // It may have ended just before.
     if C.getppid() != daemon { C.exit_now(1) }

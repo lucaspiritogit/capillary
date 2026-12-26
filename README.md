@@ -300,6 +300,7 @@ A container is confined as in Docker's default:
 - **Devices:** the kernel lets each container open only the usual devices, such as `/dev/null`, and those named with `--device` or `--device-cgroup-rule`. This also holds for device files that a program makes itself or finds in a volume, whatever other rights it has.
 
 - **Limits:** as many open files, processes and as large core files as in Docker's own service. `--ulimit`, `--pids-limit` and `--memory` set others.
+- **When memory runs out,** the kernel ends a program in a container before the engine or its log collector. `--oom-score-adj` sets how likely that is for one container.
 - **A new container starts clean:** connections of an earlier container with the same address are forgotten before it can get them.
 
 Seccomp and AppArmor can each be turned off with `unconfined`. `--privileged` turns all of this off, and gives the container every device of this computer. Docker itself runs in such a container (`docker run --privileged docker:dind`), with containers and BuildKit builds of its own.

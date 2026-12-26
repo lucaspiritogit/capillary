@@ -90,6 +90,23 @@ check "/dev of the host"     "ok no"     "$(run -v /dev:/dev $IMG sh -c 'echo x 
 check "read-only includes what is below" "0" "$(mkdir -p "$d/r/s"; mount -t tmpfs x "$d/r/s"; run -v "$d/r":/r:ro $IMG touch /r/s/x 2>/dev/null; ls "$d/r/s" | wc -l; umount "$d/r/s")"
 }
 
+memory() { # who ends first when memory runs out
+adj() { for p in "$@"; do cat "/proc/$p/oom_score_adj"; done | xargs; }
+t rm -f secm >/dev/null 2>&1; t run -d --name secm --network none --health-interval 1s --health-cmd 'cat /proc/self/oom_score_adj' $IMG sleep 100 >/dev/null
+check "the engine and its log collector come last" "-500 -500" "$(adj "$(pgrep -ox capillary)" $(for p in $(pgrep -x capillary); do for f in /proc/$p/fd/*; do [ "$(readlink "$f")" == /var/lib/capillary/logs.lock ] && echo $p; done; done))"
+for _ in $(seq $((50*SLOW))); do [ "$(t inspect -f '{{len .State.Health.Log}}' secm)" != 0 ] && break; sleep .1; done
+printf "FROM $IMG\nRUN echo in a step: \$(cat /proc/self/oom_score_adj)\n" >"$d/Dockerfile"
+check "containers do not"    "0 0 0 in a step: 0" "$(run $IMG cat /proc/self/oom_score_adj) $(t exec secm cat /proc/self/oom_score_adj) $(t inspect -f '{{(index .State.Health.Log 0).Output}}' secm | xargs) $(b --no-cache "$d" | grep -o '^in a step.*')"
+check "--oom-score-adj"      "-300 -300 300" "$(run --init --oom-score-adj -300 $IMG cat /proc/1/oom_score_adj /proc/self/oom_score_adj | xargs) $(run --oom-score-adj 300 $IMG cat /proc/self/oom_score_adj)"
+# A registry that never answers holds a pull.
+python3 -I -c 'import socket, time; s = socket.create_server(("127.0.0.1", 5067)); c = s.accept(); time.sleep(99)' & r=$!; sleep 1
+docker pull 127.0.0.1:5067/x >/dev/null 2>&1 & p=$!
+of() { ss -Htnp state established "dport = :5067" | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -1; }
+for _ in $(seq $((50*SLOW))); do [ "$(of)" ] && break; sleep .1; done; c=$(of)
+check "nor does a pull"      "0 0"       "$(adj "$c" "$(awk '{print $4}' "/proc/$c/stat")")"
+kill $p $r; t rm -f secm >/dev/null
+}
+
 escape() { # ways out through the engine's own processes and files
 t rm -f sece >/dev/null 2>&1; t run -d --name sece --network none --init --cap-add SYS_PTRACE $IMG sleep 100 >/dev/null
 none() { for i in $(seq 3 20); do t "$@" -w /proc/self/fd/$i ${N:-$IMG} ls -d ../containers ../../containers ../../../lib/capillary 2>/dev/null; done; }
@@ -164,7 +181,7 @@ check "ping with su's rights" "1 received" "$(run -u 0 secsudo sh -c 'chmod 4755
 t rmi secsudo >/dev/null
 }
 
-ALL="filter rights escape surface programs"
+ALL="filter rights memory escape surface programs"
 for i in "$IMG" "$BIG"; do docker image inspect "$i" >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q "$i" >/dev/null & done; wait
 all=$(mktemp -d "$HOME/.capsec.XXXXXX") || exit 1; trap 'rm -rf --one-file-system "${all:?}"' EXIT; trap 'kill $(jobs -p) 2>/dev/null; exit 1' INT TERM
 for i in ${*:-$ALL}; do ( d=$all/$i.d; mkdir "$d"; "$i" >"$all/$i" 2>&1; echo "$pass $fail" >"$all/$i.sum" ) & done; wait
