@@ -128,7 +128,7 @@ both "top, no PID and not running" "1 1" 't create --name capopt-t $I true >/dev
 both "exec -d with a terminal" "/dev/pts/0" 'on capopt-t $I sleep 77; t exec -dt capopt-t sh -c "tty >/o; yes | head -n 100000; echo end >>/o"; for _ in 1 2 3 4 5 6 7 8 9; do t exec capopt-t grep -q end /o && break; sleep .2; done; t exec capopt-t head -1 /o; off capopt-t'
 both "exec -t"              "/dev/pts/0" 'on capopt-t $I sleep 77; t exec -t capopt-t tty | tr -d "\r"; off capopt-t'
 echo 'stty rows 33 cols 99; docker run --rm --network none -it $I stty size; (sleep 1; stty rows 40 cols 120 </dev/tty) & docker exec -it capopt-t sh -c "stty size; sleep 2; stty size"' >"$d/size"
-both "terminal size of run and exec, and a new one" "33 99 33 99 40 120" 'on capopt-t $I sleep 77; I=$I timeout $((20*SLOW)) script -qec "sh $d/size" /dev/null </dev/null | tr -d "\r"; off capopt-t'
+both "terminal size of run and exec, and a new one" "33 99 33 99 40 120" 'on capopt-t $I sleep 77; I=$I timeout $((20*SLOW)) script -qec "sh $d/size" /dev/null </dev/null | grep -o "[0-9][0-9 ]*"; off capopt-t'
 on capopt-t $IMG sleep 77; check "stats once, as Python asks for it" "0 1 0 1" "$(for v in False no; do curl -s -m 4 --unix-socket /run/capillary.sock "http://x/containers/capopt-t/stats?stream=$v" >"$d/stats"; echo $? $(grep -o '"read"' "$d/stats" | wc -l); done | xargs)"; off capopt-t
 n=${IMG%:*}
 check "images, patterns"     "1 1 0"     "$(for p in "${n%/*}/alp*:3*" "${n%/*}/alp?ne" 'alp*'; do t images -q "$p" | wc -l; done | xargs)"
