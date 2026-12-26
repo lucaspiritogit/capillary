@@ -65,7 +65,7 @@ client() { limit 30 python3 "$d/client.py" "$@"; }
 start; check "starts" 0 $?
 limit 200 docker --context capillary pull -q "$IMG" >/dev/null; check "pull" 0 $?
 refused() { limit 5 "$BIN" "$@" 2>&1 | head -1; }
-check "sizes refused" "--memory --cpus --disk --sleep" "$({ refused --memory 9999g; refused --cpus 0; refused --disk 1g; refused --sleep 1; } | sed -n 's/^capillary: \(--[a-z]*\) [mn].*/\1/p' | xargs)"
+check "sizes refused" "--memory --cpus --disk --sleep --sync" "$({ refused --memory 9999g; refused --cpus 0; refused --disk 1g; refused --sleep 1; refused --sync fast; } | sed -n 's/^capillary: \(--[a-z]*\) [mn].*/\1/p' | xargs)"
 check "private files" "700 600" "$(/usr/bin/stat -f %Lp "$HOME/.capillary" "$HOME/.capillary/capillary.sock" | xargs)"
 check "no port for the dashboard" "" "$(/usr/sbin/lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN)"
 check "context is not selected" "default" "$(docker context show)"
@@ -186,6 +186,15 @@ check "containers are kept" "tidy Exited (3) web Exited" "$(t ps -a --format '{{
 check "containers could finish" "bye" "$(t logs tidy)"
 t start web >/dev/null; until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "page after a restart" "page" "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
 
+# Syncs in the guest, which the Mac keeps in order. They need the kernel with the patches from vm/kernel
+order() { /usr/sbin/lsof -t "$HOME/.capillary/vm/order.sock"; }
+save() { t exec web python3 -c 'import os; f = open("/saved", "a"); f.write("one\n"); f.flush(); os.fsync(f.fileno()); print("saved")'; }
+check "a sync" saved "$(save)"
+kill -STOP "$(order)"; save >"$d/saved" & e=$!; sleep 3; o=$(cat "$d/saved"); kill -CONT "$(order)"; wait $e
+check "a sync waits until the Mac has done it" "nothing, then saved" "${o:-nothing}, then $(cat "$d/saved")"
+kill -9 "$(order)"; until_ok ended "$pid"; check "no VM without syncs" "0 1" "$? $(grep -c "process for the disk's syncs has ended" "$d/log")"; pid=; sleep 1
+start; t start web >/dev/null; check "what was synced is still there" 2 "$(t exec web grep -c one /saved)"
+
 # The VM ends without a warning, right after a pull and a new container
 crash() { kill -9 "$pid"; until_ok ended "$pid"; pid=; sleep 1; } # macOS lets go of the files a little later.
 t rm -f web tidy >/dev/null; t rmi "$IMG" >/dev/null; check "image is removed" "" "$(t images -q "$IMG")"
@@ -225,6 +234,7 @@ until_ok is asleep; check "sleeps again" 0 $?
 check "a large program right after waking" fits "$(eat 1300 0)"
 until_ok is asleep; t run -d --name web -p $PORT:80 "$IMG" python3 -c "$(cat "$d/server.py")" >/dev/null
 until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "published port after waking" page "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
+check "a sync after waking" saved "$(save)"
 sleep 20; check "awake while a container runs" "awake page" "$(cat "$vm/state") $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
 t rm -f web >/dev/null; docker --context capillary events >/dev/null 2>&1 & follower=$!; disown
 sleep 20; check "awake while somebody follows events" awake "$(cat "$vm/state")"; kill $follower
@@ -240,7 +250,8 @@ if [ -n "$NAP" ]; then
   check "published port after the Mac slept" page "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
   t rm -f web >/dev/null; stop
 fi
-tries=; start; check "starts with its usual sizes" 0 $?
+tries=; start --sync full; check "starts with its usual sizes" 0 $?
+check "full syncs need no second disk" "vda" "$(run "$IMG" ls /sys/block | grep -v 'loop\|ram' | xargs)"
 
 # The window's engine waits for the VM before it. If the window goes in the meantime, or later, the engine goes too
 app() { sh -c '"$1" --app >/dev/null 2>&1 & echo $!; sleep '"$1" sh "$BIN"; }

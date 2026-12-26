@@ -14,7 +14,7 @@ Package {
             "capillary_vm_*",
             "objc_*", "sel_*", "class_*", "object_*", "_Block_*",
             "dispatch_*", "_dispatch_*", "CFRunLoopRun",
-            "alloc", "new", "init*", "set*", "stringWithUTF8String:", "UTF8String", "fileURLWithPath:", "arrayWithObject:", "arrayByAddingObject:", "firstObject", "availability",
+            "alloc", "new", "init*", "set*", "stringWithUTF8String:", "UTF8String", "fileURLWithPath:", "URLWithString:", "arrayWithObject:", "arrayByAddingObject:", "firstObject", "availability",
             "localizedDescription", "validateWithError:", "startWithCompletionHandler:", "stopWithCompletionHandler:",
             "pauseWithCompletionHandler:", "resumeWithCompletionHandler:", "memoryBalloonDevices",
             "requestStopWithError:", "socketDevices", "connectToPort:completionHandler:", "fileDescriptor", "close",

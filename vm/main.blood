@@ -97,6 +97,9 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     let door = listen(sock)
     let eyes = listen("$root/window.sock")
     say_mood(.Awake)
+    // One that was left over can still be in use for a moment, but no other program runs here.
+    let _ = (try C.unlink(z("order.sock"))).ok()
+    let order = if o.ordered { listen("$dir/order.sock") } else { -1 }
     let _ = C.signal(13, 1)
     // With SIGCHLD ignored, the system reaps finished children by itself.
     let _ = C.signal(std.os.SIGCHLD, 1)
@@ -117,6 +120,7 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
         // The window may have gone while this waited for the VM before it.
         if parent == 1 || C.getppid() != parent { C.exit_now(0) }
     }
+    if o.ordered { let _ = watch(Mac.readable(), start_order(order).to_u64(), 0, me, Mac.disorder_cb()) }
     let started = Mac.on_done({ error => if error is .Some(e) { die("the VM did not start: ${explain(e)}") } })
     Mac.start(vm, started)
     drop_block(move started)
@@ -207,7 +211,19 @@ fn configure(guest: str, dir: str, log: i32, line: str, o: Options) -> Obj needs
         die("cannot use $dir/disk.img: ${if error is .Some(e) { explain(e) } else { "" }}")
         return c
     }
-    Mac.set_storage(c, list(Mac.init_attached(Mac.alloc(class("VZVirtioBlockDeviceConfiguration")), disk)))
+    // Without the second disk, or with a kernel that does not know what it is for, every sync is a full one.
+    let disks = list(Mac.init_attached(Mac.alloc(class("VZVirtioBlockDeviceConfiguration")), disk))
+    if o.ordered {
+        let at = "nbd+unix:///?socket="
+        std.enc.push_percent(mut at, "$dir/order.sock", .Component)
+        // VZDiskSynchronizationModeFull. The time is for one sync, which waits for all that macOS still has to write.
+        let .Some(bell) = Mac.init_nbd(Mac.alloc(class("VZNetworkBlockDeviceStorageDeviceAttachment")), Mac.url_of(class("NSURL"), text(at)), 60.0, false, 0, mut error) else {
+            die("cannot use $dir/order.sock: ${if error is .Some(e) { explain(e) } else { "" }}")
+            return c
+        }
+        disks = Mac.with(disks, Mac.init_attached(Mac.alloc(class("VZVirtioBlockDeviceConfiguration")), bell))
+    }
+    Mac.set_storage(c, disks)
 
     let net = new("VZVirtioNetworkDeviceConfiguration")
     Mac.set_attachment(net, new("VZNATNetworkDeviceAttachment"))
@@ -338,6 +354,26 @@ fn start_ports(c: Obj) -> i32 needs { C, Mac, std.os.Libc } {
     Mac.close(c)
     mine
 }
+
+/// Starts the process that keeps the guest's writes in order. Returns a socket that closes when it ends, as its own does when this
+/// program ends.
+fn start_order(door: i32) -> i32 needs { C, std.os.Libc } {
+    let .Ok(pair) = (try std.os.unix_pair()) else { die("cannot create a pair of sockets"); return -1 }
+    let (a, b) = move pair
+    let (mine, its) = (std.os.into_raw(move a), std.os.into_raw(move b))
+    if (C.fork() ?? -1) == 0 {
+        close_rest(door, its)
+        keep_order(door, its, "disk.img")
+        C.exit_now(0)
+    }
+    let _ = C.close(its)
+    let _ = C.close(door)
+    mine
+}
+
+/// Without it, the guest would wait for ever.
+@c_fn("capillary_vm_disorder")
+pub fn disorder(me: Obj) needs { C } { die("the process for the disk's syncs has ended") }
 
 /// Attempts take a varying time to fail, so the limit is a time and not a number of attempts.
 @c_fn("capillary_vm_late")

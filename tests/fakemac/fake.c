@@ -192,7 +192,7 @@ static void *objc_msgSend(struct object *o, const char *sel, void *a, void *b, v
     if (!o) return 0;
     if (IS("alloc") || IS("new")) return make(o->text, 0);
     if (IS("stringWithUTF8String:")) return make("string", a);
-    if (IS("fileURLWithPath:")) return a;
+    if (IS("fileURLWithPath:") || IS("URLWithString:")) return a;
     if (IS("UTF8String")) return o->text;
     if (IS("localizedDescription")) return o;
     if (IS("arrayWithObject:")) { o = make("array", 0); o->list[0] = a; return o; }
