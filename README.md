@@ -75,6 +75,7 @@ Give them to `capillary`, or write them into `~/.capillary/options`, which the a
 - **What keeps it awake:** a running container, and any open connection to the engine, such as a build, a pull or `docker events`. Some editors and tools hold one all the time. `cat ~/.capillary/vm/state` says `awake` or `asleep`.
 - **While it is awake, memory does not go back.** The virtual machine takes memory when containers need it, uses it again for the next ones, and keeps the most it has used until it sleeps. macOS has no way to take it back earlier. `--memory` limits it. Beyond that, Linux ends programs as on any computer.
 - **After the Mac itself slept,** the clock in the virtual machine is set again within a few seconds.
+- **When macOS runs out of memory for sockets,** nothing gets into the virtual machine or out of it for up to half a minute, not even `docker` commands. Clients of published ports cannot cause this, however slowly they read. Other programs on the Mac can, if they leave more than about 80 MB unread in connections among themselves.
 
 ### Networking
 

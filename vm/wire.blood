@@ -20,6 +20,8 @@ const ROOM: u64 = 1_048_576
 pub const BUFFER: i32 = 4_194_304
 /// Windows are counted in steps of 256 bytes.
 const SHIFT: u32 = 8
+/// Looks after so many bytes for clients whether macOS runs out of memory for sockets.
+const LOOK_AFTER: u64 = 1_048_576
 /// How long to wait for an answer before sending again, in nanoseconds, and how often. The wait doubles each time.
 const PATIENCE: u64 = 200_000_000
 const TRIES: u32 = 8
@@ -28,8 +30,9 @@ const SYN: u8 = 2
 const RST: u8 = 4
 const ACK: u8 = 16
 
-/// `out` and `got` have room for a frame each. `full` says that a frame did not go out.
-pub struct Wire { fd: i32, out: std.bytes.Bytes, got: std.bytes.Bytes, full: bool = false }
+/// `out` and `got` have room for a frame each. `full` says that a frame did not go out. `scarce` is what `running_out` said, which was
+/// `given` bytes ago.
+pub struct Wire { fd: i32, out: std.bytes.Bytes, got: std.bytes.Bytes, full: bool = false, scarce: bool = false, given: u64 = 0 }
 
 /// Bytes that wait. To take some from the front moves the others only now and then.
 struct Queue { bytes: std.bytes.Bytes, at: u64 = 0 }
@@ -51,6 +54,8 @@ pub struct Conn {
     client: i32, id: u32, to: u32, port: u16
     /// Whether it keeps the VM from resting.
     counts: bool
+    /// It gets its data in small steps.
+    small: bool = false
     open: bool = false
     over: bool = false
     /// What the client sent and the guest does not have yet. It begins at number `una`, and `next` is the first one not sent.
@@ -263,28 +268,28 @@ fn Conn.hear(mut c: Conn, mut w: Wire, at: u64, end: u64) needs { C } {
     }
     if early > 0 && ahead(c.seen, number) >= size + (if last { 1 } else { 0 }) { let _ = c.send(mut w, ACK, c.next, 0, 0); return }
     c.owes = true
-    let ok = c.take(number, last, b[data..end])
+    let ok = c.take(mut w, number, last, b[data..end])
     while ok && c.later.find_index({ p => ahead(p.number, c.seen) == 0 || ahead(p.number, c.seen) >= ROOM }) is .Some(i) {
         let p = c.later.remove(i) ?? break
-        ok = c.take(p.number, p.last, p.bytes.view_of())
+        ok = c.take(mut w, p.number, p.last, p.bytes.view_of())
     }
     if !ok { c.reset(mut w) }
 }
 
 /// Takes in what begins at `number` or before it. What this has already is skipped. False if the client is gone.
-fn Conn.take(mut c: Conn, number: u32, last: bool, bytes: [u8]) -> bool needs { C } {
+fn Conn.take(mut c: Conn, mut w: Wire, number: u32, last: bool, bytes: [u8]) -> bool needs { C } {
     let old = ahead(c.seen, number)
     if old >= bytes.len + (if last { 1 } else { 0 }) { return true }
     c.seen = plus(c.seen, bytes.len - old + (if last { 1 } else { 0 }))
     if last { c.ended = true }
-    old == bytes.len || c.deliver(bytes[old..bytes.len])
+    old == bytes.len || c.deliver(mut w, bytes[old..bytes.len])
 }
 
 /// Passes on what the guest sent. What the client does not take now waits. False if it is gone.
-fn Conn.deliver(mut c: Conn, bytes: [u8]) -> bool needs { C } {
+fn Conn.deliver(mut c: Conn, mut w: Wire, bytes: [u8]) -> bool needs { C } {
     let put: u64 = 0
     if c.into.len() == 0 {
-        let n = write_some(c.client, bytes)
+        let n = c.give(mut w, bytes)
         if n < 0 { return false }
         put = n.to_u64()
     }
@@ -292,9 +297,42 @@ fn Conn.deliver(mut c: Conn, bytes: [u8]) -> bool needs { C } {
     true
 }
 
-/// How much was written, or -1 if the other side is gone.
-fn write_some(to: i32, bytes: [u8]) -> i64 needs { C } {
-    try { C.write(to, bytes)? } catch { std.os.Errno { code } => if later(code) { 0 } else { -1 } }
+/// How much the client took, or -1 if it is gone.
+///
+/// macOS has one store of 16 KB pieces of memory for all sockets, a third of what `kern.ipc.nmbclusters` allows. The guest's frames need
+/// them, and so does what clients of published ports have not read yet: 30 slow ones can use up all. Then macOS puts the VM to sleep
+/// in the middle of sending a frame, and does not wake it when there is memory again. So before that, clients get their data in steps so
+/// small that macOS uses other memory for them, and only little that they have not read.
+fn Conn.give(mut c: Conn, mut w: Wire, bytes: [u8]) -> i64 needs { C } {
+    w.given += bytes.len
+    if w.given >= LOOK_AFTER { w.given = 0; w.scarce = running_out(w.scarce) }
+    if c.to == LOOPBACK && c.small != w.scarce {
+        let _ = (try C.sockopt(c.client, 0xffff, 0x1001, [if w.scarce { 65536 } else { 524_288 }], 4)).ok()
+        c.small = w.scarce
+    }
+    let step = if c.small { 4096 } else { bytes.len }
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min<u64>(at + step, bytes.len)
+        let n = try { C.write(c.client, bytes[at..end])? } catch { std.os.Errno { code } => if later(code) { 0 } else { return -1 } }
+        at += n.to_u64()
+        if at < end { break }
+    }
+    at.to_i64()
+}
+
+/// Whether more than half of that store is in use, or a quarter if it was more `before`.
+fn running_out(before: bool) -> bool needs { C } {
+    // This is `mb_stat_t` in <sys/mbuf.h>: the number of classes, and 17 words for each, which begin with its name.
+    let classes: [u64; 256] = [0; 256]
+    let len: [u64; 1] = [2048]
+    let _ = C.sysctl(z("kern.ipc.mb_stat"), mut classes, mut len, 0, 0)
+    for i in 0..15u64 {
+        if classes[1 + i * 17] == 0x6b36_315f_6675_626d { // "mbuf_16k"
+            return (classes[4 + i * 17] & 0xffff_ffff) * 16384 > about_mac("kern.ipc.nmbclusters") * 2048 / (if before { 12 } else { 6 })
+        }
+    }
+    false
 }
 
 /// Whether an error only means to try again. The last one is ENOBUFS: macOS has no memory for sockets right now.
@@ -315,7 +353,7 @@ pub fn Conn.turn(mut c: Conn, mut w: Wire, ready: i16, now: u64, mut buf: [u8]) 
     // The guest has refused the connection, or the client is gone.
     if c.over { return }
     if c.into.len() > 0 && ready & (POLLOUT | POLLGONE) != 0 {
-        let n = write_some(c.client, c.into.view())
+        let n = c.give(mut w, c.into.view())
         if n < 0 { c.reset(mut w); return }
         c.into.drop(n.to_u64())
         // The guest waits for this if there was no room.

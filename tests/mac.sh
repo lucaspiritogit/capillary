@@ -40,6 +40,7 @@ class H(socketserver.StreamRequestHandler):
         if what == "half": s.wfile.write(b"first"); s.request.shutdown(1); print("half", len(s.rfile.read()), flush=True)
         if what == "quiet": time.sleep(8); s.wfile.write(b"still here")
         if what == "big": s.wfile.write(bytes(50000000))
+        if what == "part": s.wfile.write(bytes(10000000))
         if what == "hold": s.rfile.read(); print("client left", flush=True)
         if what == "same":
             while (b := s.request.recv(1 << 20)): s.request.sendall(b)
@@ -65,6 +66,17 @@ if mode == "same": # A lot both ways at the same time
         for _ in range(20): c.sendall(b)
         c.shutdown(1)
     threading.Thread(target=give).start(); print(rest() == b * 20); sys.exit()
+if mode == "crowd": # 100 that read nothing, and 100 that take breaks. Prints how many of those got everything.
+    import threading
+    cs = [socket.create_connection(("127.0.0.1", port)) for _ in range(200)]; got = [0] * 100
+    def slow(i):
+        cs[i].settimeout(20)
+        while (b := cs[i].recv(1 << 20)): got[i] += len(b); time.sleep(0.05)
+    for s in cs: s.sendall(b"part\n")
+    ts = [threading.Thread(target=slow, args=(i,)) for i in range(100)]
+    for x in ts: x.start()
+    for x in ts: x.join()
+    print(got.count(10000000)); sys.exit()
 if mode == "hold": sys.exit()
 out = rest()
 if mode == "half": c.sendall(bytes(3000000))
@@ -109,6 +121,12 @@ check "200 MB there and back"  "True"    "$(client same $PORT)"
 client stuck $PORT & stuck=$!
 check "5000 while one client does not read" "5000 page" "$(limit 25 ab -q -r -n 5000 -c 50 "http://127.0.0.1:$PORT/" 2>/dev/null | awk '/^Complete requests/ {n = $3} /^Failed requests/ {n -= $3} END {print n}') $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
 wait $stuck
+client crowd $PORT >"$d/crowd" 2>/dev/null & crowd=$!; sleep 1
+check "docker and a page next to 200 slow clients" "1 page" "$(t ps -q | wc -l | xargs) $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
+wait $crowd; check "those that read get everything" "100" "$(cat "$d/crowd")"
+# More connections than there are port numbers, so each number is used again soon.
+check "80000 connections" "80000 0" "$(limit 60 ab -q -r -n 80000 -c 50 "http://127.0.0.1:$PORT/" 2>/dev/null | awk '/^(Complete|Failed) requests/ {print $3}' | xargs)"
+run --privileged "$IMG" python3 -c 'import time; time.clock_settime(0, time.time() - 10)' # The Mac sets this right within a minute. See below.
 ip=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
 [ -z "$ip" ] || check "not on the network" "" "$(for p in $PORT $LOW; do curl -s -m 2 "http://$ip:$p/"; done)"
 
