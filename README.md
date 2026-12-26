@@ -265,6 +265,7 @@ capillary system prune -a --filter until=24h
 
 These work as in Docker, with its filters: `docker ps -f before=web -f exited=1 -f 'name=^web-[0-9]+$'`, or `docker images 'my-*:1.*'`. A filter that does not exist is refused, because scripts often remove what they get back. `prune` refuses to remove images and build layers while a build or a download runs.
 
+- **Images that lose their name** to a new build, pull or `load` stay as `<none>`, as in Docker, until `capillary image prune` or `rmi` with their ID. A running container keeps its image in any case.
 - `commit` leaves out device files, as `pull` does.
 - `top` uses this computer's own `ps`, so it takes the same options. In the VM on a Mac there is none, so there it only gives the usual list.
 
@@ -498,6 +499,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. If it dies, the daemon starts another one. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
 - **No waiting for the disk where nothing has to last.** Containers with `--rm` and the steps of a build are deleted after a crash of the computer anyway. So `fsync` does nothing in their files, and their end does not write out the disk. Containers with a volume or a mounted folder are left out of this, because what they write there stays. Linux before 5.10 cannot do this, so there they are slower.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks. That happens in a process of its own, locked into the new layer's folder and limited to 1 GB of memory.
+- **Layers are downloaded side by side,** up to 8 at a time, and one that two pulls need only once. If you stop a pull, its downloads end at once. Layers that are whole by then stay for the next time.
 - **Layers are not kept twice.** `push` needs the exact archive that a layer came from. The engine only keeps what the unpacked files don't tell, such as their order and the headers, compressed in `recipes`. For five common images with 525 MB of files, that took 0.7 MB.
 
 | File | What it does |
@@ -598,7 +600,6 @@ In the calls that are there, these settings are refused by name:
 ### Known problems
 
 - **BuildKit does not see images that are only in Capillary.** It runs in a container of its own, so a `FROM my-base` that you built or loaded fails there with `pull access denied`. Capillary's own builder uses them: `DOCKER_BUILDKIT=0`, which `capillary build` sets. With Docker, both work.
-- `docker images` and `image inspect` show the size of the download, and not that of the unpacked files. `docker system df` shows real sizes.
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
 - A container that is only on `--internal` networks cannot reach the published ports of other containers.
 - On a Mac, a container does not see the address of a client, but the one of its network's gateway.

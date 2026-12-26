@@ -151,8 +151,8 @@ fn keep_changes(s: Spec) -> str needs { C, std.sys.Fs } fails { Fault } {
     let _ = sent?
     if stored != 0 { fail fault(500, "could not store the changes of ${s.name}") }
     let to = "${ROOT}/layers/${key}"
-    spit("${to}.built", "${tree_size(tmp)}")?
     sync_disk(tmp)?
+    spit("${to}.built", "${tree_size(tmp)}")?
     let _ = (try std.sys.Fs.rename(tmp, to)).ok()
     if !exists(to) { fail fault(500, "could not store the new layer") }
     key
@@ -246,13 +246,14 @@ pub fn said_of(id: str, key: str) -> str needs { C } { let text = slurp(config_p
 /// `docker history`.
 pub fn history(i: Image) -> str needs { C, std.sys.Fs } {
     let past = past_of(i.id, i.created, i.layers.len())
+    let names = all_names(i).names.clone()
     let rows: Vec<str> = []
     let layer: u64 = 0
     for p in past {
         let size: u64 = 0
-        if !p.empty_layer { size = tree_size("${ROOT}/layers/${i.layers[layer]}"); layer = layer + 1 }
+        if !p.empty_layer { size = layer_size(i.layers[layer]); layer = layer + 1 }
         let top = rows.len() + 1 == past.len()
-        rows.push("{\"Id\":${q(if top { i.id.clone() } else { "<missing>" })},\"Created\":${epoch(p.created)},\"CreatedBy\":${q(p.created_by)},\"Tags\":${if top && !i.name.is_empty() { "[${q(i.name)}]" } else { "null" }},\"Size\":${size},\"Comment\":${q(p.comment)}}")
+        rows.push("{\"Id\":${q(if top { i.id.clone() } else { "<missing>" })},\"Created\":${epoch(p.created)},\"CreatedBy\":${q(p.created_by)},\"Tags\":${if top && !names.is_empty() { list(names) } else { "null" }},\"Size\":${size},\"Comment\":${q(p.comment)}}")
     }
     let out: Vec<str> = []
     for n in 0..rows.len() { out.push(rows[rows.len() - 1 - n].clone()) }

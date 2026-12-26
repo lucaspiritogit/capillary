@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 PORT, DIR = int(sys.argv[1]), sys.argv[2]
+SLOW = int(os.environ.get("SLOW", 1))
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 OCI = "application/vnd.oci.image."
 LOGIN = "Basic " + base64.b64encode(b"tester:geheim-7Kq").decode()
@@ -61,6 +62,14 @@ for name in ("cut", "whole", "busy", "away", "changed", "private", "slow", "refr
 common, own = tar(("common", b"kept\n", {})), tar(("big", noise, {}), ("late", b"", {}))
 image("late/one", [("", common)])
 image("late/two", [("", common), ("", own)])
+# Layers that take their time: a second for each fifth, and longer in "wait". What they have in common is the first one. The last
+# nine of "ten" are small.
+for name in ("steps/x", "ten/x", "wait/left", "wait/right", "wait/quit", "both/left", "both/right"):
+    alone = name in ("steps/x", "ten/x", "wait/quit")
+    big = tar(("big", hashlib.sha256((name if alone else name.split("/")[0]).encode()).digest() + noise, {}))
+    image(name, [("", big)] + [("", tar(("small", (name + str(n)).encode(), {}))) for n in range(9 if name == "ten/x" else 1)])
+# A name that is another image from the second time on.
+moved = [image("moved/x", [("", tar(("x", b"%d\n" % n, {})))]) for n in (1, 2)]
 LINK, HARD, DIRT, FIFO = tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE, tarfile.FIFOTYPE
 image("bad/dots", [("", tar(("../../../../../../tmp/capillary-escaped", b"x", {}), ("x", b"inside\n", {})))])
 image("bad/link", [("", tar(("tmp", b"", {"type": DIRT}), ("out", b"", {"type": LINK, "linkname": "/tmp"}), ("out/capillary-escaped", b"x", {}), ("up", b"", {"type": LINK, "linkname": "../../../../../../../../tmp"}), ("up/capillary-escaped", b"x", {}), ("x", b"inside\n", {})))])
@@ -158,6 +167,10 @@ class Registry(BaseHTTPRequestHandler):
             return self.refuse(500 if way == "sick" else 429, "UNAVAILABLE", "not now")
         if kind == "manifests":
             m = manifests.get(what if what in manifests else repo)
+            if way == "moved":
+                with lock:
+                    n = seen[repo] = seen.get(repo, 0) + 1
+                m = manifests[moved[min(n, 2) - 1][0]]
             return self.answer(200, m, ("Content-Type", OCI + "manifest.v1+json")) if m else self.refuse(404, "MANIFEST_UNKNOWN", "manifest unknown")
         data = blobs.get(what)
         if data is None:
@@ -185,6 +198,16 @@ class Registry(BaseHTTPRequestHandler):
             # The connection breaks in the middle, once at each of two places.
             self.wfile.write(data[start:n * 1000000])
             self.close_connection = True
+        elif way in ("steps", "ten", "wait", "both"):
+            try:
+                for at in range(start, len(data), 600000):
+                    time.sleep(2 * SLOW if way == "wait" else 1)
+                    self.wfile.write(data[at:at + 600000])
+                    self.wfile.flush()
+                self.note("whole")
+            except OSError:
+                self.note("broke off")
+                self.close_connection = True
         elif way in ("slow", "late"):
             for at in range(start, len(data), 300000):
                 self.wfile.write(data[at:at + 300000])

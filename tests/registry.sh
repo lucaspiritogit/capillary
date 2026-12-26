@@ -117,6 +117,44 @@ check "a layer that a pull relies on stays" "kept" "$(t cp regcp:/common - | tar
 t rm regcp >/dev/null; t rmi $F/late/two >/dev/null; check "the layer goes with the last image" "0 0" "$(cat $ROOT/holds/* 2>/dev/null | grep -c "$k") $(ls $ROOT/layers | grep -c "$k")"
 }
 
+moved() { # a tag that is another image the next time
+t pull -q $F/moved/x >/dev/null; one=$(id $F/moved/x); t create --name regmoved --network none $F/moved/x x >/dev/null
+t pull -q $F/moved/x >/dev/null; c=$(t inspect -f '{{.Image}}' regmoved)
+check "the old image stays"  "$one [] 2" "$(t image inspect -f '{{.Id}} {{.RepoTags}}' "$c") $(file $F/moved/x:latest x)"
+t rm regmoved >/dev/null; check "until it is removed" "Deleted: $one" "$(t rmi "$one")"
+}
+
+pulls() { # how layers arrive: progress, side by side, and only once
+api() { exec curl -s -X POST --unix-socket /run/capillary.sock "http://x/images/create?fromImage=$1"; }
+(api $F/steps/x:latest) >"$d/steps"
+check "progress in bytes"    "rises to the end" "$(python3 -I - "$d/steps" <<'P'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+of = {}
+for r in rows:
+    if r.get("status") == "Downloading": of.setdefault(r["id"], []).append((r["progressDetail"]["current"], r["progressDetail"]["total"]))
+big = max(of.values(), key=lambda v: v[0][1])
+now = [c for c, _ in big]
+print("rises" if now == sorted(set(now)) and len(now) > 3 else now, "to the end" if now[-1] == big[0][1] > 3000000 else big)
+P
+)"
+gets() { grep -c "^5018 GET /v2/$1/.*/blobs/sha256:$2.* $" "$all/log"; }
+key() { curl -s -H 'Authorization: Bearer tok-nobody' --noproxy '*' http://$F/v2/$1/manifests/latest | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["layers"][0]["digest"][7:39])'; }
+until_() { local n; for n in $(seq $((100*SLOW))); do "$@" && return; sleep .05; done; return 1; } # at most 5 seconds
+t pull -q $F/ten/x >/dev/null
+check "nobody waits for the oldest layer" "10" "$(grep '/v2/ten/x/blobs/' "$all/log" | awk -v k="$(key ten/x)" '$0 ~ k { if (/ whole$/) exit; next } / $/ { n++ } END { print n+0 }')" # with the config
+k=$(key both/left); t pull -q $F/both/left >/dev/null & t pull -q $F/both/right >/dev/null; wait $!
+check "two pulls fetch a layer once" "1 yes yes" "$(gets both "$k") $(for i in left right; do t image inspect $F/both/$i >/dev/null && echo yes; done | xargs)"
+k=$(key wait/left); got() { [ "$(gets wait "$1")" == "$2" ]; }; jobs_of() { [ "$(ls -d $ROOT/tmp/"$1".[0-9]* 2>/dev/null | wc -l)" == "$2" ]; }
+api $F/wait/left:latest >/dev/null & one=$!; until_ got "$k" 1
+api $F/wait/right:latest >/dev/null & two=$!; until_ jobs_of "$k" 2; sleep .3; first=$(gets wait "$k")
+kill -9 $one; wait $one 2>/dev/null; wait $two
+check "a pull goes on for one that was killed" "1 2 yes" "$first $(gets wait "$k") $(t image inspect $F/wait/right >/dev/null && echo yes)"
+k=$(key wait/quit); api $F/wait/quit:latest >/dev/null & one=$!; until_ got "$k" 1; sleep .3
+kill -9 $one; wait $one 2>/dev/null; s=$(date +%s%N); until_ jobs_of "$k" 0; ms=$(( ($(date +%s%N)-s)/1000000 ))
+check "a pull ends with its client" "yes 0 yes" "$([ $ms -lt $((1000*SLOW)) ] && echo yes || echo "$ms ms") $(ls $ROOT/tmp | grep -c "$k") $(until_ grep -q "^5018 GET /v2/wait/quit/.* broke off" "$all/log" && echo yes)"
+}
+
 broken() { # connections that break, and archives that want to do harm
 for i in cut whole busy; do check "goes on after a break: $i" "fine" "$(t pull -q $F/$i/x >/dev/null; file $F/$i/x:latest x)"; done
 check "goes on where it stopped" "2 0"   "$(grep -c 'GET /v2/cut/.*\[bytes=[1-9]' "$all/log") $(grep 'GET /v2/busy/' "$all/log" | grep -c 'bytes=')"
@@ -198,7 +236,7 @@ python3 -I tests/registry.py 5018 "$all" >"$all/ready" 2>"$all/errors" &
 for _ in $(seq $((300*SLOW))); do grep -q ready "$all/ready" && [ "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://$R/v2/)" == 401 ] && break; sleep .1; done
 grep -q ready "$all/ready" || { echo "tests/registry.py did not start"; cat "$all/errors"; exit 1; }
 check "login"                "1 1"       "$(login tester $PASS $R | grep -c Succeeded) $(login tester $PASS $F | grep -c Succeeded)"
-ALL="login_ push formats shared broken mirrors secret"; [ $# == 0 ] || ALL=$*
+ALL="login_ push formats shared pulls moved broken mirrors secret"; [ $# == 0 ] || ALL=$*
 for i in $ALL; do ( d=$all/$i.d; me=$i; mkdir "$d"; pass=0; fail=0; "$me" >"$all/$me" 2>&1; echo "$pass $fail" >"$all/$me.sum" ) & pids="$pids$! "; done
 for i in $ALL; do wait ${pids%% *} 2>/dev/null; pids=${pids#* }; cat "$all/$i"; read -r p f <"$all/$i.sum" || { echo "FAIL  $i did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); done
 [ $# != 0 ] || nowhere

@@ -10,15 +10,15 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [x] **6. Protect the engine and its log collector from the OOM killer**
 - [x] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
 - [x] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
-- [ ] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
+- [x] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
 - [x] **10. Repair the network after another program flushes the firewall**
 - [x] **11. Large port ranges: network setup without the argument limit, and one rule per range**
 - [x] **12. Configuration file with registry mirrors and defaults for logs and DNS**
 - [x] **13. Opt-in group for using the engine without sudo**
 - [x] **14. systemd service, readiness message, --version and --help, and no token in the log**
 - [x] **15. Installer for more distributions, and an uninstaller**
-- [ ] **16. Pulls: byte progress, no wait for the oldest layer, stop when the client leaves, shared layers once**
-- [ ] **17. Store the unpacked size of each layer, and count right**
+- [x] **16. Pulls: byte progress, no wait for the oldest layer, stop when the client leaves, shared layers once**
+- [x] **17. Store the unpacked size of each layer, and count right**
 - [ ] **18. Limit the build cache by itself, and support --keep-storage**
 - [ ] **19. A cached COPY must not write its files again**
 - [ ] **20. One disk flush per pull or build instead of one per layer**

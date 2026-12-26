@@ -218,15 +218,12 @@ pub fn prune_images(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, st
     for f in filters(r)? { if f.0 == "dangling" { every = f.1.contains("false") || f.1.contains("0") } else { want.push(f.clone()) } }
     let _ = spared(want, 0, "{}")?
     if every { nothing_under_way()? }
-    let gone: Vec<str> = []
-    let freed: u64 = 0
+    let go: Vec<Image> = []
     let busy = [s.image_id.clone() for s in all_specs()]
     for i in all_images() {
-        if busy.contains(i.id) || !(every || i.name.is_empty()) || !spared(want, epoch(i.created), i.labels)? { continue }
-        freed = freed + drop_image(i)
-        if !i.name.is_empty() { gone.push("{\"Untagged\":${q(i.name)}}") }
-        if load_image(i.id).is_none() { gone.push("{\"Deleted\":${q(i.id)}}") }
+        if !busy.contains(i.id) && (every || i.name.is_empty()) && spared(want, epoch(i.created), i.labels)? { go.push(i.clone()) }
     }
+    let (gone, freed) = drop_images(go)
     pruned("image", freed)
     send(conn, 200, "application/json", "{\"ImagesDeleted\":[${std.text.join(gone, ",")}],\"SpaceReclaimed\":${freed}}")?
 }
@@ -257,7 +254,7 @@ pub fn prune_layers(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, st
         let path = "${ROOT}/layers/${e.name}"
         let made = if (try std.sys.Fs.lstat("${path}.built")) is .Ok(st) { st.modified.ns / 1000000000 } else { 0 }
         if !spared(want, made, "{}")? { continue }
-        freed = freed + tree_size(path)
+        freed = freed + layer_size(e.name)
         drop_layer(e.name)
         gone.push(e.name.clone())
     }

@@ -81,6 +81,9 @@ check "nothing has changed"  "$before $layers" "$(run t/built:1 sh -c "$show") $
 check "the settings too"     "accent"     "$(run t/built:1)"
 check "images keep their IDs" "$own"      "$(id t/caps:2)"
 check "file capabilities"    "1"          "$(t create --name arccap t/built:1 x >/dev/null; t cp arccap:/usr/bin/caddy - | grep -a -c 'SCHILY.xattr.security.capability='; t rm arccap >/dev/null)"
+t tag "$CAPS" t/over:1; t save t/over:1 >"$d/o.tar"; t tag t/built:1 t/over:1; t rmi t/built:1 >/dev/null; old=$(id t/over:1); t create --name arcover t/over:1 x >/dev/null; t load -q -i "$d/o.tar" >/dev/null
+check "load over a name"     "$own $old []" "$(id t/over:1) $(look "$(t inspect -f '{{.Image}}' arcover)" '{{.Id}} {{.RepoTags}}')"
+t rm arcover >/dev/null; t rmi "$old" >/dev/null
 check "missing image"        "1"          "$(says 'No such image' save -o "$d/c.tar" t/none)"
 }
 
@@ -127,6 +130,24 @@ check "a platform that is missing" "1"    "$(api "$(want s390x)" "$a/two" | grep
 check "not a platform"       "1"          "$(says 'only runs Linux' pull --platform windows/amd64 "$n")"
 }
 
+sizes() { # what an image takes on the disk
+printf 'FROM %s\nRUN truncate -s 300M /sparse && head -c 30000000 /dev/urandom >/a && ln /a /b\n' "$IMG" >"$d/Dockerfile"
+t build -q -t t/sized:1 "$d" >/dev/null 2>&1; key=$(look t/sized:1 '{{.Id}}')
+keys() { python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["layers"])' "$ROOT/images/${1//\//%}.json"; }
+near() { local n=0 k; for k in $(keys "$2"); do n=$((n+$(du -s -B1 "$ROOT/layers/$k" | cut -f1))); done; [ $(($1*100/n)) -ge 95 ] && [ $(($1*100/n)) -le 105 ] && echo near || echo "$1 and not $n"; }
+of() { curl -s --unix-socket /run/capillary.sock http://x/images/json | python3 -I -c 'import json,sys; print(*[i["Size"] for i in json.load(sys.stdin) if sys.argv[1] in i["RepoTags"]])' "$1"; }
+check "holes and hard links" "near"       "$(near "$(look t/sized:1 '{{.Size}}')" t/sized:1)"
+check "the same in the list" "$(look t/sized:1 '{{.Size}}')" "$(of t/sized:1)"
+check "and in the history"   "yes"        "$(t history --human=false --format '{{.Size}}' t/sized:1 | awk 'NR == 1 { print ($1 >= 30000000 && $1 < 31000000) ? "yes" : $1 }')"
+size=$(look "$CAPS" '{{.Size}}'); check "unpacked, not as downloaded" "near" "$(near "$size" "$CAPS")"
+# As an older engine left it: the notes of a layer without its size.
+f=$ROOT/recipes/$(keys "$CAPS" | tr ' ' '\n' | head -1).json; python3 -I -c 'import json,sys; k=json.load(open(sys.argv[1])); del k["bytes"]; json.dump(k, open(sys.argv[1], "w"))' "$f"
+check "layers of older engines" "$size yes" "$(look "$CAPS" '{{.Size}}') $(grep -q '"bytes":[1-9]' "$f" && echo yes)"
+printf 'FROM %s\nRUN mkdir /m && cd /m && seq 100000 | xargs touch\n' "$IMG" >"$d/Dockerfile"; t build -q -t t/many:1 "$d" >/dev/null 2>&1
+df() { curl -s -o /dev/null -w '%{time_total}' --unix-socket /run/capillary.sock http://x/system/df; }
+df >/dev/null; s=$(df); check "system df does not count again" "yes" "$(awk -v s="$s" -v m=$SLOW 'BEGIN { print (s < 0.2*m) ? "yes" : s }')"
+}
+
 memory() { # the most that all processes of the engine need at any time, without the cache of the disk
 python3 -I tests/archive.py big "$BIG" | t load -q >"$d/out" 2>&1 & p=$!
 most=0; looks=0
@@ -164,7 +185,7 @@ trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "${all:?}"' EXIT; tr
 for i in "$IMG" "$CAPS"; do docker image inspect "$i" >/dev/null 2>&1 || timeout -k 1 $((120*SLOW)) docker pull -q "$i" >/dev/null & done; wait
 python3 -I tests/archive.py "$a" || exit 1
 # By itself, because it compares all that is stored before and after.
-ALL="hostile formats_ back import platforms memory"; [ -z "$REAL" ] || ALL="$ALL real"; [ $# == 0 ] || ALL=$*
+ALL="hostile formats_ back import platforms sizes memory"; [ -z "$REAL" ] || ALL="$ALL real"; [ $# == 0 ] || ALL=$*
 one() { d=$all/$1.d; me=$1; mkdir "$d"; pass=0; fail=0; "$me" >"$all/$me" 2>&1; echo "$pass $fail" >"$all/$me.sum"; }
 for i in $ALL; do if [ "$i" == hostile ]; then (one hostile); else (one "$i") & fi; done; wait
 for i in $ALL; do cat "$all/$i"; read -r p f <"$all/$i.sum" || { echo "FAIL  $i did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); done

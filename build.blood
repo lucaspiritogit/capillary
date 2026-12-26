@@ -734,9 +734,9 @@ const PROXIES: str = " HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_
 
 fn keep(mut b: Build, key: str, upper: str) needs { C, std.sys.Fs } fails { Fault } {
     let to = "${ROOT}/layers/${key}"
-    spit("${to}.built", "${tree_size(upper)}")?
-    // The contents must reach the disk before the name does.
+    // The contents must reach the disk before the name does. Some file systems only then know their size.
     sync_disk(upper)?
+    spit("${to}.built", "${tree_size(upper)}")?
     let _ = (try std.sys.Fs.rename(upper, to)).ok()
     if !exists(to) { fail fault(500, "could not store the new layer") }
 }

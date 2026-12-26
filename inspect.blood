@@ -21,10 +21,10 @@ pub fn describe_container(s: Spec, size: bool) -> str needs { C, std.sys.Fs } {
 fn list_or_null(v: Vec<str>) -> str { if v.is_empty() { "null" } else { list(v) } }
 
 /// What a container wrote, and that together with its image.
-pub fn sizes_of(s: Spec) -> (u64, u64) needs { std.sys.Fs } {
+pub fn sizes_of(s: Spec) -> (u64, u64) needs { C, std.sys.Fs } {
     let own = tree_size("${cdir(s.id)}/upper")
     let all = own
-    for l in s.layers { all = all + tree_size("${ROOT}/layers/${l}") }
+    for l in s.layers { all = all + layer_size(l) }
     (own, all)
 }
 
@@ -55,13 +55,15 @@ fn host_config(s: Spec) -> str needs { C } {
     "{\"Binds\":${list_or_null(binds)},\"Tmpfs\":{${std.text.join(memory, ",")}},\"VolumesFrom\":${list_or_null(s.from)},\"NetworkMode\":${q(s.net)},\"PortBindings\":${port_map(s.publish, [])},\"PublishAllPorts\":false,\"AutoRemove\":${s.auto_remove},\"Init\":${s.init},\"ShmSize\":${if s.shm > 0 { s.shm } else { 67108864 }},\"Sysctls\":{${std.text.join(sysctls, ",")}},\"Annotations\":${s.notes},${rights},${limited},${shared},\"RestartPolicy\":{\"Name\":${q(s.restart)},\"MaximumRetryCount\":${s.tries}},\"Dns\":${list(s.dns)},\"DnsSearch\":${list(s.dns_search)},\"DnsOptions\":${list(s.dns_options)},\"ExtraHosts\":${list(s.hosts)},\"LogConfig\":${log_config(s)}}"
 }
 
-pub fn describe_image(i: Image) -> str needs { C } {
+pub fn describe_image(i: Image) -> str needs { C, std.sys.Fs } {
+    let known = all_names(i)
+    let sizes = Map.new<str, u64>()
     let layers: Vec<str> = []
     // Those that were built here have no digest until they are pushed.
     let comment = said_of(i.id, "comment")
     if comment.is_empty() { let past = past_of(i.id, i.created, i.layers.len()); if !past.is_empty() { comment = past[past.len() - 1].comment.clone() } }
     for l in i.layers { let k = kept(l); layers.push(if k.forms.is_empty() { "sha256:${sha(l).split(":")[1]}" } else { k.forms[0].diff.clone() }) }
-    "{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":${digests(i)},\"Parent\":\"\",\"Comment\":${q(comment)},\"Author\":${q(said_of(i.id, "author"))},\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(plat_of(i.plat).split("/")[0])}${if i.plat.contains("/") { ",\"Variant\":${q(i.plat.split("/")[1])}" } else { "" }},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}${build_config(i)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${list(layers)}}}"
+    "{\"Id\":${q(i.id)},\"RepoTags\":${list(known.names)},\"RepoDigests\":${list(known.digests)},\"Parent\":\"\",\"Comment\":${q(comment)},\"Author\":${q(said_of(i.id, "author"))},\"Created\":${q(i.created)},\"Size\":${image_size(i, mut sizes)},\"Os\":\"linux\",\"Architecture\":${q(plat_of(i.plat).split("/")[0])}${if i.plat.contains("/") { ",\"Variant\":${q(i.plat.split("/")[1])}" } else { "" }},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}${build_config(i)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${list(layers)}}}"
 }
 
 pub fn describe_engine() -> str needs { C, std.sys.Fs } {
@@ -75,7 +77,7 @@ pub fn describe_engine() -> str needs { C, std.sys.Fs } {
     let name = "Linux"
     for l in (slurp("/etc/os-release") ?? "").lines() { if l.starts_with("PRETTY_NAME=") { name = sub(l, 12, l.len()).replace("\"", "") } }
     let able = "\"MemoryLimit\":true,\"SwapLimit\":${v2 && exists("/proc/swaps")},\"CpuCfsPeriod\":${v2},\"CpuCfsQuota\":${v2},\"CPUShares\":${v2},\"CPUSet\":${v2},\"PidsLimit\":true,\"OomKillDisable\":false,\"IPv4Forwarding\":true"
-    "{\"ID\":\"capillary\",\"Name\":\"capillary\",\"ServerVersion\":${q(VERSION)},\"Containers\":${all.len()},\"ContainersRunning\":${run},\"ContainersPaused\":${still},\"ContainersStopped\":${all.len() - run - still},\"Images\":${all_images().len()},\"Driver\":\"overlayfs\",\"DockerRootDir\":${q(ROOT)},\"LoggingDriver\":${q(set.log)},\"CgroupDriver\":\"cgroupfs\",\"CgroupVersion\":${q(if v2 { "2" } else { "1" })},\"NCPU\":${cpus},\"MemTotal\":${total_memory()},\"KernelVersion\":${q((slurp("/proc/sys/kernel/osrelease") ?? "").trim())},\"OperatingSystem\":${q(name)},${able},\"Plugins\":{\"Volume\":[\"local\"],\"Network\":[\"bridge\",\"host\",\"null\"],\"Log\":[\"json-file\",\"local\"]},\"OSType\":\"linux\",\"Architecture\":${q(arch())},\"Runtimes\":{\"runc\":{\"path\":\"capillary\"}},\"DefaultRuntime\":\"runc\",\"Swarm\":{\"LocalNodeState\":\"inactive\"},\"SecurityOptions\":[${if confinement("") == "unconfined" { "" } else { "\"name=apparmor\"," }}\"name=seccomp,profile=builtin\",\"name=cgroupns\"],\"IndexServerAddress\":\"https://index.docker.io/v1/\",\"RegistryConfig\":{\"InsecureRegistryCIDRs\":[\"127.0.0.0/8\"],\"IndexConfigs\":{${open_registries()}},\"Mirrors\":${list(set.mirrors)}}}"
+    "{\"ID\":\"capillary\",\"Name\":\"capillary\",\"ServerVersion\":${q(VERSION)},\"Containers\":${all.len()},\"ContainersRunning\":${run},\"ContainersPaused\":${still},\"ContainersStopped\":${all.len() - run - still},\"Images\":${by_id(all_images()).len()},\"Driver\":\"overlayfs\",\"DockerRootDir\":${q(ROOT)},\"LoggingDriver\":${q(set.log)},\"CgroupDriver\":\"cgroupfs\",\"CgroupVersion\":${q(if v2 { "2" } else { "1" })},\"NCPU\":${cpus},\"MemTotal\":${total_memory()},\"KernelVersion\":${q((slurp("/proc/sys/kernel/osrelease") ?? "").trim())},\"OperatingSystem\":${q(name)},${able},\"Plugins\":{\"Volume\":[\"local\"],\"Network\":[\"bridge\",\"host\",\"null\"],\"Log\":[\"json-file\",\"local\"]},\"OSType\":\"linux\",\"Architecture\":${q(arch())},\"Runtimes\":{\"runc\":{\"path\":\"capillary\"}},\"DefaultRuntime\":\"runc\",\"Swarm\":{\"LocalNodeState\":\"inactive\"},\"SecurityOptions\":[${if confinement("") == "unconfined" { "" } else { "\"name=apparmor\"," }}\"name=seccomp,profile=builtin\",\"name=cgroupns\"],\"IndexServerAddress\":\"https://index.docker.io/v1/\",\"RegistryConfig\":{\"InsecureRegistryCIDRs\":[\"127.0.0.0/8\"],\"IndexConfigs\":{${open_registries()}},\"Mirrors\":${list(set.mirrors)}}}"
 }
 
 /// `docker top`: the processes of a container as this computer sees them, by its own `ps`. The VM on a Mac has only a small one,
