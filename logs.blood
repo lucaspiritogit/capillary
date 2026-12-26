@@ -191,6 +191,7 @@ pub fn open_output(s: Spec) -> (i32, i32, i64) needs { C, std.sys.Fs } fails { F
     let pts: i64 = -1
     if s.tty {
         let (pty, tty, home) = make_terminal()?
+        set_size(pty, s.size)
         out.w = tty
         err.w = tty
         pts = home

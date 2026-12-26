@@ -55,7 +55,7 @@ pub struct Spec {
     log: str = "json-file", log_size: i64 = 0, log_files: i64 = 0, log_opts: Vec<str> = [],
     born: i64 = 0, no_new_privs: bool = false, seccomp: str = "", apparmor: str = "",
     entry: u64 = 0, res: Res = Res {}, group_add: Vec<str> = [], oom: i64 = 0, devices: Vec<Device> = [], rules: Vec<str> = [], from: Vec<str> = [],
-    pid: str = "", ipc: str = "", uts: str = "", cgroupns: str = "", unmasked: bool = false, notes: str = "{}", plat: str = "",
+    pid: str = "", ipc: str = "", uts: str = "", cgroupns: str = "", unmasked: bool = false, notes: str = "{}", plat: str = "", size: Vec<u64> = [],
 }
 
 pub fn cdir(id: str) -> str { "${ROOT}/containers/${id}" }
