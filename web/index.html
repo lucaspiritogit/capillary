@@ -1347,7 +1347,8 @@ function table(dl,k,make){if(dl.k==k)return;dl.k=k;const l=make();dl.replaceChil
 function domain(s,i){
   const at=stats.domains,nets=i.NetworkSettings.Networks;if(!at||!Object.keys(nets).some(n=>nets[n].IPAddress&&!networks.find(x=>x.Name==n)?.Internal))return'';
   const tcp=Object.keys(i.Config.ExposedPorts||{}).filter(p=>p.endsWith('/tcp')),port=+i.Config.Labels?.['capillary.port']||(tcp.length==1?parseInt(tcp[0]):80);
-  const name=project(s)&&label(s,'container-number')=='1'&&label(s,'oneoff')!='True'?label(s,'service')+'.'+project(s):name_of(s);
+  // An image can bring labels of its own, and these must not turn into another address.
+  const own=label(s,'service')+'.'+project(s),name=label(s,'container-number')=='1'&&label(s,'oneoff')!='True'&&/^[a-z\d][\w-]*\.[a-z\d][\w-]*$/i.test(own)?own:name_of(s);
   return MUTE.has(port)?'':'http://'+name.toLowerCase()+'.capillary.localhost'+(at==80?'':':'+at)+'/'}
 const link=(text,to)=>{const a=el('a','',text);a.href=to;return a};
 const RESTARTS={no:'Does not restart',always:'Always restarts','unless-stopped':'Restarts unless someone stopped it','on-failure':'Restarts after a failure'};

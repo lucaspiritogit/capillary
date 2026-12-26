@@ -206,6 +206,9 @@ check('the time is that of the engine', docker('logs', '-t', 'capd-one').split('
 check('lines in pieces', ['100%', '2026-01-02T03:04:05.123456789Z', '', 'no time', '', '42'], await run(`(()=>{
   const g={lines:[],dirty:[],drop:[],size:0,from:{}},s='2026-01-02T03:04:05.123456789Z 1%\\r100%\\n2026-01-02T03:04:06.123456789Z \\nno time\\n42\\n';for(const c of new TextEncoder().encode(s))feed(g,1,new Uint8Array([c]));
   return[text_of(g.lines[0]),g.lines[0].t,text_of(g.lines[1]),text_of(g.lines[2]),g.lines[2].t||'',text_of(g.lines[3])]})()`))
+check('no other address from labels', 'http://shop-api-1.capillary.localhost:8000/ http://api.shop.capillary.localhost:8000/', await run(`(()=>{
+  const had=stats.domains,of=service=>domain({Names:['/shop-api-1'],Labels:{'com.docker.compose.service':service,'com.docker.compose.project':'shop','com.docker.compose.container-number':'1'}},info);
+  stats.domains=8000;const out=of('evil.example/#')+' '+of('api');stats.domains=had;return out})()`))
 check('colours and lines in every spelling', [{f: 'rgb(1,2,3)'}, {f: 'rgb(1,2,3)'}, {b: 'rgb(1,2,3)', 1: true}, {4: true}, {4: false}, {1: true}, {f: 'rgb(255,0,0)', 3: true}],
   await run(`['38:2::1:2:3','38:2:1:2:3','48;2;1;2;3;1','4:3','4:0','58;5;9;1','38;5;196;58:2::1:2:3;3'].map(c=>sgr({},c))`))
 check('a line in such a colour', 'rgb(1, 2, 3)', await run(`(()=>{
