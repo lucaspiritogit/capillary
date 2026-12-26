@@ -1,21 +1,17 @@
-/// Boots the Linux VM that runs the engine, and passes a unix socket and the published ports on to it.
+/// Boots the Linux VM that runs the engine, stops it while nobody needs it, and starts the process that carries connections to it.
 /// Everything happens on the main thread: the VM belongs to the main queue, and so do all callbacks.
 namespace vm
 
 const MB: u64 = 1_048_576
-/// The guest's ports, which `guest/main.blood` explains.
+/// The guest's port, which `guest/main.blood` explains.
 const PORT: u32 = 1024
-const PORTS: u32 = 1025
-const DATAGRAMS: u32 = 1026
-const REPORTS: u32 = 1027
-const MOODS: [Mood; 5] = [.Awake, .Settling, .Pausing, .Asleep, .Waking]
-const SECOND: i64 = 1_000_000_000
+const MOODS: [Mood; 4] = [.Starting, .Awake, .Stopping, .Asleep]
+const SECOND: u64 = 1_000_000_000
 /// The guest is asked this often whether it listens yet.
-const PROBE: i64 = 50_000_000
-/// How often this looks whether the VM can sleep, and whether the Mac did.
-const TICK: i64 = 5_000_000_000
-/// Every process that passes on a connection holds a lock on this file.
-const CONNECTIONS: str = "connections"
+const PROBE: u64 = 50_000_000
+/// The guest gets so many seconds to start, and to stop.
+const START: u64 = 60
+const STOP: u64 = 20
 
 /// Creates the Docker context, or updates it. The user's current context stays as it is.
 /// The builder of the same name is only an entry in a file, which has to come first. With it, `docker build` in this context keeps the
@@ -27,36 +23,27 @@ docker context inspect capillary >/dev/null 2>&1 && verb=update
 [ $$verb = create ] && docker buildx create --name capillary --node capillary --driver docker-container --driver-opt default-load=true \"unix://$$1\" >/dev/null 2>&1
 why=$$(docker context $$verb capillary --description Capillary --docker \"host=unix://$$1\" 2>&1) || echo \"capillary: no docker context: $$why\" >&2"
 
-/// Kept inside the VM's delegate object, which every callback gets. The first ones are descriptors, and -1 if there is none.
+/// macOS takes back no memory from a VM that runs. So the VM stops while nobody needs it. `Stopping` is only on the way there.
+@derive(Copy, Eq) enum Mood { Starting, Awake, Stopping, Asleep }
+
+/// Kept inside the VM's delegate object, which every callback gets.
 @derive(Copy) struct State {
-    door: i32
-    /// The same for the window, which looks often and must not keep the VM awake with that.
-    window: i32
-    /// Leads to `keep_ports`, and `block` is memory for its messages.
-    ports: i32 = -1
-    block: Obj
-    /// The connection for the guest's reports.
-    reports: i32 = -1
     vm: Obj
-    /// What watches `door`, `ports`, `window` and `reports`, in this order.
-    sources: [Obj; 4]
-    ready: bool = false
-    stopping: bool = false
-    /// Whether another tick is on its way.
-    ticking: bool = false
-    mood: Mood = .Awake
-    /// The size of the guest's memory in MB, and the last target for it.
-    size: u64
-    target: u64
-    /// After how many seconds without work the VM sleeps, or 0.
-    sleep: u64
-    /// The last report's running containers, plans and changes.
-    running: u64 = 0
-    due: u64 = 0
-    changes: u64 = 0
-    /// When something happened last, on the clock that stops while the Mac sleeps, and what the other clock is ahead of it.
-    quiet: u64
-    gap: u64
+    /// The sockets of the engine and of the window, and this program's end of the guest's second network card.
+    door: i32, window: i32, wire: i32
+    /// Tells when somebody comes to `door`. Only active while the VM is asleep.
+    knock: Obj
+    /// Leads to the process that carries the connections while the VM is awake, and `end` tells when that ends.
+    owner: i32 = -1, end: Obj
+    mood: Mood = .Starting
+    /// This program was asked to end.
+    leaving: bool = false
+    /// The guest has answered at least once.
+    known: bool = false
+    /// After how many seconds without work the VM stops, or 0.
+    rest: u64
+    /// When it was last asked to start or to stop.
+    since: u64 = 0
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {
@@ -84,7 +71,8 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     let log = open_log("$dir/console.log", app)
     if app { log_to("$dir/capillary.log") }
     if wrong != "" { die(wrong) }
-    let line = "console=hvc0 psi=1"
+    // With the same number as at its last start, the guest knows that it only slept.
+    let line = "console=hvc0 capillary.run=${C.clock(0)}"
     for name in o.insecure { line = "$line capillary.insecure=$name" }
     let me = std.os.self_path() ?? ""
     let here = me[0..me.rfind("/") ?? 0].clone()
@@ -96,7 +84,6 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     let sock = "$root/capillary.sock"
     let door = listen(sock)
     let eyes = listen("$root/window.sock")
-    say_mood(.Awake)
     // One that was left over can still be in use for a moment, but no other program runs here.
     let _ = (try C.unlink(z("order.sock"))).ok()
     let order = if o.ordered { listen("$dir/order.sock") } else { -1 }
@@ -107,9 +94,12 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
     // Clients wait in the socket's queue until the engine is up, and so does the window.
     if o.dashboard && !app { run(["$here/capillary-dashboard"]) }
 
-    let vm = Mac.init_vm(Mac.alloc(class("VZVirtualMachine")), configure(guest, dir, log, line, o))
+    let (wire, card) = frames()
+    let vm = Mac.init_vm(Mac.alloc(class("VZVirtualMachine")), configure(guest, dir, log, line, card, o))
     let me = delegate()
-    save(me, State { vm, door, window: eyes, block: C.calloc(1, 128), sources: [vm, vm, vm, vm], size: o.memory, target: o.memory, sleep: o.sleep, quiet: C.clock(8), gap: gap() })
+    let knock = watch(Mac.readable(), door.to_u64(), 0, me, Mac.knock_cb())
+    Mac.suspend(knock)
+    save(me, State { vm, door, window: eyes, wire, knock, end: vm, rest: o.sleep })
     Mac.set_delegate(vm, me)
     for sig in [2u64, 15] {
         let _ = C.signal(sig.to_i32(), 1)
@@ -121,12 +111,30 @@ fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env 
         if parent == 1 || C.getppid() != parent { C.exit_now(0) }
     }
     if o.ordered { let _ = watch(Mac.readable(), start_order(order).to_u64(), 0, me, Mac.disorder_cb()) }
+    start(me)
+    Mac.run()
+}
+
+fn start(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
+    save(me, State { mood: .Starting, since: C.clock(8), ..state(me) })
+    write_file("state", "awake\n")
     let started = Mac.on_done({ error => if error is .Some(e) { die("the VM did not start: ${explain(e)}") } })
-    Mac.start(vm, started)
+    Mac.start(state(me).vm, started)
     drop_block(move started)
     probe(me)
-    Mac.after(Mac.time(0, 60 * SECOND), Mac.main_queue(), me, Mac.late_cb())
-    Mac.run()
+    after(me, START * SECOND, Mac.late_cb())
+}
+
+fn after(me: Obj, ns: u64, f: std.ffi.CFn<fn(Obj) -> ()>) needs { Mac } { Mac.after(Mac.time(0, ns.to_i64()), Mac.main_queue(), me, f) }
+
+/// Two ends for the guest's second network card: this program's, and the one for macOS. Every message is a frame.
+fn frames() -> (i32, i32) needs { C, std.os.Libc } {
+    let ends: [i32; 2] = [0; 2]
+    if (try C.socketpair(1, 2, 0, mut ends)) is .Err(e) { die("cannot create a pair of sockets, errno ${e.code}") }
+    // Whatever connections may have on the way has to fit, because macOS drops the rest.
+    for fd in ends { for what in [0x1001i32, 0x1002] { let _ = (try C.sockopt(fd, 0xffff, what, [BUFFER], 4)).ok() } }
+    let _ = (try std.os.fcntl_nonblocking(ends[0], true)).ok()
+    (ends[0], ends[1])
 }
 
 /// Sends what this program says to a file, which the window reads.
@@ -191,7 +199,7 @@ fn list(item: Obj) -> Obj needs { C, Mac } { Mac.array(class("NSArray"), item) }
 
 fn explain(error: Obj) -> str needs { Mac } { if Mac.description(error) is .Some(s) { Mac.utf8(s) ?? "" } else { "" } }
 
-fn configure(guest: str, dir: str, log: i32, line: str, o: Options) -> Obj needs { C, Mac } {
+fn configure(guest: str, dir: str, log: i32, line: str, card: i32, o: Options) -> Obj needs { C, Mac } {
     let c = new("VZVirtualMachineConfiguration")
     Mac.set_cpus(c, o.cpus)
     Mac.set_memory(c, o.memory * MB)
@@ -227,7 +235,19 @@ fn configure(guest: str, dir: str, log: i32, line: str, o: Options) -> Obj needs
 
     let net = new("VZVirtioNetworkDeviceConfiguration")
     Mac.set_attachment(net, new("VZNATNetworkDeviceAttachment"))
-    Mac.set_network(c, list(net))
+    // Always the same address for this folder, because macOS has only 253 for all VMs, and keeps one for up to an hour for every
+    // network card that it has seen. Two decimal digits are a valid part of a hardware address.
+    let hash = std.hash.xxh64(std.bytes.of_str(dir), 0)
+    let hard = "02"
+    for _ in 0..5u32 { hard.push(":${hash / 10 % 10}${hash % 10}"); hash = hash / 100 }
+    Mac.set_hard(net, Mac.init_hard(Mac.alloc(class("VZMACAddress")), text(hard)))
+
+    let second = new("VZVirtioNetworkDeviceConfiguration")
+    let link = Mac.init_frames(Mac.alloc(class("VZFileHandleNetworkDeviceAttachment")), Mac.init_file(Mac.alloc(class("NSFileHandle")), card))
+    Mac.set_mtu(link, MTU.to_i64())
+    Mac.set_attachment(second, link)
+    Mac.set_hard(second, Mac.init_hard(Mac.alloc(class("VZMACAddress")), text(CARD)))
+    Mac.set_network(c, Mac.with(list(net), second))
 
     let users = Mac.init_shared(Mac.alloc(class("VZSharedDirectory")), url("/Users"), false)
     let share = Mac.init_tag(Mac.alloc(class("VZVirtioFileSystemDeviceConfiguration")), text("users"))
@@ -238,7 +258,6 @@ fn configure(guest: str, dir: str, log: i32, line: str, o: Options) -> Obj needs
 
     Mac.set_sockets(c, list(new("VZVirtioSocketDeviceConfiguration")))
     Mac.set_entropy(c, list(new("VZVirtioEntropyDeviceConfiguration")))
-    Mac.set_balloon(c, list(new("VZVirtioTraditionalMemoryBalloonDeviceConfiguration")))
 
     // This is also where macOS refuses a program without the entitlement.
     if !Mac.validate(c, mut error) { die("macOS refuses this VM: ${if error is .Some(e) { explain(e) } else { "" }}") }
@@ -266,30 +285,24 @@ fn delegate() -> Obj needs { C, Mac } {
     let _ = Mac.add_method1(c, Mac.sel(z("guestDidStopVirtualMachine:")), Mac.stopped_cb(), z("v@:@"))
     let _ = Mac.add_method2(c, Mac.sel(z("virtualMachine:didStopWithError:")), Mac.failed_cb(), z("v@:@@"))
     Mac.register(c)
-    Mac.instance(c, 160)
+    Mac.instance(c, 88)
 }
 
 fn state(me: Obj) -> State needs { C, Mac } {
-    let w: [u64; 20] = [0; 20]
-    C.load(mut w, Mac.state(me), 160)
-    let fd = [w[i].to_i32() - 1 for i in 0..4u64]
+    let w: [u64; 11] = [0; 11]
+    C.load(mut w, Mac.state(me), 88)
     State {
-        door: fd[0], window: fd[1], ports: fd[2], reports: fd[3], vm: Obj { raw: w[4] }, block: Obj { raw: w[5] }
-        sources: [Obj { raw: w[6] }, Obj { raw: w[7] }, Obj { raw: w[9] }, Obj { raw: w[19] }]
-        ready: w[8] & 1 != 0, stopping: w[8] & 2 != 0, ticking: w[8] & 4 != 0, mood: MOODS[w[10]]
-        size: w[11], target: w[12], sleep: w[13], running: w[14], due: w[15], changes: w[16], quiet: w[17], gap: w[18]
+        vm: Obj { raw: w[0] }, door: w[1].to_i32(), window: w[2].to_i32(), wire: w[3].to_i32(), knock: Obj { raw: w[4] }, owner: w[5].to_i32() - 1, end: Obj { raw: w[6] }
+        mood: MOODS[w[7]], leaving: w[8] & 1 != 0, known: w[8] & 2 != 0, rest: w[9], since: w[10]
     }
 }
 
 fn save(me: Obj, s: State) needs { C, Mac } {
     let mood: u64 = 0
     while MOODS[mood] != s.mood { mood += 1 }
-    let w: [u64; 20] = [
-        (s.door + 1).to_u64(), (s.window + 1).to_u64(), (s.ports + 1).to_u64(), (s.reports + 1).to_u64(), s.vm.raw, s.block.raw
-        s.sources[0].raw, s.sources[1].raw, (if s.ready { 1 } else { 0 }) + (if s.stopping { 2 } else { 0 }) + (if s.ticking { 4 } else { 0 }), s.sources[2].raw, mood
-        s.size, s.target, s.sleep, s.running, s.due, s.changes, s.quiet, s.gap, s.sources[3].raw
-    ]
-    C.store(Mac.state(me), w, 160)
+    let flags: u64 = (if s.leaving { 1 } else { 0 }) + (if s.known { 2 } else { 0 })
+    let w: [u64; 11] = [s.vm.raw, s.door.to_u64(), s.window.to_u64(), s.wire.to_u64(), s.knock.raw, (s.owner + 1).to_u64(), s.end.raw, mood, flags, s.rest, s.since]
+    C.store(Mac.state(me), w, 88)
 }
 
 /// Calls `f` on the main queue whenever `handle`, a descriptor, signal or process, has something new.
@@ -306,53 +319,41 @@ fn drop_block<F>(move b: objc.OnceBlock<F>) needs { objc.BlockSys } {
     provide { objc.DarwinBlockRuntime } { objc.once_block_release(move b) }
 }
 
-fn dial(vm: Obj, port: u32, move answer: objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>) needs { Mac, objc.BlockSys } {
-    Mac.connect(Mac.first(Mac.sockets(vm)), port, answer)
-    drop_block(move answer)
-}
-
-/// Clients wait in the socket's queue until the guest has answered here once.
+/// Clients wait in the sockets' queues until the guest has answered here once. This connection then stays for its news.
 @c_fn("capillary_vm_probe")
 pub fn probe(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
     let answer = Mac.on_connect({ conn, error =>
-        let s = state(me)
         if conn is .Some(c) {
-            if s.stopping { ask_to_stop(me); return }
-            say("ready")
-            s.ready = true
-            s.ports = start_ports(c)
-            s.sources = [
-                watch(Mac.readable(), s.door.to_u64(), 0, me, Mac.accept_cb())
-                watch(Mac.readable(), s.ports.to_u64(), 0, me, Mac.port_cb())
-                watch(Mac.readable(), s.window.to_u64(), 0, me, Mac.window_cb())
-                s.vm
-            ]
-            s.quiet = C.clock(8)
-            save(me, s)
-            // Not from in here: Virtualization crashes if a connection is asked for while it reports another one.
-            Mac.after(0, Mac.main_queue(), me, Mac.listen_cb())
-            tick(me)
-        } else { Mac.after(Mac.time(0, PROBE), Mac.main_queue(), me, Mac.probe_cb()) }
+            let s = state(me)
+            if s.leaving { ask_to_stop(me); return }
+            if !s.known { say("ready") }
+            save(me, State { mood: .Awake, known: true, ..s })
+            start_carrier(me, c)
+        } else { after(me, PROBE, Mac.probe_cb()) }
     })
-    dial(state(me).vm, PORTS, move answer)
+    Mac.connect(Mac.first(Mac.sockets(state(me).vm)), PORT, answer)
+    drop_block(move answer)
 }
 
-/// Starts the process that looks after the published ports, with `c` for its list of them. Returns
-/// where it hands over new connections.
-fn start_ports(c: Obj) -> i32 needs { C, Mac, std.os.Libc } {
+/// Starts the process that carries all connections, with `c` for what the guest tells it.
+fn start_carrier(me: Obj, c: Obj) needs { C, Mac, std.os.Libc } {
+    let s = state(me)
     let list = Mac.descriptor(c)
-    let _ = (try C.write(list, [0u8, 0u8])).ok()
-    let .Ok(pair) = (try std.os.unix_pair()) else { die("cannot create a pair of sockets"); return -1 }
+    let .Ok(pair) = (try std.os.unix_pair()) else { die("cannot create a pair of sockets"); return }
     let (a, b) = move pair
     let (mine, its) = (std.os.into_raw(move a), std.os.into_raw(move b))
-    if (C.fork() ?? -1) == 0 {
-        close_rest(list, its)
-        keep_ports(list, its, "problems")
+    let pid = C.fork() ?? -1
+    if pid < 0 { die("cannot start a process for the connections") }
+    if pid == 0 {
+        // This may use plain C calls only: frameworks do not work after a fork.
+        let keep: Vec<i32> = [list, its, s.wire, s.door, s.window]
+        for fd in 3..256i32 { if !keep.contains(fd) { let _ = C.close(fd) } }
+        if carry(its, list, s.wire, s.door, s.window, s.rest) { let _ = (try C.write(its, [1u8])).ok() }
         C.exit_now(0)
     }
     let _ = C.close(its)
     Mac.close(c)
-    mine
+    save(me, State { owner: mine, end: watch(Mac.process(), pid.to_u64(), 0x8000_0000, me, Mac.end_cb()), ..s }) // DISPATCH_PROC_EXIT
 }
 
 /// Starts the process that keeps the guest's writes in order. Returns a socket that closes when it ends, as its own does when this
@@ -362,7 +363,7 @@ fn start_order(door: i32) -> i32 needs { C, std.os.Libc } {
     let (a, b) = move pair
     let (mine, its) = (std.os.into_raw(move a), std.os.into_raw(move b))
     if (C.fork() ?? -1) == 0 {
-        close_rest(door, its)
+        for fd in 3..256i32 { if fd != door && fd != its { let _ = C.close(fd) } }
         keep_order(door, its, "disk.img")
         C.exit_now(0)
     }
@@ -375,267 +376,88 @@ fn start_order(door: i32) -> i32 needs { C, std.os.Libc } {
 @c_fn("capillary_vm_disorder")
 pub fn disorder(me: Obj) needs { C } { die("the process for the disk's syncs has ended") }
 
-/// Attempts take a varying time to fail, so the limit is a time and not a number of attempts.
+/// The process for the connections has ended. If that is because nobody needs the guest, the VM stops.
+@c_fn("capillary_vm_end")
+pub fn end(me: Obj) needs { C, Mac, objc.BlockSys } {
+    let s = state(me)
+    Mac.cancel(s.end)
+    Mac.release(s.end)
+    if s.leaving { return }
+    let word: [u8; 1] = [0]
+    if (C.read(s.owner, mut word) ?? 0) != 1 { die("the guest has ended: see console.log") }
+    let _ = C.close(s.owner)
+    save(me, State { owner: -1, mood: .Stopping, ..s })
+    // This tells the window. A program that starts later than this one reads it too.
+    write_file("state", "asleep\n")
+    ask_to_stop(me)
+}
+
+/// Attempts to connect take a varying time to fail, so the limit is a time and not a number of attempts.
 @c_fn("capillary_vm_late")
 pub fn late(me: Obj) needs { C, Mac } {
     let s = state(me)
-    if !s.ready && !s.stopping { die("the guest does not answer on vsock port $PORTS: see console.log") }
+    if s.mood == .Starting && !s.leaving && since(s) >= START { die("the guest does not answer on vsock port $PORT: see console.log") }
 }
 
-@c_fn("capillary_vm_accept")
-pub fn accept(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
-    if !come_in(me) { return }
-    let s = state(me)
-    let client = C.accept(s.door, 0, 0) ?? -1
-    if client >= 0 { connect(s.vm, client, 0, true) }
+/// Seconds since the VM was asked to start or to stop. A timer may still be there from the time before.
+fn since(s: State) -> u64 needs { C } { (C.clock(8) - s.since + SECOND / 10) / SECOND }
+
+/// Somebody needs the VM again, and waits in the queue meanwhile.
+@c_fn("capillary_vm_knock")
+pub fn knock(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
+    // The first call may be about a client from before the last sleep.
+    let wait = [pollfd(state(me).door)]
+    if state(me).leaving || (C.poll(mut wait, 0) ?? 0) == 0 { return }
+    Mac.suspend(state(me).knock)
+    start(me)
 }
-
-/// The window looks at the engine often. It does that here, so that the VM can sleep in the meantime.
-@c_fn("capillary_vm_window")
-pub fn window(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
-    let s = state(me)
-    let client = C.accept(s.window, 0, 0) ?? -1
-    if client >= 0 && !s.stopping { connect(s.vm, client, 0, false) }
-}
-
-/// A new connection to a published port.
-@c_fn("capillary_vm_port")
-pub fn port(me: Obj) needs { C, Mac, objc.BlockSys, std.os.Libc } {
-    if !come_in(me) { return }
-    let s = state(me)
-    let .Some(got) = take(s.block, s.ports) else { die("the process for published ports has ended"); return }
-    connect(s.vm, got.0, got.1, true)
-}
-
-/// Whether a client can be passed on now. If the VM sleeps, this wakes it. The client stays in its queue, and is announced once
-/// more when the VM is awake.
-fn come_in(me: Obj) -> bool needs { C, Mac, objc.BlockSys } {
-    let s = state(me)
-    if s.stopping { return false }
-    s.quiet = C.clock(8)
-    save(me, s)
-    happen(me, .Client)
-    state(me).mood == .Awake
-}
-
-/// Gives `client` its own connection to a published port in the guest, or to the engine if `port` is 0,
-/// and a process that copies the bytes. A port for UDP has `UDP` added. While one that `counts` is open, the VM stays awake.
-fn connect(vm: Obj, client: i32, port: u32, counts: bool) needs { C, Mac, objc.BlockSys, std.os.Libc } {
-    let answer = Mac.on_connect({ conn, error =>
-        if conn is .Some(c) {
-            let up = Mac.descriptor(c)
-            // The child may use plain C calls only: frameworks do not work after a fork.
-            if (C.fork() ?? -1) == 0 {
-                close_rest(client, up)
-                // The system lets go of the lock when this process ends, whatever the reason.
-                if counts { let _ = (try C.flock(C.open(z(CONNECTIONS), 0x0100_0200, 384) ?? -1, 1)).ok() } // O_RDONLY | O_CREAT | O_CLOEXEC, LOCK_SH
-                if port != 0 { let _ = (try C.write(up, [(port % UDP / 256).to_u8(), (port % 256).to_u8()])).ok() }
-                relay(client, up)
-                C.exit_now(0)
-            }
-            Mac.close(c)
-        } else { say("the guest refused a connection") }
-        let _ = C.close(client)
-    })
-    dial(vm, if port == 0 { PORT } else if port >= UDP { DATAGRAMS } else { PORTS }, move answer)
-}
-
-/// Whether anybody holds a lock that `connect` made.
-fn connected() -> bool needs { C } {
-    let fd = C.open(z(CONNECTIONS), 0x0100_0200, 384) ?? -1
-    let free = (try C.flock(fd, 6)).is_ok() // LOCK_EX | LOCK_NB
-    let _ = C.close(fd)
-    !free
-}
-
-/// What the wall clock is ahead of the one that stops while the Mac sleeps.
-fn gap() -> u64 needs { C } { C.clock(0) - C.clock(8) }
-
-/// Tells the window. A program that starts later than this one reads it too.
-fn say_mood(mood: Mood) needs { C } { write_file("state", if mood == .Asleep { "asleep\n" } else { "awake\n" }) }
-
-/// Opens the connection for the guest's reports. Without it, the VM keeps its memory and never sleeps.
-@c_fn("capillary_vm_listen")
-pub fn listen_to(me: Obj) needs { C, Mac, objc.BlockSys } {
-    let answer = Mac.on_connect({ conn, error =>
-        let .Some(c) = conn else { say("the guest does not report, so it keeps its memory and does not sleep"); return }
-        let s = state(me)
-        // `c` closes its own descriptor when it goes.
-        s.reports = C.dup(Mac.descriptor(c)) ?? -1
-        if s.reports >= 0 { s.sources[3] = watch(Mac.readable(), s.reports.to_u64(), 0, me, Mac.report_cb()) }
-        save(me, s)
-    })
-    dial(state(me).vm, REPORTS, move answer)
-}
-
-/// Sends the guest one of the records that `guest/memory.blood` explains.
-fn tell(fd: i32, text: str) needs { C } {
-    let line = text.clone()
-    while line.len() < 63 { line.push(" ") }
-    let _ = (try C.write(fd, "$line\n")).ok()
-}
-
-/// A record from the guest.
-@c_fn("capillary_vm_report")
-pub fn report(me: Obj) needs { C, Mac, objc.BlockSys } {
-    let s = state(me)
-    if s.reports < 0 { return }
-    let buf: [u8; 64] = [0; 64]
-    let have: u64 = 0
-    // The guest writes a record at once, so its rest is never far.
-    while have < 64 {
-        let part: [u8; 64] = [0; 64]
-        let n = (C.read(s.reports, mut part[0..64 - have]) ?? 0).to_u64()
-        if n == 0 {
-            if !s.stopping { say("the guest does not report any more, so it keeps its memory and does not sleep") }
-            Mac.cancel(s.sources[3])
-            s.reports = -1
-            save(me, s)
-            set_memory(me, 0)
-            return
-        }
-        for i in 0..n { buf[have + i] = part[i] }
-        have += n
-    }
-    let line = std.text.from_utf8_lossy(buf)
-    if read_report(line) is .Some(r) {
-        if r.running + r.due > 0 || r.changes != s.changes { s.quiet = C.clock(8) }
-        s.running = r.running
-        s.due = r.due
-        s.changes = r.changes
-        save(me, s)
-        set_memory(me, r.back)
-    } else if line.starts_with("rest") { happen(me, .Rested { yes: line.starts_with("rest 1") && !connected() }) } else if line.starts_with("set") { happen(me, .ClockSet) }
-}
-
-/// Has the guest give back so many MB.
-fn set_memory(me: Obj, back: u64) needs { C, Mac } {
-    let s = state(me)
-    let want = target(s.size, back)
-    if want == s.target { return }
-    s.target = want
-    save(me, s)
-    Mac.set_target(Mac.first(Mac.balloons(s.vm)), want * MB)
-}
-
-@c_fn("capillary_vm_tick")
-pub fn tick(me: Obj) needs { C, Mac, objc.BlockSys } {
-    let s = state(me)
-    s.ticking = false
-    if s.stopping || s.mood == .Asleep { save(me, s); return }
-    // While the Mac slept, the guest's clock stood still.
-    let now = gap()
-    if s.reports >= 0 && s.mood == .Awake && (now > s.gap + 100_000_000 || now + 100_000_000 < s.gap) { tell(s.reports, "time ${C.clock(0)}") }
-    s.gap = now
-    let open = connected()
-    if open || s.running + s.due > 0 { s.quiet = C.clock(8) }
-    save(me, s)
-    let last = Report { running: s.running, due: s.due, changes: s.changes, back: 0, used: 0, stall: 0 }
-    happen(me, .Tick { idle: s.reports >= 0 && is_idle(s.sleep, (C.clock(8) - s.quiet) / 1_000_000_000, last, open) })
-    keep_ticking(me)
-}
-
-/// The wall clock, so that the next tick comes right after the Mac wakes up.
-fn keep_ticking(me: Obj) needs { C, Mac } {
-    let s = state(me)
-    if s.ticking || s.stopping || s.mood == .Asleep { return }
-    s.ticking = true
-    save(me, s)
-    Mac.after(Mac.walltime(0, TICK), Mac.main_queue(), me, Mac.tick_cb())
-}
-
-/// If the guest does not say in time that its clock is right, clients wait no longer.
-@c_fn("capillary_vm_greeted")
-pub fn greeted(me: Obj) needs { C, Mac, objc.BlockSys } { happen(me, .ClockSet) }
-
-@c_fn("capillary_vm_paused")
-pub fn paused(me: Obj) needs { C, Mac, objc.BlockSys } { happen(me, .Paused { ok: true }) }
-
-@c_fn("capillary_vm_unpaused")
-pub fn unpaused(me: Obj) needs { C, Mac, objc.BlockSys } { happen(me, .Paused { ok: false }) }
-
-@c_fn("capillary_vm_resumed")
-pub fn resumed(me: Obj) needs { C, Mac, objc.BlockSys } { happen(me, .Resumed) }
-
-/// Puts the VM to sleep or wakes it, as `step` says.
-fn happen(me: Obj, event: Event) needs { C, Mac, objc.BlockSys } {
-    let s = state(me)
-    let old = s.mood
-    let next = step(old, s.stopping, event)
-    if next.mood == .Awake && old != .Awake { s.quiet = C.clock(8); s.gap = gap() }
-    s.mood = next.mood
-    save(me, s)
-    if s.ready {
-        for i in 0..3u64 {
-            let bit = 1u64 << i
-            if shut(next.mood) & bit != 0 && shut(old) & bit == 0 { Mac.suspend(s.sources[i]) }
-            if shut(next.mood) & bit == 0 && shut(old) & bit != 0 { Mac.resume(s.sources[i]) }
-        }
-    }
-    if (next.mood == .Asleep) != (old == .Asleep) { say_mood(next.mood) }
-    if next.ready { tell(s.reports, "rest") }
-    if next.greet {
-        set_memory(me, 0)
-        tell(s.reports, "wake ${C.clock(0)}")
-        if next.mood == .Waking { Mac.after(Mac.time(0, SECOND), Mac.main_queue(), me, Mac.greeted_cb()) }
-    }
-    if next.pause {
-        let done = Mac.on_done({ error =>
-            if error is .Some(e) { say("the VM cannot sleep: ${explain(e)}") }
-            Mac.after(0, Mac.main_queue(), me, if error.is_none() { Mac.paused_cb() } else { Mac.unpaused_cb() })
-        })
-        Mac.pause(s.vm, done)
-        drop_block(move done)
-    }
-    if next.resume {
-        let done = Mac.on_done({ error =>
-            if error is .Some(e) { die("the VM does not wake up: ${explain(e)}") }
-            Mac.after(0, Mac.main_queue(), me, Mac.resumed_cb())
-        })
-        Mac.wake(s.vm, done)
-        drop_block(move done)
-    }
-    if next.off { ask_to_stop(me) }
-    keep_ticking(me)
-}
-
-/// Runs in a forked child: closes every descriptor above 2 except the two named.
-fn close_rest(a: i32, b: i32) needs { C } { for fd in 3..256i32 { if fd != a && fd != b { let _ = C.close(fd) } } }
 
 @c_fn("capillary_vm_signal")
 pub fn on_signal(me: Obj) needs { C, Mac, objc.BlockSys } {
     let s = state(me)
-    if s.stopping { return }
-    save(me, State { stopping: true, ..s })
+    if s.leaving { return }
+    save(me, State { leaving: true, ..s })
     say("stopping")
-    // From now on nobody can connect, and the next start takes the place of this socket.
-    let _ = C.close(s.door)
-    let _ = C.close(s.window)
-    Mac.after(Mac.time(0, 20 * SECOND), Mac.main_queue(), me, Mac.force_cb())
+    if s.mood == .Asleep { C.exit_now(0) }
+    // From now on nobody can connect, and the next start takes the place of the sockets.
+    for fd in [s.door, s.window, s.owner] { let _ = C.close(fd) }
     // A guest that still boots would miss this, so `probe` asks it later.
-    if s.ready { happen(me, .Stop) }
+    if s.mood == .Awake { ask_to_stop(me) } else { after(me, STOP * SECOND, Mac.force_cb()) }
 }
 
 fn ask_to_stop(me: Obj) needs { C, Mac, objc.BlockSys } {
+    save(me, State { since: C.clock(8), ..state(me) })
+    after(me, STOP * SECOND, Mac.force_cb())
     let error: Option<Obj> = .None
-    if !Mac.request_stop(state(me).vm, mut error) { force(me) }
+    if !Mac.request_stop(state(me).vm, mut error) { switch_off(me) }
 }
 
 @c_fn("capillary_vm_force")
 pub fn force(me: Obj) needs { C, Mac, objc.BlockSys } {
+    let s = state(me)
+    if s.leaving || (s.mood == .Stopping && since(s) >= STOP) { switch_off(me) }
+}
+
+fn switch_off(me: Obj) needs { C, Mac, objc.BlockSys } {
     say("the guest did not stop by itself, so it is switched off")
     let done = Mac.on_done({ error =>
         if error is .Some(e) { die("cannot stop the VM: ${explain(e)}") }
-        C.exit_now(0)
+        rest(me)
     })
     Mac.stop(state(me).vm, done)
     drop_block(move done)
 }
 
 @c_fn("capillary_vm_stopped")
-pub fn stopped(me: Obj, cmd: Obj, vm: Obj) needs { C, Mac } {
-    if state(me).stopping { C.exit_now(0) }
-    die("the VM stopped by itself: see console.log")
+pub fn stopped(me: Obj, cmd: Obj, vm: Obj) needs { C, Mac } { rest(me) }
+
+/// The VM has stopped. The next client starts it again.
+fn rest(me: Obj) needs { C, Mac } {
+    let s = state(me)
+    if s.leaving { C.exit_now(0) }
+    if s.mood != .Stopping { die("the VM stopped by itself: see console.log") }
+    save(me, State { mood: .Asleep, ..s })
+    Mac.resume(s.knock)
 }
 
 @c_fn("capillary_vm_failed")

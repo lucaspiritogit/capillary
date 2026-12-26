@@ -13,6 +13,8 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs run /run
 : >/run/on-mac # Tells the engine to refuse folders that are not the Mac's.
 dmesg -n 1
+# This search for bugs in the kernel would wake the idle machine ten times a second.
+{ echo 0 >/sys/module/kfence/parameters/sample_interval; } 2>/dev/null
 
 off() {
     [ "$1" ] && echo "capillary guest: $1"
@@ -26,8 +28,7 @@ opts=discard,commit=1
 echo 100 >/proc/sys/vm/dirty_expire_centisecs
 echo 100 >/proc/sys/vm/dirty_writeback_centisecs
 
-# While the Mac has some of the memory, the kernel would refuse a program that asks for more than the rest at once, although all of
-# it comes back when it is used.
+# Redis and others ask for much more memory than they use, and want to get it.
 echo 1 >/proc/sys/vm/overcommit_memory
 
 # The Mac adds a second disk for ordered syncs, which vm/kernel/20-disk-flush.patch explains.
@@ -40,6 +41,12 @@ if ! mount -t ext4 -o $opts /dev/vda $data 2>/dev/null; then
     cmp -s -n 1048576 /dev/vda /dev/zero || off "the disk is not blank and could not be mounted as ext4. It was not changed."
     mke2fs -q -t ext4 -m 0 /dev/vda && mount -t ext4 -o $opts /dev/vda $data || off "could not format the disk"
 fi
+
+# The Mac's program has another number each time it starts. If it is still the same one, this machine only slept: nothing ran before
+# that, so the engine starts no container again.
+run=$(sed 's/.*capillary.run=\([0-9]*\).*/\1/' /proc/cmdline)
+[ "$run" != "$(cat $data/run 2>/dev/null)" ] || : >/run/capillary.woken
+echo "$run" >$data/run
 
 # The disk may be larger than at the last start.
 guest grow $data || echo "capillary guest: could not use all of the disk"
@@ -59,6 +66,17 @@ ip link set lo up
 for t in iptables ip6tables; do
     $t -A INPUT -i eth0 -m conntrack --ctstate NEW -j DROP || echo "capillary guest: could not close eth0 with $t"
 done
+# The second card only leads to the Mac's own program, which opens connections to the engine at this address, and to published
+# ports as if it were a program in here. No other machine is there to be asked who has an address.
+{ echo 1 >/proc/sys/net/ipv4/conf/eth1/route_localnet && ip addr add 240.0.2.2/24 dev eth1 && ip link set eth1 mtu 65535 arp off up; } ||
+    off "could not set up eth1"
+# Otherwise a packet that comes in another order than it was sent counts as unknown, and the kernel ends its connection.
+echo 1 >/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal
+# It remembers each connection for a while after its end, and only then its port can be used again. There are 64,000 of them for each
+# published port, which can come around in 3 seconds.
+echo 262144 >/proc/sys/net/netfilter/nf_conntrack_max
+for s in time_wait close; do echo 2 >/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_$s; done
+iptables -t nat -A PREROUTING -i eth1 -d 240.0.2.2 -j ACCEPT || off "could not lead eth1 to the engine"
 ip link set eth0 up
 udhcpc -b -S -p /run/udhcpc.pid -i eth0 >/dev/null
 
@@ -66,22 +84,14 @@ udhcpc -b -S -p /run/udhcpc.pid -i eth0 >/dev/null
 # the Mac, so it must not be able to: the container then fails to start.
 mount -o remount,ro / || off "could not protect the root folder"
 
-# The clock is right at boot, but stands still while the Mac or this guest sleeps. The Mac says so when it wakes up. This only
-# helps if that gets lost.
-while sleep 60; do
-    d=$(($(cat /sys/class/rtc/rtc0/since_epoch) - $(date +%s)))
-    [ ${d#-} -gt 2 ] && hwclock -u -s
-done &
-
 open=
 for w in $(cat /proc/cmdline); do case $w in capillary.insecure=*) open="$open --insecure-registry ${w#*=}" ;; esac; done
-# In a group of its own, because `guest` limits it while the Mac has some of the memory.
-mkdir /sys/fs/cgroup/engine
-(echo 0 >/sys/fs/cgroup/engine/cgroup.procs; exec capillary --dashboard off $open) &
+capillary --dashboard off $open &
 engine=$!
 guest &
-trap : TERM INT
-wait -n
+guest=$!
+# This also returns when a process ends that lost its parent and came here.
+while kill -0 $engine && kill -0 $guest; do wait -n; done 2>/dev/null
 kill -0 $engine 2>/dev/null || echo "capillary guest: the engine stopped"
 
 # Containers get five seconds to finish, and the engine starts none again while it can still record how they ended.

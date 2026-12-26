@@ -40,21 +40,43 @@ class H(socketserver.StreamRequestHandler):
         if what == "half": s.wfile.write(b"first"); s.request.shutdown(1); print("half", len(s.rfile.read()), flush=True)
         if what == "quiet": time.sleep(8); s.wfile.write(b"still here")
         if what == "big": s.wfile.write(bytes(50000000))
+        if what == "part": s.wfile.write(bytes(10000000))
         if what == "hold": s.rfile.read(); print("client left", flush=True)
+        if what == "same":
+            while (b := s.request.recv(1 << 20)): s.request.sendall(b)
 class S(socketserver.ThreadingTCPServer): allow_reuse_address = True; request_queue_size = 128; daemon_threads = True
 S(("", 80), H).serve_forever()
 P
 # Sends a line and then maybe more, and prints how much came back before the server closed the connection.
 cat >"$d/client.py" <<'P'
-import socket, sys
+import socket, sys, time
 mode, port = sys.argv[1], int(sys.argv[2])
 c = socket.create_connection(("127.0.0.1", port)); c.settimeout(20)
 def rest():
-    out = b""
-    while (b := c.recv(65536)): out += b
-    return out
-c.sendall(mode.encode() + b"\n")
+    out = bytearray()
+    while (b := c.recv(1 << 20)): out += b
+    return bytes(out)
+c.sendall({"stuck": b"big\n"}.get(mode, mode.encode() + b"\n"))
 if mode == "count": c.sendall(bytes(3000000)); c.shutdown(1)
+if mode == "stuck": time.sleep(20); sys.exit()
+if mode == "same": # A lot both ways at the same time
+    import os, threading
+    b = os.urandom(10000000)
+    def give():
+        for _ in range(20): c.sendall(b)
+        c.shutdown(1)
+    threading.Thread(target=give).start(); print(rest() == b * 20); sys.exit()
+if mode == "crowd": # 100 that read nothing, and 100 that take breaks. Prints how many of those got everything.
+    import threading
+    cs = [socket.create_connection(("127.0.0.1", port)) for _ in range(200)]; got = [0] * 100
+    def slow(i):
+        cs[i].settimeout(20)
+        while (b := cs[i].recv(1 << 20)): got[i] += len(b); time.sleep(0.05)
+    for s in cs: s.sendall(b"part\n")
+    ts = [threading.Thread(target=slow, args=(i,)) for i in range(100)]
+    for x in ts: x.start()
+    for x in ts: x.join()
+    print(got.count(10000000)); sys.exit()
 if mode == "hold": sys.exit()
 out = rest()
 if mode == "half": c.sendall(bytes(3000000))
@@ -81,7 +103,7 @@ check "no signal is ignored" "0000000000000000" "$(run "$IMG" awk '/^SigIgn/ {pr
 check "exit code"           "7"          "$(run "$IMG" sh -c 'exit 7'; echo $?)" &
 check "stdin"               "piped"      "$(echo piped | run -i "$IMG" cat)" &
 check "large stdin"         "30000000"   "$(head -c 30000000 /dev/zero | run -i "$IMG" wc -c)" &
-check "large stdout"        "30000000"   "$(run "$IMG" head -c 30000000 /dev/zero | wc -c | xargs)" &
+check "large stdout, 8 times" "240000000" "$(for _ in 1 2 3 4 5 6 7 8; do run "$IMG" head -c 30000000 /dev/zero & done | wc -c | xargs)" &
 check "quiet for 7 seconds" "late"       "$(run "$IMG" sh -c 'sleep 7; echo late')" &
 check "bind mount"          "from-host"  "$(echo from-host >"$d/f"; run -v "$d:/m" "$IMG" cat /m/f)" &
 check "exec stdin"          "zz"         "$(echo zz | t exec -i web cat)" &
@@ -95,6 +117,16 @@ check "client leaves"       "client left" "$(client hold $PORT; sleep 1; t logs 
 check "200 without keep-alive" "200"     "$(limit 60 ab -q -n 200 -c 20 "http://127.0.0.1:$PORT/" 2>/dev/null | awk '/^Complete requests/ {print $3}')" &
 wait
 check "20 at once"          "210"        "$(for i in $(seq 20); do run "$IMG" echo $i & done | awk '{s+=$1} END {print s}')"
+check "200 MB there and back"  "True"    "$(client same $PORT)"
+client stuck $PORT & stuck=$!
+check "5000 while one client does not read" "5000 page" "$(limit 25 ab -q -r -n 5000 -c 50 "http://127.0.0.1:$PORT/" 2>/dev/null | awk '/^Complete requests/ {n = $3} /^Failed requests/ {n -= $3} END {print n}') $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
+wait $stuck
+client crowd $PORT >"$d/crowd" 2>/dev/null & crowd=$!; sleep 1
+check "docker and a page next to 200 slow clients" "1 page" "$(t ps -q | wc -l | xargs) $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
+wait $crowd; check "those that read get everything" "100" "$(cat "$d/crowd")"
+# More connections than there are port numbers, so each number is used again soon.
+check "80000 connections" "80000 0" "$(limit 60 ab -q -r -n 80000 -c 50 "http://127.0.0.1:$PORT/" 2>/dev/null | awk '/^(Complete|Failed) requests/ {print $3}' | xargs)"
+run --privileged "$IMG" python3 -c 'import time; time.clock_settime(0, time.time() - 10)' # The Mac sets this right within a minute. See below.
 ip=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
 [ -z "$ip" ] || check "not on the network" "" "$(for p in $PORT $LOW; do curl -s -m 2 "http://$ip:$p/"; done)"
 
@@ -148,6 +180,8 @@ check "internal network"    "one no"     "$(run --network inside "$IMG" sh -c 'g
 until_ok curl -sf -m 5 "http://127.0.0.1:$((PORT + 2))/"; check "port on a network" 0 $?
 t rm -f one >/dev/null; check "network prune" "apart inside" "$(t network prune -f | sed 1d | sort | xargs)"
 
+check "the address of the Mac's own card is refused" "1" "$(t network create --subnet 240.0.0.0/8 no 2>&1 | grep -c 'Capillary itself needs')"
+
 # Compose, with the plugin that is on this Mac
 if plugin=$(command -v docker-compose); then
   mkdir "$DOCKER_CONFIG/cli-plugins"; ln -s "$plugin" "$DOCKER_CONFIG/cli-plugins/docker-compose"
@@ -171,6 +205,8 @@ check "taken port is reported" "2" "$(cat "$d/log" "$HOME/.capillary/vm/problems
 kill $other
 t rm -f taken >/dev/null; sleep 0.5; check "report is taken back" "" "$(cat "$HOME/.capillary/vm/problems")"
 
+same_time() { local off=$(($(t exec web date +%s) - $(date +%s))); [ ${off#-} -le 2 ]; }
+tries=700 until_ok same_time; check "a wrong clock is set right" 0 $?
 t stop -t 1 web >/dev/null; until_ok closed $PORT; check "port closes" "0" "$(listens $LOW; echo $((1 - $?)))"
 t start web >/dev/null; until_ok listens $PORT; check "port opens again" 0 $?
 t run -d --name tidy "$IMG" sh -c 'trap "echo bye; exit 3" TERM; while :; do sleep 0.1; done' >/dev/null
@@ -210,33 +246,35 @@ check "container is kept if it was made just before" "sudden late" "$(t ps -a -f
 check "volume is whole after a crash" "whole" "$(run -v kept:/v "$IMG" cat /v/f)"
 check "image is whole after a crash" "42" "$(run "$IMG" python3 -c 'import json, ssl, sqlite3; print(42)')"
 
-# Memory goes back to macOS, and the VM sleeps when nobody uses it
+# The VM stops when nobody uses it, which gives its memory back to macOS, and starts again for the next command
 vm=$HOME/.capillary/vm; is() { [ "$(cat "$vm/state")" == "$1" ]; }
-vms() { pgrep -f com.apple.Virtualization.VirtualMachine | sort; }
-used() { echo $(($(ps -o rss= -p "$mine") / 1024)); } # The memory of this VM's process, in MB
-ping() { curl -s -m 5 -w ' %{time_total}' --unix-socket "$HOME/.capillary/$1.sock" http://x/_ping; }
+machine() { for p in $(/usr/sbin/lsof -t "$vm/disk.img" 2>/dev/null); do ps -o comm= -p $p; done | grep -c VirtualMachine; }
+gone() { [ "$(machine)" == 0 ]; }
+ping() { curl -s -m 20 -w ' %{time_total}' --unix-socket "$HOME/.capillary/$1.sock" http://x/_ping; }
 near() { [ $(($1 - $(date +%s))) -ge -2 ] && [ $(($1 - $(date +%s))) -le 2 ] && echo right || echo "wrong: $1"; }
-t rm -f again fresh sudden >/dev/null; stop; vms >"$d/others"
+t rm -f again fresh sudden >/dev/null; stop
 start --memory 2g --cpus 2 --disk 70g --sleep 6; check "starts with sizes" 0 $?
-mine=$(vms | comm -13 "$d/others" - | head -1)
 check "sizes" "2 70" "$(run "$IMG" nproc) $(($(/usr/bin/stat -f %z "$vm/disk.img") >> 30))"
-eat() { limit 90 docker --context capillary run --rm "$IMG" python3 -c "b = b'x' * ($1 << 20); import time; time.sleep($2); print('fits')"; }
-eat 700 6 >"$d/eaten" & e=$!; high=0
-while kill -0 $e 2>/dev/null; do now=$(used); [ "$now" -le $high ] || high=$now; sleep 0.5; done
-check "a program with 700 MB" fits "$(cat "$d/eaten")"
+check "a program with 1300 MB" fits "$(limit 90 docker --context capillary run --rm "$IMG" python3 -c "b = b'x' * (1300 << 20); print('fits')")"
+t run -d --name ended --restart always "$IMG" sleep 1000 >/dev/null; t stop -t 0 ended >/dev/null; run -v kept:/v "$IMG" sh -c "echo rested >/v/f"
 tries=300; until_ok is asleep; check "sleeps when nothing happens" 0 $?
-low=$(used); check "memory does not grow when nothing runs: $high MB, then $low MB" yes "$([ $((low - high)) -le 100 ] && echo yes)"
+until_ok gone; check "its memory is free" "0" "$(machine)"
 check "the window does not wake it" "asleep" "$(curl -s -m 2 --unix-socket "$HOME/.capillary/window.sock" http://x/_ping; cat "$vm/state")"
-sleep 5; o=$(ping capillary); check "wakes within 0.5 s:${o#OK}" "OK yes" "${o% *} $(awk -v t="${o#* }" 'BEGIN { print (t < 0.5) ? "yes" : "no" }')"
+sleep 2; o=$(ping capillary); check "wakes within 2 s:${o#OK}" "OK yes" "${o% *} $(awk -v t="${o#* }" 'BEGIN { print (t < 2) ? "yes" : "no" }')"
+check "nothing is lost, and what was stopped stays so" "ended Exited (137) rested" "$(t ps -a -f name=ended --format '{{.Names}} {{.Status}}' | cut -d ' ' -f 1-3) $(run -v kept:/v "$IMG" cat /v/f)"
+t rm ended >/dev/null
 check "clock after waking" right "$(near "$(run "$IMG" date +%s)")"
 check "the window gets an answer again" OK "$(o=$(ping window); echo "${o% *}")"
 until_ok is asleep; check "sleeps again" 0 $?
-check "a large program right after waking" fits "$(eat 1300 0)"
+# The next one comes while the VM still stops.
+check "a command while it falls asleep" "hi" "$(run "$IMG" echo hi)"
 until_ok is asleep; t run -d --name web -p $PORT:80 "$IMG" python3 -c "$(cat "$d/server.py")" >/dev/null
 until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"; check "published port after waking" page "$(curl -s -m 5 "http://127.0.0.1:$PORT/")"
 check "a sync after waking" saved "$(save)"
 sleep 20; check "awake while a container runs" "awake page" "$(cat "$vm/state") $(curl -s -m 5 "http://127.0.0.1:$PORT/")"
-t rm -f web >/dev/null; docker --context capillary events >/dev/null 2>&1 & follower=$!; disown
+t rm -f web >/dev/null; t run -d --name later --restart always "$IMG" sh -c 'sleep 1; exit 1' >/dev/null
+sleep 20; check "awake while a container waits for its restart" "awake" "$(cat "$vm/state")"
+t rm -f later >/dev/null; docker --context capillary events >/dev/null 2>&1 & follower=$!; disown
 sleep 20; check "awake while somebody follows events" awake "$(cat "$vm/state")"; kill $follower
 until_ok is asleep; check "sleeps after that" 0 $?
 stop; check "stops from its sleep" " 0" "$pid $(tail -3 "$d/log" | grep -c 'did not stop by itself')"

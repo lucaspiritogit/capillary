@@ -56,13 +56,11 @@ With the context, `docker build` uses BuildKit if you have the buildx plugin. `D
 - **Published ports** open on `127.0.0.1`, also those below 1024 and those for UDP. Unlike in Docker, other computers cannot reach them with `-p 8080:80`. To let them, name the address: `-p 0.0.0.0:8080:80`. IPv6 addresses are refused. If another program has the port, the container runs without it, and the window and the terminal say so.
 - **Folders** below `/Users` can be mounted with `-v`. Any other folder of the Mac, such as `/tmp`, is refused.
 - **Your data** is in `~/.capillary/vm`. The disk takes up only what is in use, up to 64 GB. Containers stop when Capillary stops, and stay until you remove them. Those with a restart policy start again with Capillary. If Capillary is killed or the Mac loses power, the last four seconds or so of changes can be lost. What a program has written with `fsync`, or left in a volume when it ended, stays. Only a loss of power can also take the last moments of that: see `--sync` [below](#memory-processors-and-sleep-on-a-mac). A container that `docker create` or `run` has reported is still there, unless it has `--rm`.
-- **Memory and sleep:** the virtual machine keeps the memory it has used until you quit, and sleeps when there is nothing to do. See [Memory, processors and sleep on a Mac](#memory-processors-and-sleep-on-a-mac).
+- **Memory and sleep:** the virtual machine stops when there is nothing to do, which frees all of its memory. The next command starts it again in about half a second. See [Memory, processors and sleep on a Mac](#memory-processors-and-sleep-on-a-mac).
 
 The app is not notarized. If macOS blocks a copy that came from another Mac, see [Mac app](#mac-app-older-version). An older version of the app, in Swift, is described there too. Both can be installed: they share no data, but both are called Capillary, so don't put them in the same folder.
 
 ### Memory, processors and sleep on a Mac
-
-> **Not tried on a Mac yet.** All of this was tested on Linux: the virtual machine in an emulator, and the Mac's program with a stand-in for macOS. See [To try on a Mac](#to-try-on-a-mac).
 
 | Option | What it sets | Without it |
 | --- | --- | --- |
@@ -74,17 +72,18 @@ The app is not notarized. If macOS blocks a copy that came from another Mac, see
 
 Give them to `capillary`, or write them into `~/.capillary/options`, which the app reads too. A line there that begins with `#` is a note. Options after `capillary` come after those in the file, so they win. A change counts from the next start.
 
-- **Memory does not go back** while Capillary runs. The virtual machine takes memory when containers need it, uses it again for the next ones, and keeps the most it has used until you quit. Giving it back is written but turned off (`BALLOON` in `vm/guest/memory.blood`), because macOS 26.5 keeps such memory and the virtual machine only grows. `--memory` limits it. Beyond that, Linux ends programs as on any computer.
-- **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Then it uses no processor time, but keeps its memory. The next `docker` command wakes it up, which takes a fraction of a second. The open window does not keep it awake, and says when it is asleep.
+- **It sleeps** after a minute in which no container ran, nothing was connected, and no restart or health check was due. Sleeping means that the virtual machine is off: it uses no processor time and no memory. The next `docker` command waits about half a second while it starts. Images, volumes and stopped containers are as before. The open window does not keep it awake, and says when it is asleep.
 - **What keeps it awake:** a running container, and any open connection to the engine, such as a build, a pull or `docker events`. Some editors and tools hold one all the time. `cat ~/.capillary/vm/state` says `awake` or `asleep`.
+- **While it is awake, memory does not go back.** The virtual machine takes memory when containers need it, uses it again for the next ones, and keeps the most it has used until it sleeps. macOS has no way to take it back earlier. `--memory` limits it. Beyond that, Linux ends programs as on any computer.
 - **Syncs are ordered.** After an `fsync`, macOS has passed the data to the drive, and the drive stores it before anything that is written later (`F_BARRIERFSYNC`). Only if the Mac loses power can the last moments be missing, also what a program has synced. Nothing older is missing then, so databases and the file system recover as after any crash. With `--sync full`, an `fsync` waits until the drive has stored the data for good, which takes about ten times as long.
 - **After the Mac itself slept,** the clock in the virtual machine is set again within a few seconds.
+- **When macOS runs out of memory for sockets,** nothing gets into the virtual machine or out of it for up to half a minute, not even `docker` commands. Clients of published ports cannot cause this, however slowly they read. Other programs on the Mac can, if they leave more than about 80 MB unread in connections among themselves.
 
 #### The kernel of the virtual machine
 
-The virtual machine has a kernel of its own: Linux 7.3.10 with one small patch and only what containers and Apple's virtual devices need. It is 23 MB, starts without modules, and is part of the [releases](https://github.com/lucaspiritogit/capillary/releases) of this repository. `vm/guest/build.sh` downloads it and compares it with the hash in `vm/kernel/release.sha256`.
+The virtual machine has a kernel of its own: Linux 7.3.10 with two small patches and only what containers and Apple's virtual devices need. It is 23 MB, starts without modules, and is part of the [releases](https://github.com/lucaspiritogit/capillary/releases) of this repository. `vm/guest/build.sh` downloads it and compares it with the hash in `vm/kernel/release.sha256`.
 
-- **What the patch does:** a processor without work goes to sleep, and waking up a virtual one takes a detour through macOS. That is longer than a database needs for a small answer. So it first waits up to 50 microseconds for more work, but only while its last pauses were about that short. An idle container does not cause this. A database under load does, and then takes more of the Mac's processors but answers more requests: on an M2 Pro, Postgres went from 53,000 to 154,000 reads per second with four clients, and from about 165,000 to 230,000 with sixteen. `vm/kernel/idle-spin.patch` explains why this is safe.
+- **What the patches do:** one is for `fsync`, as described above. The other is for processors: one without work goes to sleep, and waking up a virtual one takes a detour through macOS. That is longer than a database needs for a small answer. So it first waits up to 50 microseconds for more work, but only while its last pauses were about that short. An idle container does not cause this. A database under load does, and then takes more of the Mac's processors but answers more requests: on an M2 Pro, Postgres went from 53,000 to 154,000 reads per second with four clients, and from about 165,000 to 230,000 with sixteen. `vm/kernel/idle-spin.patch` explains why this is safe.
 - **Build it yourself:** `vm/kernel/build.sh` on ARM64 Linux, which takes a few minutes. It checks the source from kernel.org, applies all patches in that folder, and refuses lines of `config` that have no effect. Copy `vm/kernel/out/kernel-*.gz` to `vm/guest/out/apk`, and its `.sha256` over `vm/kernel/release.sha256`. The same versions of the compiler and the other tools give the same file.
 - **What is not in it:** modules, processors of 32 bits, KVM, and file systems other than ext4, overlay, tmpfs, FUSE and virtiofs. AppArmor is built in but not active, because the guest has nothing that loads its rules.
 
@@ -475,11 +474,11 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `store.blood` | The files on disk |
 | `sys.blood` | System calls |
 | `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
-| `vm/decide.blood` | Its options, and when it sleeps and wakes up |
+| `vm/decide.blood` | Its options |
 | `vm/order.blood` | The guest's syncs, in order. `vm/kernel/20-disk-flush.patch` is the guest's side of it |
+| `vm/wire.blood` | Carries connections to the engine and to published ports into the virtual machine, over a network card of its own |
 | `vm/guest` | The Linux system in that virtual machine |
-| `vm/guest/memory.blood` | How much memory goes back to macOS |
-| `vm/kernel` | Its kernel: a patch, the configuration, and `build.sh`, which makes it on ARM64 Linux |
+| `vm/kernel` | Its kernel: two patches, the configuration, and `build.sh`, which makes it on ARM64 Linux |
 | `vm/package.sh` | Builds the Mac app and its DMG |
 | `mac/` | The window on macOS, a separate Blood package |
 | `macos/guest` | The small Linux virtual machine for the older Mac app |
@@ -557,7 +556,7 @@ sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which st
 ./tests/mac.sh           # macOS, after vm/package.sh app. Starts its own virtual machine
 sudo ./tests/images.sh   # Linux, with the daemon running. 66 popular images, about 12 GB of downloads. Goes on after a stop
 sudo ./tests/projects.sh # Linux, with the daemon running. 18 real Compose projects, about 5 GB. Goes on after a stop
-sudo ./tests/guest.sh    # Linux, after vm/guest/build.sh. The Mac's virtual machine in QEMU: its memory, sleep, clock and disk
+sudo ./tests/guest.sh    # Linux, after vm/guest/build.sh. The Mac's virtual machine in QEMU: its connections, clock and disk
 sudo ./tests/fakemac.sh  # Linux, after vm/guest/build.sh. The Mac's program, with a stand-in for macOS
 ```
 
@@ -577,7 +576,7 @@ sudo ./tests/fakemac.sh  # Linux, after vm/guest/build.sh. The Mac's program, wi
 
 `e2e.sh` runs four of its parts at a time and takes about a minute. `sudo ./tests/e2e.sh life build` runs only the parts you name, and `JOBS=1` runs one after another. Checks that look at the whole engine are in the part `last`, which runs alone at the end.
 
-`guest.sh` and `fakemac.sh` need `qemu-system-aarch64` and vhost-vsock, and take about a minute and a half each. On Linux, `vm/guest/build.sh` fails at its last step, which needs macOS, but what these tests use is there by then. `fakemac.sh` ports the program in `vm/` to Linux, and `fakemac/fake.c` answers in the place of Apple's Virtualization framework. It stops with an error if the program asks for something that macOS would refuse, such as pausing twice. It cannot show whether macOS really does what it is asked. `blood test` in `vm`, `vm/guest` and `mac` checks the decisions: when to sleep and wake up, and how much memory goes back.
+`guest.sh` and `fakemac.sh` need `qemu-system-aarch64` and vhost-vsock, and take about a minute and a half each. On Linux, `vm/guest/build.sh` fails at its last step, which needs macOS, but what these tests use is there by then. `fakemac.sh` ports the program in `vm/` to Linux, and `fakemac/fake.c` answers in the place of Apple's Virtualization framework. It stops with an error if the program asks for something that macOS would refuse, such as starting twice. It cannot show whether macOS really does what it is asked. `blood test` in `vm` and `mac` checks what needs neither: the options, the numbers in packets for the guest, and how the window reads answers.
 
 ### To try on a Mac
 
@@ -591,7 +590,7 @@ Nobody has run these parts on a Mac yet. The Linux guest was booted in QEMU, wit
 6. **A build:** `cap-docker build --platform linux/amd64 .` works with a `RUN` step.
 7. **BuildKit:** `DOCKER_BUILDKIT=1 cap-docker build -t t .` works, and `cap-docker run --rm t` runs the image. This has never run in the Mac's virtual machine.
 8. **An image of an existing Docker:** `docker save IMAGE | cap-docker load`, then run it.
-9. **Memory and sleep:** `tests/mac.sh` checks that the memory of a container goes back, that the virtual machine sleeps, that it wakes up within half a second with the right clock and working ports, and that wrong sizes are refused. It prints the numbers.
+9. **Memory and sleep:** `tests/mac.sh` checks that the virtual machine stops when nothing needs it, that it starts again for the next command with the right clock, working ports and everything that was there, and that wrong sizes are refused. It prints the numbers.
 10. **The Mac's own sleep:** `NAP=1 tests/mac.sh` also sends the Mac to sleep once. Wake it up after a minute or more. The clock and a published port must then be right.
 11. **The window** says that the engine is asleep about a minute after the last container stopped. Running a container from there wakes it up. A Compose project has a line of its own, with **Stop all** and **Start all**.
 12. **The engine's socket in a container:** `cap-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock docker:cli ps` lists that container.

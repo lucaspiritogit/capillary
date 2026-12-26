@@ -34,10 +34,10 @@ part_sleep() {
   # The window looks all the time, and that changes nothing.
   (while [ -e pid ]; do look window.sock 60 >/dev/null; sleep 1; done) & eyes=$!
   since=$(date +%s%N); until_ok 20 is asleep; check "sleeps when nothing happens, though the window looks" 0 $? "after $(ms) ms"
+  off() { ! pgrep -f "qemu-system-aarch64.*$HOME/"; }; until_ok 10 off; check "the virtual machine is off" 0 $?
   check "the window's requests wait" "" "$(look window.sock 1)"; check "and wake nobody" asleep "$(cat "$vm/state")"
   echo 7200 >slept # The Mac sleeps too, for two hours.
-  since=$(date +%s%N); docker version >/dev/null; r=$?; t=$(ms); check "wakes for a client" "0 awake" "$r $(cat "$vm/state")" "$t ms, of which the stand-in waits 100"
-  check "within half a second" yes "$([ $((t - 100)) -lt 500 ] && echo yes || echo "$t ms")"
+  since=$(date +%s%N); docker version >/dev/null; r=$?; t=$(ms); check "wakes for a client" "0 awake" "$r $(cat "$vm/state")" "$t ms, mostly QEMU without a real processor"
   now=$(docker run --rm "$IMG" date +%s); check "the clock is right" yes "$([ $((now - $(date +%s) - 7200)) -ge -2 ] && [ $((now - $(date +%s) - 7200)) -le 2 ] && echo yes || echo "$now")"
   check "the window sees the engine again" "[]" "$(look window.sock 5)"
   until_ok 20 is asleep; check "sleeps again" 0 $?
@@ -56,17 +56,6 @@ part_awake() {
   until_ok 20 is asleep; check "sleeps once it is closed" 0 $?; stop
 }
 
-part_memory() {
-  home memory $((201 + $$ % 1000 * 10)); start --sleep off
-  qemu=$(pgrep -f "qemu-system-aarch64.*$HOME/"); resident() { echo $(($(awk '/VmRSS/ {print $2}' "/proc/$qemu/status") / 1024)); }
-  docker pull -q "$IMG" >/dev/null; docker run --rm --shm-size 1g "$IMG" dd if=/dev/zero of=/dev/shm/x bs=1M count=500 2>/dev/null; high=$(resident)
-  given() { [ "$(resident)" -lt $((high - 350)) ]; }
-  until_ok 50 given; check "memory comes back" 0 $? "$high MB, then $(resident) MB"
-  check "a large program right after that" ok "$(docker run --rm --shm-size 1g "$IMG" sh -c 'dd if=/dev/zero of=/dev/shm/x bs=1M count=600 2>/dev/null && echo ok')"
-  check "never sleeps with --sleep off" awake "$(cat "$vm/state")"
-  stop; check "stops" "0 0" "$? $(grep -c 'did not stop by itself' log)"
-}
-
 part_rest() {
   home rest $((202 + $$ % 1000 * 10)); mkdir -p .capillary
   refuse() { timeout 5 "$BIN" --dashboard off "$@" 2>&1 | head -1; }
@@ -74,18 +63,16 @@ part_rest() {
   check "refuses what it does not know" "1" "$(refuse --memroy 2g | grep -c 'usage: capillary')"
   echo "--cpus 99" >.capillary/options; check "reads the file with options" "1" "$(refuse | grep -c -- '--cpus must be between')"
   printf '# mine\n--sleep 5\n--disk 9g\n' >.capillary/options
-  export FAKE_INSOMNIA=1; start; check "the file and the disk's size" "0 9663676416" "$? $(stat -c %s "$vm/disk.img")"
+  start; check "the file and the disk's size" "0 9663676416" "$? $(stat -c %s "$vm/disk.img")"
   check "a second one" "capillary: already running. Open its window with: capillary-dashboard" "$(refuse)"
-  until_ok 30 grep -q 'cannot sleep: not today' log; check "goes on if macOS does not let it sleep" "0 awake" "$? $(cat "$vm/state")"
-  docker version >/dev/null; check "and still answers" 0 $?
   stop; check "a smaller disk is refused" "1" "$(refuse --disk 8g | grep -c 'has 9g already')"
   # The app's window starts it like this, and it ends together with the window.
-  unset FAKE_INSOMNIA; echo "--sleep 5" >.capillary/options
+  echo "--sleep 5" >.capillary/options
   sh -c '"$1" --app & echo $! >pid; until [ -e closed ]; do sleep 0.2; done' sh "$BIN" & w=$!; until_ok 20 test -s pid; pid=$(cat pid); until_ok 30 is asleep; check "the app's engine sleeps" 0 $?
   touch closed; wait $w; until_ok 20 gone; check "and ends with its window" "0 capillary: ready capillary: stopping" "$? $(xargs <"$vm/capillary.log")"
 }
 
-parts=${*:-sleep awake memory rest}
+parts=${*:-sleep awake rest}
 for part in $parts; do mkdir -p "$d/$part"; ("part_$part"; echo "done") >"$d/$part/out" 2>&1 & done; wait
 for part in $parts; do echo "== $part"; cat "$d/$part/out"; grep -h "^FAKE" "$d/$part/log" | sed 's/^/FAIL  /' | tee -a "$d/$part/out"
   grep -q "^done" "$d/$part/out" || echo "FAIL  the part $part did not finish" | tee -a "$d/$part/out"

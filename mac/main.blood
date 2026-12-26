@@ -12,6 +12,8 @@ enum Job {
     Volumes
     Networks
     Stats { id: str }
+    /// A line for every change in the engine, for as long as the window is open.
+    Events
     /// Anything that only needs to succeed. `on` is the container or image it changes.
     Act { on: str }
     Logs
@@ -34,7 +36,8 @@ struct Call {
 
 enum Msg {
     Tick
-    Focus
+    /// The window came to the front or left it, or has another size.
+    Focus { front: bool }
     /// Socket `fd` has data, or was closed.
     Ready { fd: i32 }
     Act { method: str, path: str, on: str }
@@ -68,11 +71,14 @@ struct App {
     /// Published ports that could not be opened.
     problems: str = ""
     dark: bool = true
+    front: bool = true
     containers: Vec<Container> = []
     images: Vec<Image> = []
     volumes: Vec<Volume> = []
     networks: Vec<Network> = []
-    /// Whether the engine's VM is paused because nothing uses it. Then the lists show how it was before.
+    /// Whether something changed since the images, volumes and networks were asked for.
+    stale: bool = true
+    /// Whether the engine's VM is off because nothing uses it. Then the lists show how it was before.
     asleep: bool = false
     calls: Vec<Call> = []
     /// Sockets to close once the window's loop has stopped watching them.
@@ -119,11 +125,11 @@ fn App.pulling(s: App) -> bool {
 fn App.sock(s: App) -> str { "${s.root}/capillary.sock" }
 
 /// Whether a request only looks, and nobody asked for it.
-fn looks(job: Job) -> bool { job is .Containers | .Images | .Volumes | .Networks | .Stats { .. } }
+fn looks(job: Job) -> bool { job is .Containers | .Images | .Volumes | .Networks | .Stats { .. } | .Events }
 
-/// On a Mac, the engine's VM sleeps when nobody uses it, and any request to its socket wakes it. So the window looks at the engine
-/// through a second one, whose requests wait until the VM is awake for another reason. Linux does not have it. The first look
-/// goes to the engine itself, as there is nothing to show before it.
+/// On a Mac, the engine's VM stops when nobody uses it, and any request to its socket starts it again. So the window looks at the
+/// engine through a second one, whose requests do not count. Linux does not have it. The first look goes to the engine itself, as
+/// there is nothing to show before it.
 fn connect(s: App, method: str, path: str, body: str, job: Job) -> i32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     if s.loaded && looks(job) {
         let quiet: Option<i32> = try ask("${s.root}/window.sock", method, path, body)
@@ -169,19 +175,26 @@ fn start_engine(mut s: App) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
 /// Shows an error where it belongs: in the form, or at the top of the window.
 fn failed(mut s: App, job: Job, text: str) {
     match job {
-        .Containers | .Images | .Volumes | .Networks => s.trouble = text.clone()
+        .Containers | .Images | .Volumes | .Networks => { s.trouble = text.clone(); s.stale = true }
         .Create { .. } | .Start | .Pull { run: true } => s.form_note = text.clone()
-        .Stats { .. } => {}
+        .Stats { .. } | .Events => {}
         _ => s.note = text.clone()
     }
 }
 
 fn refresh(mut s: App) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     s.asleep = (std.sys.Fs.read_text("${s.root}/vm/state") ?? "").trim() == "asleep"
-    for c in s.calls { if looks(c.job) { return } }
+    if s.asleep && s.loaded { return }
+    for c in s.calls { if looks(c.job) && !(c.job is .Events) { return } }
     send(mut s, "GET", "/containers/json?all=1", "", .Containers)
     s.problems = std.sys.Fs.read_text("${s.root}/vm/problems") ?? ""
     if s.trouble != "" { return }
+    if s.loaded && !s.calls.any({ c => c.job is .Events }) {
+        send(mut s, "GET", "/events", "", .Events)
+        s.stale = true
+    }
+    if !s.stale { return }
+    s.stale = false
     send(mut s, "GET", "/images/json", "", .Images)
     send(mut s, "GET", "/volumes", "", .Volumes)
     send(mut s, "GET", "/networks", "", .Networks)
@@ -218,6 +231,7 @@ fn ready(mut s: App, fd: i32) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
         if c.length is .Some(n) && c.buf.len() >= n { open = false }
     }
     let error = ""
+    if c.job is .Events && c.buf.len() > 0 { s.stale = true; c.buf.clear() }
     if c.status == 200 && c.job is .Logs { log_more(mut s, mut c.buf) }
     if c.status == 200 && c.job is .Pull { run } {
         let lines: Vec<str> = []
@@ -233,6 +247,8 @@ fn ready(mut s: App, fd: i32) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     s.done.push(fd)
     let body = std.text.from_utf8_lossy(c.buf.view_of())
     if error != "" { failed(mut s, c.job, error) }
+    // The VM may stop at any time while nobody but this window needs it. If the engine is gone, the next look says so.
+    else if c.status == 0 && s.loaded && looks(c.job) {}
     else if c.status == 0 { failed(mut s, c.job, "The engine closed the connection without an answer") }
     else if c.status == 404 && c.job is .Create { pulled: false } {
         let path = pull_path(s.form[0].trim())
@@ -303,7 +319,7 @@ fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net, 
             s.form_open = false
             refresh(mut s)
         }
-        .Logs => {}
+        .Logs | .Events => {}
     }
 }
 
@@ -324,7 +340,11 @@ fn hide_logs(mut s: App) {
 fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
     match move msg {
         .Tick => refresh(mut s)
-        .Focus => s.dark = system_is_dark()
+        .Focus { front } => {
+            s.dark = system_is_dark()
+            if front && !s.front { refresh(mut s) }
+            s.front = front
+        }
         .Ready { fd } => ready(mut s, fd)
         .Act { method, path, on } => {
             s.armed = ""
@@ -402,8 +422,8 @@ pub fn main() -> u8 {
                     theme: theme(s), capacity: 4096
                 })
                 sh.on_close(.Close)
-                sh.on_change { _ => .Focus }
-                sh.every("refresh", std.time.seconds(2), .Tick)
+                sh.on_change { w => .Focus { front: w.focused } }
+                sh.every("refresh", std.time.seconds(if s.front { 2 } else { 10 }), .Tick)
                 for c in s.calls { sh.fd(c.fd, .Ready { fd: c.fd }) }
             },
             { _w, s, mut v => draw(s, mut v) },

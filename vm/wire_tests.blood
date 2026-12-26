@@ -1,0 +1,24 @@
+/// Checks the numbers in the packets for the guest. Nothing here needs a Mac.
+namespace vm
+
+test "checksums, also of an odd length" {
+    // A header whose checksum is known.
+    let head = std.bytes.Bytes.zeroed(20)
+    let given: [u8; 20] = [0x45, 0, 0, 0x73, 0, 0, 0x40, 0, 0x40, 0x11, 0, 0, 0xc0, 0xa8, 0, 1, 0xc0, 0xa8, 0, 0xc7]
+    for i in 0..20u64 { head.set(i, given[i]) }
+    seal(mut head, 10, sum(head.view_range(0, 20), 0))
+    assert std.bytes.load_u16_be(head.view_of(), 10) == 0xb861
+    let odd = std.bytes.Bytes.zeroed(11)
+    for i in 0..9u64 { odd.set(i, 255) }
+    odd.set(8, 1)
+    seal(mut odd, 9, sum(odd.view_range(0, 9), 0))
+    assert odd.view_of()[9] == 254 && odd.view_of()[10] == 255
+}
+
+test "numbers start again after the last one" {
+    assert plus(0xffff_fffe, 3) == 1
+    assert ahead(1, 0xffff_fffe) == 3
+    assert ahead(0xffff_fffe, 1) >= ROOM
+    assert port_of(0) == 1024 && port_of(63999) == 65023 && port_of(64000) == 1024
+    assert next_id(230 * 64000 - 1) == 0
+}

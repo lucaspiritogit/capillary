@@ -1,7 +1,7 @@
 """Turns a copy of vm/ into a program for Linux: port.py FOLDER. Everything else stays as it is.
 Messages to Objective-C objects become calls of C functions, which are written to messages.h and end up in fake.c.
 port.py FOLDER PROGRAM then finishes the program that was built from it."""
-import re, struct, subprocess, sys
+import os, re, struct, subprocess, sys
 
 def segments(program):
     """Where the parts of an ELF file are in memory, in the file, and how long they are."""
@@ -15,16 +15,17 @@ d = sys.argv[1]
 if len(sys.argv) > 2:
     # On Linux, Blood puts functions that only crash in the place of some that its blocks need. They lead to those in fake.c now.
     lines = [l.split() for l in subprocess.run(["nm", sys.argv[2]], capture_output=True, text=True, check=True).stdout.splitlines()]
+    intel = os.uname().machine == "x86_64"
     with open(sys.argv[2], "r+b") as f:
         def put(at, what):
             where = [a for a in segments(sys.argv[2]) if a[0] <= at < a[0] + a[2]][0]
             f.seek(at - where[0] + where[1]); f.write(what)
         for name in "_Block_copy objc_autoreleasePoolPush objc_autoreleasePoolPop".split():
             to = [int(l[0], 16) for l in lines if l[1:] == ["T", name]][0]
-            for at in [int(l[0], 16) for l in lines if l[1:] == ["t", name]]: put(at, b"\xe9" + (to - at - 5).to_bytes(4, "little", signed=True))
+            for at in [int(l[0], 16) for l in lines if l[1:] == ["t", name]]: put(at, b"\xe9" + (to - at - 5).to_bytes(4, "little", signed=True) if intel else (0x14000000 | (to - at) // 4 & 0x3ffffff).to_bytes(4, "little"))
         # Nothing comes back from the one that frees a block, as far as its caller knows. So blocks are never freed here.
         for l in lines:
-            if len(l) == 3 and "vm.drop_block_" in l[2]: put(int(l[0], 16), b"\xc3")
+            if len(l) == 3 and "vm.drop_block_" in l[2]: put(int(l[0], 16), b"\xc3" if intel else b"\xc0\x03\x5f\xd6")
     sys.exit()
 
 def change(name, *pairs):
@@ -40,7 +41,7 @@ def message(m):
     c += f'void *mac_{m[2]}(void *o, void *x, void *y, void *z) {{ return objc_msgSend(o, "{m[1]}", x, y, z); }}\n'
     return f'fn {m[2]}({m[3]}{m[4]} = "mac_{m[2]}"'
 s = re.sub(r'@objc\("([^"]+)"\) fn (\w+)\((.*\))(.*)', message, s)
-for name in "open sendmsg recvmsg bind sendto recvfrom setsockopt getrlimit setrlimit".split():
+for name in "open bind sendto recvfrom setsockopt getrlimit setrlimit".split():
     s, n = re.subn(rf'= "{name}"$', f'= "mac_{name}"', s, flags=re.M); assert n == 1, name
 for name in "objc_getClass sel_registerName objc_allocateClassPair class_addMethod objc_registerClassPair clock_gettime_nsec_np".split(): s = s.replace(f'"{name}"', f'"mac_{name}"')
 open(f"{d}/sys.blood", "w").write(s); open(f"{d}/messages.h", "w").write(c)

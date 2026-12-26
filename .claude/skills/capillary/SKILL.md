@@ -37,7 +37,7 @@ sleep 1; cap-docker version
 
 The user can open the window with `capillary-dashboard`.
 
-The virtual machine sleeps after a minute without work, and the next command wakes it up. A connection that stays open, such as `cap-docker events`, keeps it awake, so end those. If a container is ended for lack of memory, the virtual machine may be too small: `capillary --memory 8g` or a line in `~/.capillary/options` changes that from the next start, which stops all containers, so ask first.
+The virtual machine stops after a minute without work, and the next command starts it again, which takes about half a second. Nothing is lost. A connection that stays open, such as `cap-docker events`, keeps it awake, so end those. If a container is ended for lack of memory, the virtual machine may be too small: `capillary --memory 8g` or a line in `~/.capillary/options` changes that from the next start, which stops all containers, so ask first.
 
 On Linux, do not restart an engine that is already running: that stops every container, and only those with a restart policy start again.
 

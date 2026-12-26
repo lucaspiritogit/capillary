@@ -1,4 +1,4 @@
-/// The C and Objective-C calls this program makes, and the byte forwarder.
+/// The C and Objective-C calls this program makes.
 namespace vm
 
 /// Any Objective-C object, class, selector or dispatch object.
@@ -27,7 +27,6 @@ pub extern service C {
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn signal(sig: i32, handler: u64) -> u64 = "signal"
     fn poll(mut fds: [PollFd], ms: i32) -> i32 fails { std.os.Errno } = "poll"
-    fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup"
     fn lseek(fd: i32, at: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
     fn sysctl(@ptr name: [u8], @ptr mut out: [u64], @ptr mut len: [u64], to: u64, size: u64) -> i32 = "sysctlbyname"
     fn clock(which: i32) -> u64 = "clock_gettime_nsec_np"
@@ -37,8 +36,7 @@ pub extern service C {
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
     fn getppid() -> i32 = "getppid"
     fn getsockname(fd: i32, @ptr mut at: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockname"
-    fn sendmsg(fd: i32, msg: Obj, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
-    fn recvmsg(fd: i32, msg: Obj, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn socketpair(domain: i32, kind: i32, proto: i32, @ptr mut out: [i32]) -> i32 fails { std.os.Errno } = "socketpair"
     fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     fn bind(fd: i32, @ptr at: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
     fn sockopt(fd: i32, level: i32, name: i32, @ptr v: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
@@ -46,8 +44,6 @@ pub extern service C {
     fn sendto(fd: i32, buf: [u8], flags: i32, @ptr to: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto"
     fn getrlimit(what: i32, @ptr mut limits: [u64]) -> i32 fails { std.os.Errno } = "getrlimit"
     fn setrlimit(what: i32, @ptr limits: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
-    fn time(at: u64) -> i64 = "time"
-    fn calloc(n: u64, size: u64) -> Obj = "calloc"
     fn load(@ptr mut to: [u64], from: Obj, n: u64) = "memmove"
     fn store(to: Obj, @ptr from: [u64], n: u64) = "memmove"
 }
@@ -82,6 +78,10 @@ pub extern service Mac {
     @objc("initWithURL:timeout:forcedReadOnly:synchronizationMode:error:") fn init_nbd(o: Obj, url: Obj, timeout: f64, read_only: bool, sync: i64, mut error: Option<Obj>) -> Option<Obj>
     @objc("initWithAttachment:") fn init_attached(o: Obj, attachment: Obj) -> Obj
     @objc("setAttachment:") fn set_attachment(o: Obj, attachment: Obj)
+    @objc("initWithFileHandle:") fn init_frames(o: Obj, file: Obj) -> Obj
+    @objc("setMaximumTransmissionUnit:") fn set_mtu(o: Obj, bytes: i64)
+    @objc("initWithString:") fn init_hard(o: Obj, address: Obj) -> Obj
+    @objc("setMACAddress:") fn set_hard(o: Obj, address: Obj)
     @objc("initWithURL:readOnly:") fn init_shared(o: Obj, url: Obj, read_only: bool) -> Obj
     @objc("initWithDirectory:") fn init_share(o: Obj, dir: Obj) -> Obj
     @objc("initWithTag:") fn init_tag(o: Obj, tag: Obj) -> Obj
@@ -98,7 +98,6 @@ pub extern service Mac {
     @objc("setSocketDevices:") fn set_sockets(o: Obj, list: Obj)
     @objc("setDirectorySharingDevices:") fn set_shares(o: Obj, list: Obj)
     @objc("setEntropyDevices:") fn set_entropy(o: Obj, list: Obj)
-    @objc("setMemoryBalloonDevices:") fn set_balloon(o: Obj, list: Obj)
     @objc("validateWithError:") fn validate(o: Obj, mut error: Option<Obj>) -> bool
 
     @objc("initWithConfiguration:") fn init_vm(o: Obj, config: Obj) -> Obj
@@ -106,10 +105,6 @@ pub extern service Mac {
     @objc("startWithCompletionHandler:") fn start(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
     @objc("requestStopWithError:") fn request_stop(vm: Obj, mut error: Option<Obj>) -> bool
     @objc("stopWithCompletionHandler:") fn stop(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
-    @objc("pauseWithCompletionHandler:") fn pause(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
-    @objc("resumeWithCompletionHandler:") fn wake(vm: Obj, done: objc.OnceBlock<fn(Option<Obj>)>)
-    @objc("memoryBalloonDevices") fn balloons(vm: Obj) -> Obj
-    @objc("setTargetVirtualMachineMemorySize:") fn set_target(balloon: Obj, bytes: u64)
     @objc("socketDevices") fn sockets(vm: Obj) -> Obj
     @objc("connectToPort:completionHandler:") fn connect(dev: Obj, port: u32, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>)>)
     @objc("fileDescriptor") fn descriptor(conn: Obj) -> i32
@@ -129,25 +124,16 @@ pub extern service Mac {
     fn resume(source: Obj) = "dispatch_resume"
     fn suspend(source: Obj) = "dispatch_suspend"
     fn cancel(source: Obj) = "dispatch_source_cancel"
-    /// The same as `time`, on a clock that goes on while the Mac sleeps.
-    fn walltime(base: u64, ns: i64) -> u64 = "dispatch_walltime"
+    fn release(source: Obj) = "dispatch_release"
     fn time(base: u64, ns: i64) -> u64 = "dispatch_time"
     fn after(when: u64, queue: std.ffi.Ptr<u8>, me: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_after_f"
     fn run() = "CFRunLoopRun"
 
     @c_symbol("capillary_vm_probe") fn probe_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_late") fn late_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_accept") fn accept_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_window") fn window_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_listen") fn listen_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_report") fn report_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_tick") fn tick_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_greeted") fn greeted_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_paused") fn paused_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_unpaused") fn unpaused_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_resumed") fn resumed_cb() -> std.ffi.CFn<fn(Obj) -> ()>
-    @c_symbol("capillary_vm_port") fn port_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_disorder") fn disorder_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_knock") fn knock_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    @c_symbol("capillary_vm_end") fn end_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_signal") fn signal_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_force") fn force_cb() -> std.ffi.CFn<fn(Obj) -> ()>
     @c_symbol("capillary_vm_stopped") fn stopped_cb() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
@@ -205,45 +191,6 @@ pub fn run(argv: Vec<str>) needs { C } {
 }
 
 pub fn pollfd(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
-
-/// Copies bytes until both sides have finished. Each direction waits either for data or for room to
-/// write what it holds, so a full one never blocks the other. A quiet connection may stay for ever.
-pub fn relay(conn: i32, up: i32) needs { C, std.os.Libc } {
-    let ends: [i32; 2] = [conn, up]
-    let wait: [PollFd; 2] = [pollfd(conn), pollfd(up)]
-    let held: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
-    let buf: [u8; 65536] = [0; 65536]
-    for fd in ends { let _ = (try std.os.fcntl_nonblocking(fd, true)).ok() }
-    while wait[0].fd >= 0 || wait[1].fd >= 0 {
-        let ms: i32 = if wait[0].fd < 0 { 1000 } else { -1 }
-        let n = C.poll(mut wait, ms) ?? 0
-        if n == 0 && gone(conn) { return }
-        for i in 0..2u64 {
-            if wait[i].revents == 0 { continue }
-            let to = ends[1 - i]
-            if held[i].len() == 0 {
-                let got = C.read(ends[i], mut buf) ?? 0
-                if got > 0 {
-                    held[i].push_bytes(buf[0..got.to_u64()])
-                    wait[i] = PollFd { fd: to, events: POLLOUT, revents: 0 }
-                } else {
-                    let _ = C.shutdown(to, 1)
-                    wait[i].fd = -1
-                }
-                continue
-            }
-            let put = try { C.write(to, held[i].view_of())? } catch { std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { -1 } }
-            if put < 0 {
-                if i == 1 { return }
-                // The engine takes no more input, but its answer may still be on the way.
-                wait[i].fd = -1
-                continue
-            }
-            held[i].consume(put.to_u64())
-            if held[i].len() == 0 { wait[i] = pollfd(ends[i]) }
-        }
-    }
-}
 
 /// After the client's last byte: whether it left for good, or only finished sending.
 fn gone(conn: i32) -> bool needs { C } {

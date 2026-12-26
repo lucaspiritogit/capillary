@@ -1,20 +1,16 @@
-/// UDP for published ports. Every client gets a connection to the guest of its own, as TCP clients do. Each datagram
-/// crosses it with its length in two bytes before it. `guest/main.blood` has the other end.
+/// UDP for published ports. Every client gets an address and port of its own towards the guest, as TCP clients do.
 namespace vm
 
 /// So many clients at a time. For one more, the one that was quiet for longest has to go.
 const FLOWS: u64 = 256
 /// After so many seconds without a datagram, a client is forgotten: one that sent only one, and others.
-const ONCE: i64 = 30
-const QUIET: i64 = 120
-/// What a client can have waiting for the guest. More is lost, as datagrams may be.
-const WAITING: u64 = 262_144
+const ONCE: u64 = 30
+const QUIET: u64 = 120
 
-/// `client` is an address as the system writes it. `pipe` leads to the guest, `came` begins with a datagram from
-/// there that may not be complete, and `held` waits to go there.
-pub struct Flow { door: i32, client: Vec<u8>, pipe: i32, came: std.bytes.Bytes, held: std.bytes.Bytes, sent: u64, last: i64 }
+/// `client` is an address as the system writes it. `id` stands for this side's address and port in the guest.
+pub struct Flow { door: i32, client: Vec<u8>, id: u32, sent: u64 = 0, last: u64 = 0 }
 
-/// Opens a UDP port. Without root, macOS opens the ports below 1024 only on all addresses. `hear` then keeps other
+/// Opens a UDP port. Without root, macOS opens the ports below 1024 only on all addresses. `take_in` then keeps other
 /// computers out.
 pub fn open_datagrams(port: u16, public: bool) -> i32 needs { C, std.os.Libc } fails { std.os.Errno } {
     let first: u8 = if public || port < 1024 { 0 } else { 127 }
@@ -27,86 +23,45 @@ pub fn open_datagrams(port: u16, public: bool) -> i32 needs { C, std.os.Libc } f
         std.os.fcntl_nonblocking(fd, true)?
     } catch { std.os.Errno { code } => { let _ = C.close(fd); fail std.os.Errno { code } } }
     // Without this, macOS sends no answer above 9 kB.
-    let _ = (try C.sockopt(fd, 0xffff, 0x1001, [WAITING.to_i32()], 4)).ok()
+    let _ = (try C.sockopt(fd, 0xffff, 0x1001, [262_144], 4)).ok()
     fd
 }
 
-/// Takes the datagrams that wait at a door. Returns the guest's ends for new clients, which are to be handed over.
-pub fn hear(mut flows: Vec<Flow>, door: i32, public: bool) -> Vec<i32> needs { C, std.os.Libc } {
-    let fresh: Vec<i32> = []
-    let buf: [u8; 65536] = [0; 65536]
+/// Passes on the datagrams that wait at a door. `fresh` is the number for the next new client.
+pub fn take_in(mut w: Wire, mut flows: Vec<Flow>, door: i32, port: u16, public: bool, mut fresh: u32, now: u64) needs { C } {
     for _ in 0..64u32 {
         let at: [u8; 16] = [0; 16]
         let len: [u32; 1] = [16]
-        let .Ok(n) = (try C.recvfrom(door, mut buf, 0, mut at, mut len)) else { break }
+        let .Ok(n) = (try C.recvfrom(door, mut w.out.slice_mut(HEAD + 8, HEAD + MTU), 0, mut at, mut len)) else { return }
         // The system drops datagrams from other computers that claim to come from 127.0.0.1.
         if !public && at[4] != 127 { continue }
         let client = [b for b in at]
-        let found = flows.find_index({ f => f.door == door && f.client == client })
-        if found.is_none() {
-            if flows.len() >= FLOWS { forget(mut flows, quietest(flows)) }
-            let .Ok(pair) = (try std.os.unix_pair()) else { continue }
-            let (a, b) = move pair
-            let (mine, its) = (std.os.into_raw(move a), std.os.into_raw(move b))
-            let _ = (try std.os.fcntl_nonblocking(mine, true)).ok()
-            fresh.push(its)
-            flows.push(Flow { door, client, pipe: mine, came: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), sent: 0, last: 0 })
+        let i = flows.find_index({ f => f.door == door && f.client == client }) ?? flows.len()
+        if i == flows.len() {
+            if i >= FLOWS { let _ = (try flows.remove(quietest(flows))).ok(); i -= 1 }
+            flows.push(Flow { door, client, id: fresh })
+            fresh = next_id(fresh)
         }
-        let i = found ?? flows.len() - 1
-        flows[i].last = C.time(0)
-        flows[i].sent = flows[i].sent + 1
-        if flows[i].held.len() > WAITING { continue }
-        let size = n.to_u64()
-        flows[i].held.push_bytes([(size / 256).to_u8(), (size % 256).to_u8()])
-        flows[i].held.push_bytes(buf[0..size])
-        let _ = push(mut flows[i])
+        flows[i].last = now
+        flows[i].sent += 1
+        w.out.put_u16_be(HEAD, port_of(flows[i].id))
+        w.out.put_u16_be(HEAD + 2, port)
+        w.out.put_u32_be(HEAD + 4, (n.to_u32() + 8) << 16) // Without a checksum: nothing changes on this way.
+        // If there is no room, it is lost, as datagrams may be.
+        let _ = w.send(flows[i].id, LOOPBACK, 17, n.to_u64() + 8)
     }
-    fresh
 }
 
-/// What to wait for on the way to the guest.
-pub fn flow_poll(f: Flow) -> PollFd { PollFd { fd: f.pipe, events: if f.held.len() > 0 { POLLIN | POLLOUT } else { POLLIN }, revents: 0 } }
-
-/// Moves what is ready between a client and the guest. False if the guest has hung up.
-pub fn move_on(mut f: Flow) -> bool needs { C } {
-    if !push(mut f) { return false }
-    let buf: [u8; 65536] = [0; 65536]
-    match (try C.read(f.pipe, mut buf)) {
-        .Ok(n) => { if n <= 0 { return false }; f.came.push_bytes(buf[0..n.to_u64()]) },
-        .Err(e) => return e.code == std.os.EAGAIN
-    }
-    loop {
-        let d = f.came.view_of()
-        if d.len() < 2 { break }
-        let end = d[0].to_u64() * 256 + d[1].to_u64() + 2
-        if d.len() < end { break }
-        let _ = (try C.sendto(f.door, d[2..end], 0, f.client, 16)).ok()
-        f.came.consume(end)
-        f.last = C.time(0)
-    }
-    true
-}
-
-fn push(mut f: Flow) -> bool needs { C } {
-    if f.held.len() == 0 { return true }
-    let put = try { C.write(f.pipe, f.held.view_of())? } catch { std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { -1 } }
-    if put > 0 { f.held.consume(put.to_u64()) }
-    put >= 0
+/// An answer from the guest.
+fn answer(mut flows: Vec<Flow>, id: u32, data: [u8]) needs { C } {
+    let .Some(i) = flows.find_index({ f => f.id == id }) else { return }
+    let _ = (try C.sendto(flows[i].door, data, 0, flows[i].client, 16)).ok()
+    flows[i].last = C.clock(8)
 }
 
 /// Forgets clients that were quiet for long, and those of a door that has closed.
-pub fn tidy(mut flows: Vec<Flow>, doors: Vec<i32>) needs { C } {
-    let now = C.time(0)
-    let i: u64 = 0
-    while i < flows.len() {
-        let quiet = now - flows[i].last
-        if !doors.contains(flows[i].door) || quiet > (if flows[i].sent > 1 { QUIET } else { ONCE }) { forget(mut flows, i) } else { i = i + 1 }
-    }
-}
-
-pub fn forget(mut flows: Vec<Flow>, i: u64) needs { C } {
-    let _ = C.close(flows[i].pipe)
-    let _ = (try flows.remove(i)).ok()
+pub fn tidy(mut flows: Vec<Flow>, doors: Vec<i32>, now: u64) {
+    flows.retain({ f => doors.contains(f.door) && now - std.num.min<u64>(f.last, now) < (if f.sent > 1 { QUIET } else { ONCE }) * SECOND })
 }
 
 fn quietest(flows: Vec<Flow>) -> u64 {

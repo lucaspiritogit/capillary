@@ -27,6 +27,11 @@ nat A OUTPUT -m addrtype --dst-type LOCAL -j CAPILLARY-PORTS
 nat A OUTPUT -d 127.0.0.0/8 -j CAPILLARY-LOCAL
 raw A PREROUTING -j CAPILLARY
 "
+/// In the Mac's VM, `eth1` leads to nobody but the program on the Mac that opens published ports. It connects to them on 127.0.0.1, as
+/// if it were in here.
+const MAC_CARD: str = "240.0.2.0/24"
+const HOOKS_MAC: str = "nat A PREROUTING -i eth1 -d 127.0.0.0/8 -j CAPILLARY-LOCAL
+"
 /// The same for IPv6. Addresses that only count on one link, and `::1`, cannot be translated.
 const HOOKS6: str = "mangle A FORWARD -j CAPILLARY
 filter I FORWARD -j CAPILLARY
@@ -93,7 +98,7 @@ fn all_rules(nets: Vec<Net>, six: bool) -> str needs { C, std.sys.Fs } {
     let raw = ""
     let late = ""
     // The Mac's own program brings the connections to published ports. Nobody else, such as another virtual machine, may open one.
-    if on_mac() { apart.push("-A CAPILLARY -i eth0 -m conntrack --ctstate NEW -j DROP\n") }
+    if on_mac() { apart.push("-A CAPILLARY -i eth0 -m conntrack --ctstate NEW -j DROP\n-A CAPILLARY -o eth1 -m conntrack --ctstate NEW -j DROP\n") }
     for n in nets {
         let subnet = if six { n.subnet6.clone() } else { n.subnet.clone() }
         if subnet.is_empty() { continue }
@@ -115,6 +120,7 @@ fn all_rules(nets: Vec<Net>, six: bool) -> str needs { C, std.sys.Fs } {
             // would get the answer from an address that it did not ask.
             nat.push("-A CAPILLARY -s ${subnet} ! -o ${b} -j MASQUERADE\n-A CAPILLARY -s ${subnet} -o ${b} -m conntrack --ctstate DNAT -j MASQUERADE\n")
             if !six { nat.push("-A CAPILLARY -s 127.0.0.0/8 -o ${b} -j MASQUERADE\n") }
+            if !six && on_mac() { nat.push("-A CAPILLARY -s ${MAC_CARD} -o ${b} -j MASQUERADE\n") }
         }
         // `route_localnet`, in `allow_local`, would let containers reach what only listens on this computer's own 127.0.0.1.
         if !six { raw.push("-A CAPILLARY -i ${b} -d 127.0.0.0/8 -j DROP\n-A CAPILLARY -i ${b} -s 127.0.0.0/8 -j DROP\n") }
@@ -134,7 +140,7 @@ pub fn setup_nets() needs { C, std.sys.Fs } fails { Fault } {
     for n in nets {
         let b = bridge_of(n)
         ours.push(b.clone())
-        if !exists("/sys/class/net/${b}") { links.push("link add ${b} address ${mac_of(n.gateway)} type bridge\n") }
+        if !exists("/sys/class/net/${b}") { links.push("link add ${b} address ${mac_of(n.gateway)} ${large()}type bridge\n") }
         links.push("addr replace ${n.gateway}/${length_of(n)} dev ${b}\nlink set ${b} up\n")
         // A container could otherwise offer itself to this computer as its way to the internet. And in the second or so that the kernel
         // looks for others with the same address, it asks for no neighbour, so new containers could not be reached.
@@ -159,7 +165,7 @@ if [ \"$$(cat /proc/sys/net/ipv4/ip_forward)\" = 0 ]; then
     echo 1 >/proc/sys/net/ipv4/ip_forward
 fi
 hooks iptables <<'E'
-${HOOKS}E
+${HOOKS}${if on_mac() { HOOKS_MAC } else { "" }}E
 ${settings}"
     // As a router, this computer would no longer take its own way out from the network. With the value 2 it still does.
     if six { script.push("grep -qx six ${CHANGED} || echo six >>${CHANGED}
@@ -200,7 +206,7 @@ pub fn drop_nets() needs { C, std.sys.Fs } {
 }
 exec 2>/dev/null
 drop iptables 4 '*mangle\n:CAPILLARY -\n-X CAPILLARY\nCOMMIT\n*filter\n:CAPILLARY -\n:CAPILLARY-LATE -\n-X CAPILLARY\n-X CAPILLARY-LATE\nCOMMIT\n*nat\n:CAPILLARY -\n:CAPILLARY-PORTS -\n:CAPILLARY-LOCAL -\n-X CAPILLARY\n-X CAPILLARY-PORTS\n-X CAPILLARY-LOCAL\nCOMMIT\n*raw\n:CAPILLARY -\n-X CAPILLARY\nCOMMIT\n' /proc/sys/net/ipv4/ip_forward <<'E'
-${HOOKS}E
+${HOOKS}${if on_mac() { HOOKS_MAC } else { "" }}E
 grep -qx six ${CHANGED} && drop ip6tables 6 '*mangle\n:CAPILLARY -\n-X CAPILLARY\nCOMMIT\n*filter\n:CAPILLARY -\n:CAPILLARY-LATE -\n-X CAPILLARY\n-X CAPILLARY-LATE\nCOMMIT\n*nat\n:CAPILLARY -\n:CAPILLARY-PORTS -\n-X CAPILLARY\n-X CAPILLARY-PORTS\nCOMMIT\n' /proc/sys/net/ipv6/conf/all/forwarding <<'E'
 ${HOOKS6}E
 sed -n 's/^ra //p' ${CHANGED} | while read -r f; do [ \"$$(cat $$f)\" != 2 ] || echo 1 >$$f; done
@@ -272,6 +278,11 @@ pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32, new: bool) needs { C, std.s
     for e in to { emit("network", "connect", e.id, [("name", e.net.clone()), ("container", s.id.clone())]) }
 }
 
+/// On a Mac, data from published ports goes in packets as large as they can be, which makes them many times faster. What leaves
+/// for other computers has the usual size.
+fn large() -> str needs { C } { if on_mac() { "mtu 65535 " } else { "" } }
+fn usual() -> str needs { C } { if on_mac() { "mtu 1500" } else { "" } }
+
 fn attach(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails { Fault } {
     let net = find_net(e.id) ?? builtin("none")
     if net.id != e.id { fail fault(404, "network ${e.net} not found") }
@@ -291,9 +302,9 @@ fn attach(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails { Fault 
     if exists("/sys/class/net/${veth}") { let _ = (try tool(["ip", "link", "del", veth.clone()], "", 0, [])).ok() }
     // `hairpin` lets it reach its own published port where bridges pass on their traffic to the firewall, as Kubernetes wants it.
     // The hardware address follows from the IP address, so a reused address works at once.
-    tool(["ip", "-batch", "-"], "link add ${veth} type veth peer name eth${n} address ${mac_on(e, ip)} netns ${pid}\nlink set ${veth} master ${bridge_of(net)} up\n${if s.publish.is_empty() { "" } else { "link set ${veth} type bridge_slave hairpin on\n" }}", 0, [])?
+    tool(["ip", "-batch", "-"], "link add ${veth} ${large()}type veth peer name eth${n} address ${mac_on(e, ip)} ${large()}netns ${pid}\nlink set ${veth} master ${bridge_of(net)} up\n${if s.publish.is_empty() { "" } else { "link set ${veth} type bridge_slave hairpin on\n" }}", 0, [])?
     let more = if ip6.is_empty() { "" } else { "addr add ${ip6}/${length6_of(net)} dev eth${n} nodad\n" }
-    let ways = if !route { "" } else if ip6.is_empty() { "route add default via ${net.gateway}\n" } else { "route add default via ${net.gateway}\nroute add default via ${net.gateway6} dev eth${n}\n" }
+    let ways = if !route { "" } else if ip6.is_empty() { "route add default via ${net.gateway} ${usual()}\n" } else { "route add default via ${net.gateway} ${usual()}\nroute add default via ${net.gateway6} dev eth${n} ${usual()}\n" }
     // Without an IPv6 network there is no such address either, and with one, no other container can offer itself as the way out.
     let conf = "/proc/sys/net/ipv6/conf/eth${n}"
     let settings: Vec<(str, str)> = [("${conf}/disable_ipv6", if ip6.is_empty() { "1" } else { "0" }), ("${conf}/accept_ra", "0"), ("${conf}/accept_dad", "0")]
@@ -326,8 +337,7 @@ pub fn disconnect(s: Spec, e: Endpoint, pid: i32) needs { C, std.sys.Fs } fails 
     for a in left {
         let net = find_net(a.id)?
         if net.internal { continue }
-        tool(["ip", "route", "replace", "default", "via", net.gateway.clone()], "", pid, [])?
-        if !a.ip6.is_empty() { tool(["ip", "-6", "route", "replace", "default", "via", net.gateway6.clone(), "dev", "eth${a.n}"], "", pid, [])? }
+        tool(["ip", "-batch", "-"], "route replace default via ${net.gateway} ${usual()}\n${if a.ip6.is_empty() { "" } else { "route replace default via ${net.gateway6} dev eth${a.n} ${usual()}\n" }}", pid, [])?
         break
     }
     let ports = ports_of(s.id)

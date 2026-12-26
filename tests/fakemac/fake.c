@@ -35,29 +35,10 @@ int mac_open(const char *path, int f, ...) {
     if (f & 0x1000000) l |= O_CLOEXEC;
     return open(path, l, mode);
 }
-// The caller's block holds a message as macOS lays it out: the port is word 8, and the descriptor the upper half of word 10.
-static struct msghdr *linux_message(uint64_t *port, char *control, struct iovec *v, struct msghdr *m) {
-    *v = (struct iovec){port, 8};
-    *m = (struct msghdr){.msg_iov = v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = CMSG_SPACE(4)};
-    return m;
-}
-ssize_t mac_sendmsg(int fd, uint64_t *b, int flags) {
-    char c[CMSG_SPACE(4)] = {0}; struct iovec v; struct msghdr m; linux_message(b + 8, c, &v, &m);
-    struct cmsghdr *h = CMSG_FIRSTHDR(&m); int what = b[10] >> 32;
-    h->cmsg_len = CMSG_LEN(4); h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; memcpy(CMSG_DATA(h), &what, 4);
-    return sendmsg(fd, &m, flags);
-}
-ssize_t mac_recvmsg(int fd, uint64_t *b, int flags) {
-    char c[CMSG_SPACE(4)] = {0}; struct iovec v; struct msghdr m; linux_message(b + 8, c, &v, &m);
-    ssize_t n = recvmsg(fd, &m, flags); int what = -1;
-    if (n > 0 && CMSG_FIRSTHDR(&m)) memcpy(&what, CMSG_DATA(CMSG_FIRSTHDR(&m)), 4);
-    b[10] = ((uint64_t)(uint32_t)what << 32) + 1;
-    return n;
-}
 int mac_bind(int fd, const uint8_t *at, socklen_t n) { uint8_t l[16]; memcpy(l, at, 16); l[0] = at[1]; l[1] = 0; return bind(fd, (void *)l, n); }
 ssize_t mac_sendto(int fd, const void *d, size_t n, int f, const uint8_t *at, socklen_t s) { uint8_t l[16]; memcpy(l, at, 16); l[0] = 2; l[1] = 0; return sendto(fd, d, n, f, (void *)l, s); }
 ssize_t mac_recvfrom(int fd, void *d, size_t n, int f, uint8_t *at, socklen_t *s) { ssize_t r = recvfrom(fd, d, n, f, (void *)at, s); at[1] = 2; at[0] = 16; return r; }
-int mac_setsockopt(int fd, int level, int name, const void *v, socklen_t n) { return setsockopt(fd, level == 0xffff ? SOL_SOCKET : level, name == 0x1001 ? SO_SNDBUF : name, v, n); }
+int mac_setsockopt(int fd, int level, int name, const void *v, socklen_t n) { return setsockopt(fd, level == 0xffff ? SOL_SOCKET : level, name == 0x1001 ? SO_SNDBUF : name == 0x1002 ? SO_RCVBUF : name, v, n); }
 int mac_getrlimit(int what, struct rlimit *r) { return getrlimit(what == 8 ? RLIMIT_NOFILE : what, r); }
 int mac_setrlimit(int what, struct rlimit *r) { return setrlimit(what == 8 ? RLIMIT_NOFILE : what, r); }
 int sysctlbyname(const char *name, uint64_t *out, size_t *len, void *to, size_t size) {
@@ -95,14 +76,12 @@ void _Block_release(struct block *b) {
 // ---- Dispatch, with everything on the main thread
 void *_dispatch_main_q[8], *_dispatch_source_type_read[8], *_dispatch_source_type_proc[8], *_dispatch_source_type_signal[8];
 struct source { void **kind; int fd, held, cancelled; void *context; void (*handler)(void *); struct source *next; } *sources;
-struct timer { uint64_t when; int wall; void *context; void (*f)(void *); struct block *b; void *arg; int state; struct timer *next; } *timers;
-#define WALL (1ull << 63)
+struct timer { uint64_t when; void *context; void (*f)(void *); struct block *b; void *arg; int state; struct timer *next; } *timers;
 uint64_t dispatch_time(uint64_t base, int64_t ns) { NEED(!base, "dispatch_time"); return now(CLOCK_MONOTONIC) + ns; }
-uint64_t dispatch_walltime(void *base, int64_t ns) { NEED(!base, "dispatch_walltime"); return (mac_clock_gettime_nsec_np(0) + ns) | WALL; }
 // With `state`, the virtual machine changes to it at that time.
 static void later(uint64_t when, void (*f)(void *), void *context, struct block *b, void *arg, int state) {
     struct timer **at = &timers, *t = malloc(sizeof *t);
-    *t = (struct timer){when & ~WALL, when >> 63, context, f, b, arg, state, 0};
+    *t = (struct timer){when, context, f, b, arg, state, 0};
     while (*at) at = &(*at)->next;
     *at = t;
 }
@@ -120,10 +99,15 @@ void dispatch_source_set_event_handler_f(struct source *s, void (*f)(void *)) { 
 void dispatch_resume(struct source *s) { NEED(s->held > 0, "a source was resumed that was not suspended"); s->held--; }
 void dispatch_suspend(struct source *s) { s->held++; }
 void dispatch_source_cancel(struct source *s) { s->cancelled = 1; }
+void dispatch_release(struct source *s) {
+    NEED(s->cancelled && s->kind == _dispatch_source_type_proc, "a source was released that is still in use");
+    struct source **at = &sources; while (*at != s) at = &(*at)->next;
+    *at = s->next; close(s->fd); free(s);
+}
 
 // ---- The virtual machine
-enum { STOPPED, RUNNING, PAUSING, PAUSED, RESUMING };
-static struct { char *kernel, *initrd, *line, *disk; uint64_t cpus, memory; int log, cid, state, control; pid_t qemu; void *delegate; } vm;
+enum { STOPPED, RUNNING };
+static struct { char *kernel, *initrd, *line, *disk; uint64_t cpus, memory; int log, card, cid, state, control, guest; pid_t qemu; void *delegate; } vm;
 static char *say(const char *f, ...) { char *s; va_list a; va_start(a, f); if (vasprintf(&s, f, a) < 0) wrong("memory"); va_end(a); return s; }
 static void qmp(const char *text) {
     char c, l[4096]; size_t n = 0;
@@ -138,21 +122,24 @@ static void qmp(const char *text) {
 }
 static void boot(void) {
     char *monitor = say("%s/qmp", getenv("FAKE_DIR")); unlink(monitor); vm.cid = atoi(getenv("FAKE_CID"));
+    char clock[32]; time_t t = mac_clock_gettime_nsec_np(0) / 1000000000; strftime(clock, sizeof clock, "base=%Y-%m-%dT%H:%M:%S", gmtime(&t));
     if (!(vm.qemu = fork())) {
-        for (int i = 3; i < 256; i++) if (i != vm.log) close(i);
-        dup2(vm.log, 1); dup2(vm.log, 2); setpgid(0, 0);
+        for (int i = 3; i < 256; i++) if (i != vm.log && i != vm.card) close(i);
+        fcntl(vm.card, F_SETFD, 0); dup2(vm.log, 1); dup2(vm.log, 2); setpgid(0, 0);
         execlp("qemu-system-aarch64", "qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "max,pauth-impdef=on", "-accel", "tcg,thread=multi", "-smp", say("%d", (int)vm.cpus),
-            "-m", say("%lu", vm.memory >> 20), "-nodefaults", "-display", "none", "-no-reboot", "-kernel", vm.kernel, "-initrd", vm.initrd, "-append", say("%s panic=1 capillary.button=3", vm.line),
-            "-device", "virtio-serial-pci", "-chardev", "stdio,id=con,signal=off", "-device", "virtconsole,chardev=con", "-device", "virtio-rng-pci", "-device", "virtio-balloon-pci",
+            "-m", say("%lu", vm.memory >> 20), "-rtc", clock, "-nodefaults", "-display", "none", "-no-reboot", "-kernel", vm.kernel, "-initrd", vm.initrd, "-append", say("%s panic=1 capillary.button=3", vm.line),
+            "-device", "virtio-serial-pci", "-chardev", "stdio,id=con,signal=off", "-device", "virtconsole,chardev=con", "-device", "virtio-rng-pci",
             "-device", say("vhost-vsock-pci,guest-cid=%d", vm.cid), "-drive", say("if=none,id=data,file=%s,format=raw,cache=unsafe", vm.disk), "-device", "virtio-blk-pci,drive=data",
-            "-netdev", "user,id=net", "-device", "virtio-net-pci,netdev=net,romfile=", "-qmp", say("unix:%s,server=on,wait=off", monitor), NULL);
+            "-netdev", "user,id=net", "-device", "virtio-net-pci,netdev=net,romfile=",
+            "-netdev", say("dgram,id=mac,local.type=fd,local.str=%d", vm.card), "-device", "virtio-net-pci,netdev=mac,romfile=,mac=02:00:00:00:00:02", "-qmp", say("unix:%s,server=on,wait=off", monitor), NULL);
         _exit(127);
     }
     struct sockaddr_un at = {AF_UNIX}; strncpy(at.sun_path, monitor, 107);
     vm.control = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     for (int i = 0; connect(vm.control, (void *)&at, sizeof at); i++) { NEED(i < 500, "QEMU does not start"); usleep(20000); }
-    qmp(0); qmp("{\"execute\":\"qmp_capabilities\"}"); vm.state = RUNNING;
+    qmp(0); qmp("{\"execute\":\"qmp_capabilities\"}"); vm.state = RUNNING; vm.guest = syscall(SYS_pidfd_open, vm.qemu, 0);
 }
+static void ended(void) { waitpid(vm.qemu, 0, 0); close(vm.control); close(vm.guest); vm.state = STOPPED; }
 
 // ---- Objective-C. An object only has what a test needs: a text, a number and a list.
 struct object { const char *class; char *text; long n; struct object *list[8]; uint64_t extra[]; };
@@ -202,27 +189,20 @@ static void *objc_msgSend(struct object *o, const char *sel, void *a, void *b, v
     if (IS("setInitialRamdiskURL:")) { vm.initrd = ((struct object *)a)->text; return 0; }
     if (IS("setCommandLine:")) { vm.line = ((struct object *)a)->text; return 0; }
     if (IS("initWithURL:readOnly:error:")) { vm.disk = ((struct object *)a)->text; return o; }
-    if (IS("initWithFileDescriptor:")) { vm.log = (int)(long)a; return o; }
+    if (IS("initWithFileDescriptor:")) { o->n = (long)a; return o; }
+    if (IS("initWithFileHandleForReading:fileHandleForWriting:")) { vm.log = ((struct object *)b)->n; return o; }
+    if (IS("initWithFileHandle:")) { vm.card = ((struct object *)a)->n; return o; }
     if (IS("setCPUCount:")) { vm.cpus = (uint64_t)a; return 0; }
     if (IS("setMemorySize:")) { vm.memory = (uint64_t)a; return 0; }
     if (IS("validateWithError:")) return (void *)1;
     if (IS("setDelegate:")) { vm.delegate = a; return 0; }
     if (IS("fileDescriptor")) return (void *)o->n;
     if (IS("close")) { close(o->n); o->n = -1; return 0; }
-    if (IS("socketDevices") || IS("memoryBalloonDevices")) { o = make("array", 0); o->list[0] = one; return o; }
+    if (IS("socketDevices")) { o = make("array", 0); o->list[0] = one; return o; }
     if (IS("startWithCompletionHandler:")) { NEED(vm.state == STOPPED, "started twice"); boot(); answer(a, 0, 50, 0); return 0; }
     if (IS("connectToPort:completionHandler:")) { void *conn = dial((int)(long)a); struct block *k = _Block_copy(b); later(0, 0, conn ? 0 : make("error", "refused"), k, conn, 0); return 0; }
-    if (IS("setTargetVirtualMachineMemorySize:")) {
-        uint64_t n = (uint64_t)a; NEED(n % (1 << 20) == 0 && n <= vm.memory && n >= 128 << 20, "a bad size for the balloon");
-        qmp(say("{\"execute\":\"balloon\",\"arguments\":{\"value\":%lu}}", n)); return 0;
-    }
-    if (IS("pauseWithCompletionHandler:")) {
-        if (getenv("FAKE_INSOMNIA")) { answer(a, make("error", "not today"), 20, 0); return 0; }
-        NEED(vm.state == RUNNING, "a pause while the virtual machine does not run"); qmp("{\"execute\":\"stop\"}"); vm.state = PAUSING; answer(a, 0, 100, PAUSED); return 0;
-    }
-    if (IS("resumeWithCompletionHandler:")) { NEED(vm.state == PAUSED, "a resume while the virtual machine is not paused"); vm.state = RESUMING; qmp("{\"execute\":\"cont\"}"); answer(a, 0, 100, RUNNING); return 0; }
     if (IS("requestStopWithError:")) { NEED(vm.state == RUNNING, "a stop request while the virtual machine does not run"); qmp("{\"execute\":\"system_powerdown\"}"); return (void *)1; }
-    if (IS("stopWithCompletionHandler:")) { kill(vm.qemu, 9); answer(a, 0, 10, 0); return 0; }
+    if (IS("stopWithCompletionHandler:")) { NEED(vm.state == RUNNING, "a stop while the virtual machine does not run"); kill(vm.qemu, 9); ended(); answer(a, 0, 10, 0); return 0; }
     if (!strncmp(sel, "set", 3) || !strncmp(sel, "init", 4)) return o;
     return wrong(sel), NULL;
 }
@@ -230,25 +210,23 @@ static void *objc_msgSend(struct object *o, const char *sel, void *a, void *b, v
 #include "messages.h"
 
 void CFRunLoopRun(void) {
-    int guest = syscall(SYS_pidfd_open, vm.qemu, 0); NEED(guest >= 0, "QEMU has ended: see console.log");
     for (;;) {
-        struct pollfd p[64] = {{guest, POLLIN, 0}}; struct source *who[64]; int n = 1; int64_t wait = -1;
+        struct pollfd p[64] = {{vm.state == RUNNING ? vm.guest : -1, POLLIN, 0}}; struct source *who[64]; int n = 1; int64_t wait = -1;
         for (struct source *s = sources; s; s = s->next) if (!s->held && !s->cancelled) { who[n] = s; p[n++] = (struct pollfd){s->fd, POLLIN, 0}; }
         for (struct timer *t = timers; t; t = t->next) {
-            // A clock that jumps does not end a poll, so this looks again soon.
-            int64_t left = (int64_t)(t->when - (t->wall ? mac_clock_gettime_nsec_np(0) : now(CLOCK_MONOTONIC))) / 1000000 + 1;
+            int64_t left = (int64_t)(t->when - now(CLOCK_MONOTONIC)) / 1000000 + 1;
             if (t->when == 0 || left < 0) left = 0;
-            if (t->wall && left > 200) left = 200;
             if (wait < 0 || left < wait) wait = left;
         }
         if (poll(p, n, wait) < 0) continue;
         if (p[0].revents) {
-            for (int i = 0; i < 8; i++) if (methods[i].sel && !strcmp(methods[i].sel, "guestDidStopVirtualMachine:")) ((void (*)(void *, char *, void *))methods[i].f)(vm.delegate, "", (void *)&vm);
-            wrong("nobody listens for the end of the virtual machine");
+            ended(); int told = 0;
+            for (int i = 0; i < 8; i++) if (methods[i].sel && !strcmp(methods[i].sel, "guestDidStopVirtualMachine:")) { told = 1; ((void (*)(void *, char *, void *))methods[i].f)(vm.delegate, "", (void *)&vm); }
+            NEED(told, "nobody listens for the end of the virtual machine"); continue;
         }
         // One thing at a time, because each of them can change what is there. A source fires again while it has data.
         struct timer **at = &timers, *t;
-        for (; (t = *at); at = &t->next) if (t->when <= (t->wall ? mac_clock_gettime_nsec_np(0) : now(CLOCK_MONOTONIC))) break;
+        for (; (t = *at); at = &t->next) if (t->when <= now(CLOCK_MONOTONIC)) break;
         if (t) {
             *at = t->next;
             if (t->b) {
