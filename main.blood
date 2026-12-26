@@ -15,7 +15,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     }
 }
 
-/// `capillary ps` and the like. Only returns if the script is missing.
+/// `capillary ps` and the like. The script takes the place of this process.
 fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
     let argv: Vec<str> = ["sh", CLI]
     for a in args { argv.push(a.clone()) }

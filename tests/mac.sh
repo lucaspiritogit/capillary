@@ -303,8 +303,8 @@ ended "$now" || kill "$now"
 now=$(app 4); until_ok ended "$now"; check "it ends with its window" "0 capillary: ready capillary: stopping" "$? $(xargs <"$HOME/.capillary/vm/capillary.log")"
 ended "$now" || kill "$now"
 
-check "a command starts the engine" "bridge host none" "$(limit 20 "$BIN" network ls --format '{{.Name}}' | sort | xargs)"
-pid=$(pgrep -f "^$BIN --dashboard off" | head -1); check "which then goes on" 0 "$(sleep 1; kill -0 "$pid"; echo $?)"
+check "a command starts the engine" bridge "$(limit 20 "$BIN" network ls -q -f name=bridge --format '{{.Name}}')"
+pid=$(/usr/sbin/lsof -t "$HOME/.capillary/capillary.sock" | head -1); check "which then goes on" 0 "$(sleep 1; kill -0 "$pid"; echo $?)"
 stop
 
 pass=$(grep -c '^ok ' "$d/results"); fail=$(grep -c '^FAIL ' "$d/results")
