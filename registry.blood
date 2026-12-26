@@ -268,7 +268,9 @@ pub fn put_layer(tmp: str, key: str, k: Kept) -> bool needs { C, std.sys.Fs } {
     let old = exists(to)
     if old && !kept(key).forms.is_empty() { return true }
     let _ = (try std.sys.Fs.rename("${tmp}.zst", recipe_path(key))).ok()
-    let _ = (try keep_forms(key, k)).ok()
+    let sized = k.clone()
+    sized.bytes = tree_size(tmp)
+    let _ = (try keep_forms(key, sized)).ok()
     if old { let _ = (try std.sys.Fs.rename(to, "${tmp}.old")).ok() }
     let _ = (try std.sys.Fs.rename(tmp, to)).ok()
     exists(to)

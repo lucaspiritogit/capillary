@@ -18,7 +18,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **14. systemd service, readiness message, --version and --help, and no token in the log**
 - [ ] **15. Installer for more distributions, and an uninstaller**
 - [ ] **16. Pulls: byte progress, no wait for the oldest layer, stop when the client leaves, shared layers once**
-- [ ] **17. Store the unpacked size of each layer, and count right**
+- [x] **17. Store the unpacked size of each layer, and count right**
 - [ ] **18. Limit the build cache by itself, and support --keep-storage**
 - [ ] **19. A cached COPY must not write its files again**
 - [ ] **20. One disk flush per pull or build instead of one per layer**

@@ -77,9 +77,10 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         end_chunks(conn)?
     } else if get && a == "images" && b == "json" {
         let out: Vec<str> = []
+        let sizes = Map.new<str, u64>()
         for l in by_id(some_images(filters(r)?)?) {
             let i = l.img.clone()
-            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${list(l.names)},\"RepoDigests\":${list(l.digests)},\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":${i.labels}}")
+            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${list(l.names)},\"RepoDigests\":${list(l.digests)},\"Created\":${epoch(i.created)},\"Size\":${image_size(i, mut sizes)},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":${i.labels}}")
         }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "build" && b == "prune" {
@@ -254,7 +255,7 @@ fn take_away(list: Vec<Image>, mut gone: Vec<str>) -> (Vec<str>, u64) needs { C,
     let used = used_layers()
     let freed: u64 = 0
     for l in layers {
-        if !used.contains(l) && !gone.contains(l) { freed = freed + tree_size("${ROOT}/layers/${l}"); drop_layer(l); gone.push(l.clone()) }
+        if !used.contains(l) && !gone.contains(l) { freed = freed + layer_size(l); drop_layer(l); gone.push(l.clone()) }
     }
     (rows, freed)
 }

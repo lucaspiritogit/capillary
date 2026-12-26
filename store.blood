@@ -4,7 +4,7 @@ namespace capillary
 pub const ROOT: str = "/var/lib/capillary"
 pub const SOCK: str = "/run/capillary.sock"
 
-/// An image under one name. `plat` is the platform it is for, such as `arm64`, and empty for this computer's own.
+/// An image under one name. `size` is that of the download, which counts for the ID of what is built on it. `plat` is the platform it is for, such as `arm64`, and empty for this computer's own.
 @derive(std.Json)
 pub struct Image {
     name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
@@ -269,14 +269,48 @@ pub fn lower_of(layers: Vec<str>) -> str needs { C } {
     out
 }
 
-/// Total size of the files under a folder.
-pub fn tree_size(path: str) -> u64 needs { std.sys.Fs } {
+/// Total size of the files under a folder. A file with several names counts once, and one with holes only for what it takes on the disk.
+pub fn tree_size(path: str) -> u64 needs { C, std.sys.Fs } {
+    let seen = Set.new<u64>()
+    size_below(path, mut seen)
+}
+
+fn size_below(path: str, mut seen: std.Set<u64>) -> u64 needs { C, std.sys.Fs } {
     let sum: u64 = 0
-    let entries = (try std.sys.Fs.list(path)).ok() ?? []
-    for e in entries {
-        if e.kind is .Dir { sum = sum + tree_size("${path}/${e.name}") } else {
-            if (try std.sys.Fs.lstat("${path}/${e.name}")) is .Ok(st) { sum = sum + st.len }
-        }
+    let st = Statx { mask: 0, block: 0, attrs: 0, links: 0, uid: 0, gid: 0, mode: 0, pad: 0, rest: [0; 28] }
+    for e in (try std.sys.Fs.list(path)).ok() ?? [] {
+        let at = "${path}/${e.name}"
+        if e.kind is .Dir { sum = sum + size_below(at, mut seen); continue }
+        if (try C.statx(-100, z(at), 256, 2047, mut st)) is .Err(_) { continue }
+        if st.links > 1 && !seen.insert(st.rest[0]) { continue }
+        // Some file systems keep small files in no block of their own.
+        sum = sum + if st.rest[1] > 4096 { std.num.min<u64>(st.rest[1], st.rest[2] * 512) } else { st.rest[1] }
+    }
+    sum
+}
+
+/// The same for a layer. It is counted when the layer is made, and for one from an older engine when somebody first asks.
+pub fn layer_size(key: str) -> u64 needs { C, std.sys.Fs } {
+    let path = "${ROOT}/layers/${key}"
+    let built: Option<u64> = try std.num.parse_u64(slurp("${path}.built") ?? "")
+    if built is .Some(n) { return n }
+    let k = kept(key)
+    if k.bytes == 0 {
+        k.bytes = tree_size(path)
+        if k.bytes > 0 { let _ = (try keep_forms(key, k)).ok() }
+    }
+    k.bytes
+}
+
+/// The size of an image with all of its layers, unpacked. `known` keeps those of the layers for the next image.
+pub fn image_size(i: Image, mut known: std.Map<str, u64>) -> u64 needs { C, std.sys.Fs } {
+    let sum: u64 = 0
+    let seen: Vec<str> = []
+    for l in i.layers {
+        if seen.contains(l) { continue }
+        seen.push(l.clone())
+        if !known.contains(l) { known.insert(l.clone(), layer_size(l)) }
+        sum = sum + (known.get(l) ?? 0)
     }
     sum
 }

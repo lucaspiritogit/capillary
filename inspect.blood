@@ -21,10 +21,10 @@ pub fn describe_container(s: Spec, size: bool) -> str needs { C, std.sys.Fs } {
 fn list_or_null(v: Vec<str>) -> str { if v.is_empty() { "null" } else { list(v) } }
 
 /// What a container wrote, and that together with its image.
-pub fn sizes_of(s: Spec) -> (u64, u64) needs { std.sys.Fs } {
+pub fn sizes_of(s: Spec) -> (u64, u64) needs { C, std.sys.Fs } {
     let own = tree_size("${cdir(s.id)}/upper")
     let all = own
-    for l in s.layers { all = all + tree_size("${ROOT}/layers/${l}") }
+    for l in s.layers { all = all + layer_size(l) }
     (own, all)
 }
 
@@ -57,12 +57,13 @@ fn host_config(s: Spec) -> str needs { C } {
 
 pub fn describe_image(i: Image) -> str needs { C, std.sys.Fs } {
     let known = all_names(i)
+    let sizes = Map.new<str, u64>()
     let layers: Vec<str> = []
     // Those that were built here have no digest until they are pushed.
     let comment = said_of(i.id, "comment")
     if comment.is_empty() { let past = past_of(i.id, i.created, i.layers.len()); if !past.is_empty() { comment = past[past.len() - 1].comment.clone() } }
     for l in i.layers { let k = kept(l); layers.push(if k.forms.is_empty() { "sha256:${sha(l).split(":")[1]}" } else { k.forms[0].diff.clone() }) }
-    "{\"Id\":${q(i.id)},\"RepoTags\":${list(known.names)},\"RepoDigests\":${list(known.digests)},\"Parent\":\"\",\"Comment\":${q(comment)},\"Author\":${q(said_of(i.id, "author"))},\"Created\":${q(i.created)},\"Size\":${i.size},\"Os\":\"linux\",\"Architecture\":${q(plat_of(i.plat).split("/")[0])}${if i.plat.contains("/") { ",\"Variant\":${q(i.plat.split("/")[1])}" } else { "" }},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${list(layers)}}}"
+    "{\"Id\":${q(i.id)},\"RepoTags\":${list(known.names)},\"RepoDigests\":${list(known.digests)},\"Parent\":\"\",\"Comment\":${q(comment)},\"Author\":${q(said_of(i.id, "author"))},\"Created\":${q(i.created)},\"Size\":${image_size(i, mut sizes)},\"Os\":\"linux\",\"Architecture\":${q(plat_of(i.plat).split("/")[0])}${if i.plat.contains("/") { ",\"Variant\":${q(i.plat.split("/")[1])}" } else { "" }},\"Config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${list(layers)}}}"
 }
 
 pub fn describe_engine() -> str needs { C, std.sys.Fs } {

@@ -532,7 +532,6 @@ In the calls that are there, these settings are refused by name:
 ### Known problems
 
 - **BuildKit does not see images that are only in Capillary.** It runs in a container of its own, so a `FROM my-base` that you built or loaded fails there with `pull access denied`. Capillary's own builder uses them: `DOCKER_BUILDKIT=0`, which `capillary build` sets. With Docker, both work.
-- `docker images` and `image inspect` show the size of the download, and not that of the unpacked files. `docker system df` shows real sizes.
 - If another program clears the whole firewall, published ports and the separation of networks are gone until Capillary is started again.
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
 - A container that is only on `--internal` networks cannot reach the published ports of other containers.

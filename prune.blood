@@ -252,7 +252,7 @@ pub fn prune_layers(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, st
         let path = "${ROOT}/layers/${e.name}"
         let made = if (try std.sys.Fs.lstat("${path}.built")) is .Ok(st) { st.modified.ns / 1000000000 } else { 0 }
         if !spared(want, made, "{}")? { continue }
-        freed = freed + tree_size(path)
+        freed = freed + layer_size(e.name)
         drop_layer(e.name)
         gone.push(e.name.clone())
     }
