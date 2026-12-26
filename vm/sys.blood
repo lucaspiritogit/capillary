@@ -180,9 +180,15 @@ pub fn write_file(path: str, text: str) needs { C } {
 pub fn run(argv: Vec<str>) needs { C } {
     if (C.fork() ?? -1) != 0 { return }
     for sig in [2i32, 13, 15, std.os.SIGCHLD] { let _ = C.signal(sig, 0) }
+    exec(argv, [])
+}
+
+/// Replaces this process by `argv` followed by `more`.
+pub fn exec(argv: Vec<str>, more: Vec<str>) needs { C } {
     provide { std.mem.Arena } {
         let a: Vec<u64> = []
         for s in argv { if (try std.ffi.CStr.from_str(s)) is .Ok(c) { a.push(c.as_ptr()) } }
+        for s in more { if (try std.ffi.CStr.from_str(s)) is .Ok(c) { a.push(c.as_ptr()) } }
         a.push(0)
         let _ = C.execv(z(argv[0]), a)
     }

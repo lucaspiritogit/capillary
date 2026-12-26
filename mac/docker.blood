@@ -7,7 +7,7 @@ pub struct Port { private_port: u16, public_port: u16 = 0, @std.Json(rename: "Ty
 
 @std.Json(rename_all: "PascalCase") @derive(std.Json)
 pub struct Container {
-    id: str, names: Vec<str>, image: str, state: str, status: str, created: i64, ports: Vec<Port>
+    id: str, names: Vec<str>, image: str, state: str, status: str, created: i64, ports: Vec<Port>, command: str = ""
     labels: Option<Map<str, str>> = .None
     mounts: Vec<Mount> = []
     network_settings: Joined = Joined {}
@@ -15,14 +15,18 @@ pub struct Container {
 }
 
 @std.Json(rename_all: "PascalCase") @derive(std.Json)
-pub struct Mount { @std.Json(rename: "Type") kind: str = "", name: str = "" }
+pub struct Mount { @std.Json(rename: "Type") kind: str = "", name: str = "", source: str = "", destination: str = "", @std.Json(rename: "RW") writable: bool = true }
 
 /// The networks a container is in, by name.
 @std.Json(rename_all: "PascalCase") @derive(std.Json)
 pub struct Joined { networks: Map<str, Member> = Map.new() }
 
-@derive(std.Json)
-pub struct Member {}
+@std.Json(rename_all: "PascalCase") @derive(std.Json)
+pub struct Member { @std.Json(rename: "IPAddress") address: str = "" }
+
+/// What the engine's computer has, which on a Mac is the virtual machine.
+@std.Json(rename_all: "PascalCase") @derive(Copy, std.Json)
+pub struct Machine { @std.Json(rename: "NCPU") cpus: u64 = 0, mem_total: u64 = 0 }
 
 @std.Json(rename_all: "PascalCase") @derive(std.Json)
 pub struct Image { id: str, repo_tags: Option<Vec<str>>, created: i64, size: u64 }
@@ -83,8 +87,35 @@ pub fn groups(list: Vec<Container>) -> Vec<Group> {
     out
 }
 
-pub fn project(c: Container) -> str {
-    if c.labels is .Some(l) { l.lookup("com.docker.compose.project") ?? "" } else { "" }
+pub fn project(c: Container) -> str { label(c, "com.docker.compose.project") }
+
+pub fn label(c: Container, name: str) -> str { if c.labels is .Some(l) { l.lookup(name) ?? "" } else { "" } }
+
+/// Whether any of `texts` contains what was typed into the search field.
+pub fn matches(texts: [str], find: str) -> bool {
+    let want = find.trim().lower()
+    for t in texts { if t.lower().contains(want) { return true } }
+    false
+}
+
+/// CPU use in tenths of a percent, and memory, of all these containers together.
+pub fn total(list: Vec<Container>) -> (u64, u64) {
+    let (cpu, mem) = (0u64, 0u64)
+    for c in list { if c.usage is .Some(u) { cpu += u.tenths ?? 0; mem += u.mem } }
+    (cpu, mem)
+}
+
+/// The volumes and networks of these containers, each once.
+pub fn volumes_of(list: Vec<Container>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in list { for m in c.mounts { if m.kind == "volume" && !out.contains(m.name) { out.push(m.name.clone()) } } }
+    out
+}
+
+pub fn networks_of(list: Vec<Container>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in list { for n in c.network_settings.networks.keys() { if !out.contains(n) { out.push(n.clone()) } } }
+    out
 }
 
 pub fn name_of(c: Container) -> str { if c.names.is_empty() { "" } else { c.names[0].replace("/", "") } }

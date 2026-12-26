@@ -52,11 +52,13 @@ if [ "$mac" ]; then
     sudo rm -rf "$app"
     sudo ditto vm/out/Capillary.app "$app"
     sudo ln -sf "$app/Contents/MacOS/capillary" "$app/Contents/MacOS/capillary-dashboard" /usr/local/bin/
-    sudo install -m 755 ./cap-docker /usr/local/bin/
+    sudo rm -f /usr/local/bin/cap-docker # what `capillary COMMAND` was before
     echo "Done. Start it with: capillary"
     exit
 fi
 blood pkg fetch
 blood build capillary.main -o ./capillary
-sudo install -m 755 ./capillary ./cap-docker /usr/local/bin/
+sudo install -m 755 ./capillary /usr/local/bin/
+sudo install -D -m 755 ./cli.sh /usr/local/lib/capillary/cli.sh
+sudo rm -f /usr/local/bin/cap-docker # what `capillary COMMAND` was before
 echo "Done. Start it with: sudo capillary"

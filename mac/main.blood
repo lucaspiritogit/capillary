@@ -11,6 +11,7 @@ enum Job {
     Images
     Volumes
     Networks
+    Machine
     Stats { id: str }
     /// A line for every change in the engine, for as long as the window is open.
     Events
@@ -34,8 +35,23 @@ struct Call {
     chunked: bool = false
 }
 
+/// What the window shows next to its sidebar.
+@derive(Copy, Eq) enum Page { Containers, Images, Volumes, Networks }
+
+@derive(Copy, Eq) enum Only { All, Running, Stopped }
+
 enum Msg {
     Tick
+    /// Opens a page, with the text to look for.
+    Go { page: Page, find: str }
+    Find { text: str }
+    /// Moves the keyboard to the search field.
+    Seek
+    Show { only: Only }
+    /// Opens or closes the details of a container or a Compose project.
+    Fold { key: str }
+    /// Opens a published port in the browser.
+    Browse { port: u16 }
     /// The window came to the front or left it, or has another size.
     Focus { front: bool }
     /// Socket `fd` has data, or was closed.
@@ -70,6 +86,12 @@ struct App {
     leaving: bool = false
     /// Published ports that could not be opened.
     problems: str = ""
+    page: Page = .Containers
+    find: str = ""
+    only: Only = .All
+    /// The containers whose details are shown, and the projects that are closed.
+    folds: Vec<str> = []
+    machine: Machine = Machine {}
     dark: bool = true
     front: bool = true
     containers: Vec<Container> = []
@@ -125,7 +147,7 @@ fn App.pulling(s: App) -> bool {
 fn App.sock(s: App) -> str { "${s.root}/capillary.sock" }
 
 /// Whether a request only looks, and nobody asked for it.
-fn looks(job: Job) -> bool { job is .Containers | .Images | .Volumes | .Networks | .Stats { .. } | .Events }
+fn looks(job: Job) -> bool { job is .Containers | .Images | .Volumes | .Networks | .Machine | .Stats { .. } | .Events }
 
 /// On a Mac, the engine's VM stops when nobody uses it, and any request to its socket starts it again. So the window looks at the
 /// engine through a second one, whose requests do not count. Linux does not have it. The first look goes to the engine itself, as
@@ -177,7 +199,7 @@ fn failed(mut s: App, job: Job, text: str) {
     match job {
         .Containers | .Images | .Volumes | .Networks => { s.trouble = text.clone(); s.stale = true }
         .Create { .. } | .Start | .Pull { run: true } => s.form_note = text.clone()
-        .Stats { .. } | .Events => {}
+        .Stats { .. } | .Events | .Machine => {}
         _ => s.note = text.clone()
     }
 }
@@ -198,6 +220,7 @@ fn refresh(mut s: App) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     send(mut s, "GET", "/images/json", "", .Images)
     send(mut s, "GET", "/volumes", "", .Volumes)
     send(mut s, "GET", "/networks", "", .Networks)
+    if s.machine.cpus == 0 { send(mut s, "GET", "/info", "", .Machine) }
 }
 
 fn create(mut s: App, pulled: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
@@ -298,6 +321,7 @@ fn finished(mut s: App, job: Job, body: str) needs { std.sys.Unix, std.sys.Net, 
             let .Ok(list) = (try std.json.decode<Vec<Network>>(body)) else { failed(mut s, job, "The engine sent a list of networks that cannot be read"); return }
             s.networks = move list
         }
+        .Machine => s.machine = std.json.decode<Machine>(body) ?? Machine {}
         .Stats { id } => {
             for c in mut s.containers {
                 // A container that has just stopped has no numbers.
@@ -340,6 +364,16 @@ fn hide_logs(mut s: App) {
 fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
     match move msg {
         .Tick => refresh(mut s)
+        .Go { page, find } => { s.page = page; s.find = find }
+        .Find { text } => s.find = text
+        .Seek => cmds.focus(ui.key("window").child("all").child("main").child("head").child("find"))
+        .Show { only } => s.only = only
+        .Fold { key } => if s.folds.contains(key) { s.folds.retain({ k => k != key }) } else { s.folds.push(key) }
+        .Browse { port } => {
+            let cmd = std.sys.command("/usr/bin/open")
+            std.sys.arg(mut cmd, "http://localhost:$port")
+            let _ = (try std.sys.Process.run(cmd)).ok()
+        }
         .Focus { front } => {
             s.dark = system_is_dark()
             if front && !s.front { refresh(mut s) }
@@ -418,7 +452,7 @@ pub fn main() -> u8 {
             mut s,
             { s, mut sh =>
                 sh.window_with(ui.app.MAIN, "Capillary", ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(960.0, 480.0)), close: .Ask }
+                    kind: .Standard { initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(800.0, 480.0)), close: .Ask }
                     theme: theme(s), capacity: 4096
                 })
                 sh.on_close(.Close)

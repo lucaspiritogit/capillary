@@ -108,17 +108,17 @@ await run(`fill('r-net','capd-open');fill('r-cmd',"sh -c 'sleep 1000'");
   {const a=$('g-ports').add('127.0.0.1','${WEB + 3}','80'),u=$('g-ports').add('127.0.0.1','${WEB + 3}','53');fill(u.querySelector('select'),'udp')}
   {const v=$('g-vols').add(),i=v.querySelectorAll('input');fill(i[0],'capd-form-data');fill(i[1],'/data')}
   $('g-env').add('A','x y');fill('r-restart','on-failure');fill('r-tries','4');R('rm').checked=true;audit()`)
-check('restart and remove exclude each other', true, await run("/cannot restart/.test($('rf').textContent)&&!/cap-docker/.test($('rl').textContent)"))
+check('restart and remove exclude each other', true, await run("/cannot restart/.test($('rf').textContent)&&!/capillary/.test($('rl').textContent)"))
 await run("R('rm').checked=false;audit()")
 const shown = await run("$('rl').textContent")
-check('the command', `cap-docker run -d --name capd-form --restart on-failure:4 --network capd-open -p 127.0.0.1:${WEB + 3}:80 -p 127.0.0.1:${WEB + 3}:53/udp -e 'A=x y' -v capd-form-data:/data ${IMG} sh -c 'sleep 1000'`, shown)
+check('the command', `capillary run -d --name capd-form --restart on-failure:4 --network capd-open -p 127.0.0.1:${WEB + 3}:80 -p 127.0.0.1:${WEB + 3}:53/udp -e 'A=x y' -v capd-form-data:/data ${IMG} sh -c 'sleep 1000'`, shown)
 await run("$('rf').requestSubmit()"); await until("!$('rd').open")
 const same = () => {
   const [i] = JSON.parse(docker('inspect', 'capd-form')); const sorted = (_, v) => v && typeof v == 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v
   return JSON.stringify([i.HostConfig, i.Config.Cmd, i.Config.Env, Object.keys(i.NetworkSettings.Networks), i.NetworkSettings.Ports, i.State.Status], sorted)
 }
 const form = same(); docker('rm', '-f', 'capd-form')
-execFileSync('sh', ['-c', shown.replace('cap-docker', 'docker')], {stdio: 'ignore', timeout: 30000})
+execFileSync('sh', ['-c', shown.replace('capillary', 'docker')], {stdio: 'ignore', timeout: 30000})
 check('the command does the same as the form', form, same())
 check('it runs', true, /"running"/.test(form) && /"MaximumRetryCount":4/.test(form) && /53\/udp/.test(form))
 
@@ -137,7 +137,7 @@ await run("fill('lw','pässword');$('lf').requestSubmit()"); await until("!$('ld
 for (let i = 0; i < 50 && !asked.some(a => /manifests.*ann/.test(a)); i++) await nap(100)
 check('the download brings the login', true, asked.some(a => /manifests.*ann:pässword/.test(a)))
 await run(`open_run('${R}/private/app')`)
-check('the command has the login, without the password', `cap-docker login -u ann ${R}\ncap-docker run -d ${R}/private/app`, await run("$('rl').textContent"))
+check('the command has the login, without the password', `capillary login -u ann ${R}\ncapillary run -d ${R}/private/app`, await run("$('rl').textContent"))
 check('the login is not stored', false, await run("JSON.stringify([{...localStorage},{...sessionStorage}]).includes('ssword')"))
 await run("clear_run();$('rd').close()"); reg.close()
 

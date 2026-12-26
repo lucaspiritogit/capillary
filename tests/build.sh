@@ -10,7 +10,7 @@ unset DOCKER_BUILDKIT BUILDX_BUILDER
 IMG=${IMG:-mirror.gcr.io/library/alpine:3.20}; NODE=${NODE:-mirror.gcr.io/library/node:22-alpine}
 docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
 docker buildx version >/dev/null 2>&1 || { echo "these checks need the buildx plugin"; exit 1; }
-SLOW=${SLOW:-1}; ROOT=/var/lib/capillary; CAP=$PWD/cap-docker; BOX=buildx_buildkit_capillary
+SLOW=${SLOW:-1}; ROOT=/var/lib/capillary; CAP=$PWD/cli.sh; BOX=buildx_buildkit_capillary
 pass=0; fail=0
 all=$(mktemp -d); export BUILDX_CONFIG=$all/buildx # so that the user's own list of builders stays as it is
 t() { timeout -k 1 $((60*SLOW)) "$@"; }
@@ -116,7 +116,7 @@ unpacked() { find "$d/image" -type f | while read -r f; do gzip -dcq "$f" 2>/dev
 check "the secret is not in the image" "0 0 yes" "$(docker history --no-trunc cap-build-node | hits very-secret) $(unpacked | hits "$(cat "$d/token")") $([ "$(unpacked | hits is-odd)" -gt 0 ] && echo yes)"
 check "a second build is reused" "yes" "$([ "$(kit -t cap-build-node --secret id=token,src="$d/token" "$d/app" | grep -c CACHED)" -ge 8 ] && echo yes)"
 file 'RUN --mount=type=secret,id=token wc -c </run/secrets/token'
-check "cap-docker sees that --secret needs BuildKit" "$(wc -c <"$d/token")" "$(t "$CAP" build --progress plain --no-cache --secret id=token,src="$d/token" "$d" 2>&1 | awk '$3 ~ /^[0-9]+$/ && NF == 3 {print $3}')"
+check "capillary sees that --secret needs BuildKit" "$(wc -c <"$d/token")" "$(t "$CAP" build --progress plain --no-cache --secret id=token,src="$d/token" "$d" 2>&1 | awk '$3 ~ /^[0-9]+$/ && NF == 3 {print $3}')"
 check "BuildKit's container"  "true $BOX" "$(docker inspect -f '{{.State.Running}} {{slice .Name 1}}' $BOX)"
 cp "$d/token" "$d/inline/"
 cat >"$d/inline/compose.yaml" <<P
@@ -219,7 +219,7 @@ has kit && (part kit kit_) >"$all/kit.out" &
 has wire && (part wire wire) >"$all/wire.out" &
 wait; cat "$all"/{same,kit,wire}.out 2>/dev/null
 has idle && (part idle idle)
-if [ -z "$had_box" ]; then docker buildx rm cap-docker >/dev/null 2>&1; docker rm -f $BOX >/dev/null 2>&1; docker volume rm ${BOX}_state >/dev/null 2>&1; fi
+if [ -z "$had_box" ]; then docker buildx rm capillary >/dev/null 2>&1; docker rm -f $BOX >/dev/null 2>&1; docker volume rm ${BOX}_state >/dev/null 2>&1; fi
 docker images --format '{{.Repository}}' 'cap-build-*' | sort -u | xargs -r docker rmi >/dev/null 2>&1 # of a part that broke off
 [ -z "$had_image" ] && docker rmi moby/buildkit:buildx-stable-1 >/dev/null 2>&1
 read -r pass fail < <(cat "$all"/*/count | awk '{p += $1; f += $2} END {print p+0, f+0}')
