@@ -793,6 +793,7 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         if pid <= 0 { break }
         if pid == desk.pid { collector_gone(mut desk, st.v != 0); continue }
         door_free(mut desk, pid, st.v != 0)
+        server_gone(pid, st.v != 0)
         let owner = slurp("${ROOT}/pids/${pid}")
         let .Some(id) = owner else { continue }
         output_ended(mut desk, id)

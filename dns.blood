@@ -5,6 +5,8 @@
 namespace capillary
 
 const NAMES: str = "/var/lib/capillary/dns.sock"
+/// Has the number of that process, so that the daemon notices when it dies.
+const NAMER: str = "/run/capillary.dns"
 
 /// How many questions of one container are answered at the same time. More have to wait, so a container that
 /// asks too much only holds up itself.
@@ -47,17 +49,34 @@ pub fn serve_names(pid: i32) needs { C, std.sys.Fs } fails { Fault } {
     fail fault(500, "could not serve container names")
 }
 
+/// Called when any child of the daemon has ended. If it was the server and did not end by itself, every running container has lost its
+/// names, so another one takes over. One that cannot work must not be started again and again without a pause.
+pub fn server_gone(pid: i32, broke: bool) needs { C, std.sys.Fs } {
+    if (slurp(NAMER) ?? "") != "${pid}" { return }
+    let _ = (try C.unlink(z(NAMER))).ok()
+    let me = C.getpid()
+    if !broke || (C.fork() ?? -1) != 0 { return }
+    end_with(me)
+    close_rest(-1, -1, -1)
+    let _ = C.usleep(50000)
+    if (try lock_nets()) is .Ok(_) { for id in running() { if asks(id) { let _ = (try serve_names(pid_of(id))).ok(); break } } }
+    C.exit_now(0)
+}
+
+/// True if a running container is on a network where containers have names. One without an address will ask by itself: before there is
+/// one, answers would come from 127.0.0.1.
+fn asks(id: str) -> bool needs { C, std.sys.Fs } {
+    let .Some(s) = load_spec(id) else { return false }
+    !addresses(id).is_empty() && endpoints(s).any({ e => custom(e.net) })
+}
+
 fn serve_all(door: i32) needs { C, std.sys.Fs } {
+    let _ = (try spit(NAMER, "${C.getpid()}")).ok()
     let home = C.open(z("/proc/self/ns/net"), O_RDONLY | O_CLOEXEC, 0) ?? -1
     let all: Vec<Served> = []
-    // Usually nobody is there yet. If an earlier server was killed, this one takes over. A container without an
-    // address will ask by itself: before there is one, answers would come from 127.0.0.1.
-    for id in running() {
-        let .Some(s) = load_spec(id) else { continue }
-        for e in endpoints(s) {
-            if custom(e.net) && !addresses(id).is_empty() { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) }; break }
-        }
-    }
+    // Usually nobody is there yet. If an earlier server was killed, this one takes over.
+    for id in running() { if asks(id) { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) } } }
+    let me = C.getpid()
     let buf: [u8; 4096] = [0; 4096]
     loop {
         let set: Vec<PollFd> = [pollfd(door)]
@@ -91,7 +110,7 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
                 if n > 0 {
                     let kid = C.fork() ?? -1
                     if kid == 0 {
-                        only(all, i, door)
+                        only(all, i, door, me)
                         let said = answer(all[i], buf[0..n.to_u64()], false)
                         if said.len() > 0 { let _ = (try C.sendto(all[i].udp, said, 0, from)).ok() }
                         C.exit_now(0)
@@ -103,7 +122,7 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
                 let conn = C.accept4(all[i].tcp, 0, 0, O_CLOEXEC) ?? -1
                 if conn >= 0 {
                     let kid = C.fork() ?? -1
-                    if kid == 0 { only(all, i, door); talk(all[i], conn); C.exit_now(0) }
+                    if kid == 0 { only(all, i, door, me); talk(all[i], conn); C.exit_now(0) }
                     if kid > 0 { all[i].busy.push(kid) }
                 }
                 if conn >= 0 { let _ = C.close(conn) }
@@ -127,8 +146,10 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
 }
 
 /// In a process that answers for one container: lets go of the others, whose networks would otherwise stay,
-/// and of `door`, where the next server would otherwise seem to be there still.
-fn only(all: Vec<Served>, mine: u64, door: i32) needs { C } {
+/// and of `door`, where the next server would otherwise seem to be there still. It also ends with the server `me`, because the next one
+/// could not open the port again.
+fn only(all: Vec<Served>, mine: u64, door: i32, me: i32) needs { C } {
+    end_with(me)
     let _ = C.close(door)
     for i in 0..all.len() { if i != mine { for fd in [all[i].life, all[i].udp, all[i].tcp] { let _ = C.close(fd) } } }
     let _ = C.alarm(20)
@@ -140,11 +161,14 @@ fn serve_one(id: str, pid: i32, home: i32) -> Served needs { C } fails { Fault }
     let ns = must(try C.open(z("/proc/${pid}/ns/net"), O_RDONLY | O_CLOEXEC, 0), "open network")?
     let _ = must(try C.setns(ns, NEWNET), "enter network")?
     let _ = C.close(ns)
-    let c = Served { id: id.clone(), life, udp: C.socket(2, 2 | O_CLOEXEC, 0) ?? -1, tcp: C.socket(2, 1 | O_CLOEXEC, 0) ?? -1 }
+    // 2048 is for not waiting: a client can be gone again before it is accepted.
+    let c = Served { id: id.clone(), life, udp: C.socket(2, 2 | O_CLOEXEC, 0) ?? -1, tcp: C.socket(2, 1 | O_CLOEXEC | 2048, 0) ?? -1 }
     // Staying in the container's network would send everybody's questions through it.
     if (try C.setns(home, NEWNET)) is .Err(_) { C.exit_now(1) }
     let at = sockaddr("127.0.0.11", 53)
     let done = try {
+        // The connections of an earlier server may not be quite over.
+        let _ = C.sockopt(c.tcp, 1, 2, Word { v: 1 }, 4)?
         for fd in [c.udp, c.tcp] {
             // The address only exists once the container brings up its loopback device (IP_FREEBIND).
             let _ = C.sockopt(fd, 0, 15, Word { v: 1 }, 4)?

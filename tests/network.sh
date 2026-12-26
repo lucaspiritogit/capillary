@@ -250,6 +250,35 @@ check "only one host network"    "1 1" "$(o=$(docker network create -d host capt
 docker network create --label capt=1 capt-p1 >/dev/null; docker network create capt-p2 >/dev/null
 check "network prune"            "capt-p1 capt-p2" "$(for o in label=capt "until=1h" "label!=capt=1"; do docker network prune -f --filter "$o" | grep -o 'capt-p[12]\|capt-in'; done | sort | xargs)"
 
+# ---- The process that answers for names dies
+docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1
+namer() { cat /run/capillary.dns 2>/dev/null; }
+# A name server for the outside, which knows every name.
+cat >"$d/dns.py" <<'P'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.9", 53))
+while True:
+    q, a = s.recvfrom(999); end = q.index(0, 12) + 5; four = q[end - 3] == 1
+    s.sendto(q[:2] + b"\x81\x80\0\1\0" + bytes([four]) + bytes(4) + q[12:end] + (b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4\xc0\0\2\7" if four else b""), a)
+P
+python3 -I "$d/dns.py" & fake=$!
+cat >"$d/names.py" <<'P'
+import socket, time
+end = time.time() + 20
+for name in ("capt-n2", "outside.example"):
+    while time.time() < end:
+        try: print(socket.gethostbyname(name)); break
+        except OSError: time.sleep(.02)
+P
+for i in 1 2; do t run -d --init --name capt-n$i --network capt-4 --dns 127.0.0.9 --dns-option timeout:1 -v "$d:/t:ro" "$IMG" sleep 999 >/dev/null; done
+got=; seen=; for i in 1 2 3 4 5; do
+  p=$(namer); seen="$seen$p "; kill -9 "$p"; s=$(date +%s%N); while [ -d "/proc/$p" ]; do sleep .02; done; o=$(t exec capt-n1 python3 -I /t/names.py | xargs)
+  [ $((($(date +%s%N)-s)/1000000)) -lt $((1000*SLOW)) ] && got="$got$o "; done
+check "names are back within a second" "$(for i in 1 2 3 4 5; do echo "$(addr capt-n2 capt-4) 192.0.2.7"; done | xargs) from 5" "${got}from $(echo $seen | tr ' ' '\n' | sort -u | grep -c .)"
+p=$(namer); docker rm -f capt-n1 capt-n2 >/dev/null
+check "the last container takes it along" "gone 0" "$(until_ "[ -d /proc/${p:-self} ] || echo gone" gone) $(until_ 'namer | wc -w' 0)"
+kill $fake
+
 # ---- After the engine
 stop KILL; check "a crash leaves rules" "yes" "$([ "$( (iptables-save) | grep -c CAPILLARY)" -gt 0 ] && echo yes)"
 start; check "the next start removes them" "" "$(rules | diff "$d/before" - )"
