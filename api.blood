@@ -419,9 +419,27 @@ fn host_path(path: str) -> str needs { C, std.sys.Fs } fails { Fault } {
     // Others, such as Testcontainers, take the path from the address where they reached the engine, which on a Mac is the Mac's.
     if on_mac() && path.ends_with("/.capillary/capillary.sock") { return SOCK }
     if path.starts_with(vdir("")) { return vdir(volume_name(sub(path, vdir("").len(), path.len()))?) }
-    // In the VM on a Mac, any other folder would be the VM's own and not the Mac's.
-    if exists("/run/on-mac") && path != "/Users" && !path.starts_with("/Users/") { fail fault(400, "cannot mount ${path}: on a Mac, only folders below /Users can be mounted") }
-    path.clone()
+    if on_mac() { mac_path(path)? } else { path.clone() }
+}
+
+/// Where a folder of the Mac is in the VM, without links, because one can lead to a folder that is the VM's own and not the Mac's.
+/// The end of the path may not be there yet. The guest's init script shares these folders, and links /tmp and /var/folders to them.
+fn mac_path(path: str) -> str needs { C, std.sys.Fs } fails { Fault } {
+    let at = path.clone()
+    let rest = ""
+    loop {
+        if (try std.sys.Fs.resolve(at)) is .Ok(real) {
+            let full = "${real}${rest}"
+            for d in ["/Users", "/private/tmp", "/private/var/folders"] { if full == d || full.starts_with("${d}/") { return full } }
+            break
+        }
+        // A link to something that the VM does not have.
+        if (try std.sys.Fs.lstat(at)).is_ok() { break }
+        let up = std.path.parent(at) ?? "/"
+        rest = "${sub(at, if up == "/" { 0 } else { up.len() }, at.len())}${rest}"
+        at = up
+    }
+    fail fault(400, "cannot mount ${path}: on a Mac, only what is in /Users, /tmp or /var/folders can be mounted")
 }
 
 fn merge(base: Vec<str>, over: Vec<str>) -> Vec<str> {

@@ -8,6 +8,7 @@ pub const SYS_MOUNT_SETATTR: i64 = 442
 const O_PATH: i32 = 0x200000
 /// The kind of file system that /proc is.
 pub const PROC: u64 = 0x9fa0
+const FUSE: u64 = 0x65735546
 const NS_NET: i32 = 0x40000000
 /// Docker's default capability set. With MKNOD in it, a container can make device files. The rules of its group say which ones
 /// work. On a computer that cannot have such rules, all that it can write to is mounted with `nodev`, and then none do.
@@ -250,7 +251,10 @@ pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
     for b in binds {
         if b.src == "tmpfs" { held.push(-1); continue }
         if !b.sub.is_empty() { held.push(hold_inside(b)?); continue }
-        held.push(must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?)
+        let tree = must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?
+        // Since the container was made, somebody can have put a link there that leads to a folder of the VM. The Mac's are on virtiofs.
+        if on_mac() && volume_of(b).is_empty() && b.src != SOCK && !is_on(tree.to_i32(), FUSE) { fail fault(400, "cannot mount ${b.src}: it is not a folder of the Mac any more") }
+        held.push(tree)
     }
     held
 }

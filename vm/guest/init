@@ -5,7 +5,7 @@ data=/var/lib/capillary
 /bin/busybox --install -s
 mount -t devtmpfs dev /dev
 exec </dev/hvc0 >/dev/hvc0 2>&1
-mkdir -p /proc /sys /run /dev/pts /Users $data
+mkdir -p /proc /sys /run /dev/pts /dev/shm /Users /private/tmp /private/var/folders $data
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t cgroup2 cgroup /sys/fs/cgroup
@@ -52,6 +52,11 @@ echo "$run" >$data/run
 guest grow $data || echo "capillary guest: could not use all of the disk"
 
 mount -t virtiofs users /Users || off "could not mount /Users"
+mount -t virtiofs tmp /private/tmp || off "could not mount /private/tmp"
+mount -t virtiofs folders /private/var/folders || off "could not mount /private/var/folders"
+# As on the Mac, where these are links too. The engine follows them.
+ln -s /private/tmp /tmp
+ln -s /private/var/folders /var/folders
 # With this, the kernel hands programs for Intel processors to Apple's Rosetta. F opens it now, because containers do not have the
 # file. The mask lets through both kinds of programs, with a fixed address and without. An emulator can also be added later.
 mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc

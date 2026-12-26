@@ -249,10 +249,8 @@ fn configure(guest: str, dir: str, log: i32, line: str, card: i32, o: Options) -
     Mac.set_hard(second, Mac.init_hard(Mac.alloc(class("VZMACAddress")), text(CARD)))
     Mac.set_network(c, Mac.with(list(net), second))
 
-    let users = Mac.init_shared(Mac.alloc(class("VZSharedDirectory")), url("/Users"), false)
-    let share = Mac.init_tag(Mac.alloc(class("VZVirtioFileSystemDeviceConfiguration")), text("users"))
-    Mac.set_share(share, Mac.init_share(Mac.alloc(class("VZSingleDirectoryShare")), users))
-    let shares = list(share)
+    // Not all of /private, which also has the settings and databases of macOS.
+    let shares = Mac.with(Mac.with(list(share("users", "/Users")), share("tmp", "/private/tmp")), share("folders", "/private/var/folders"))
     if rosetta() is .Some(r) { shares = Mac.with(shares, r) }
     Mac.set_shares(c, shares)
 
@@ -262,6 +260,14 @@ fn configure(guest: str, dir: str, log: i32, line: str, card: i32, o: Options) -
     // This is also where macOS refuses a program without the entitlement.
     if !Mac.validate(c, mut error) { die("macOS refuses this VM: ${if error is .Some(e) { explain(e) } else { "" }}") }
     c
+}
+
+/// A folder of the Mac for the guest, whose init script mounts it by its tag.
+fn share(tag: str, path: str) -> Obj needs { C, Mac } {
+    let dir = Mac.init_shared(Mac.alloc(class("VZSharedDirectory")), url(path), false)
+    let share = Mac.init_tag(Mac.alloc(class("VZVirtioFileSystemDeviceConfiguration")), text(tag))
+    Mac.set_share(share, Mac.init_share(Mac.alloc(class("VZSingleDirectoryShare")), dir))
+    share
 }
 
 /// The folder with Apple's Rosetta for Linux, which runs programs for Intel processors in the guest. The guest's init script looks for
