@@ -93,6 +93,8 @@ check "no port for the dashboard" "" "$(/usr/sbin/lsof -nP -a -p "$pid" -iTCP -s
 check "context is not selected" "default" "$(docker context show)"
 o=$(limit 5 "$BIN" --dashboard 8000 2>&1); check "dashboard port refused" "1 1" "$? $(echo "$o" | grep -c '^capillary: usage')"
 o=$(limit 5 "$BIN" --dashboard off 2>&1); check "second start refused" "1 1" "$? $(echo "$o" | grep -c '^capillary: already running')"
+check "a command" "a  b 7" "$(limit 20 "$BIN" run --rm "$IMG" sh -c 'echo "a  b"; exit 7') $?"
+check "a command without the Docker CLI" "1 127" "$(o=$(grep -v '^PATH=' cli.sh | PATH=/usr/bin:/bin sh -s ps 2>&1); c=$?; echo "$(echo "$o" | grep -c 'need the Docker CLI') $c")"
 t run -d --name web -p $PORT:80 -p $LOW:80 "$IMG" python3 -c "$(cat "$d/server.py")" >/dev/null
 until_ok listens $PORT; check "port opens" 0 $?
 until_ok curl -s -m 5 "http://127.0.0.1:$PORT/"
@@ -313,6 +315,10 @@ now=$(app 0.3); until_ok ended "$now"; check "it ends if its window goes while i
 ended "$now" || kill "$now"
 now=$(app 4); until_ok ended "$now"; check "it ends with its window" "0 capillary: ready capillary: stopping" "$? $(xargs <"$HOME/.capillary/vm/capillary.log")"
 ended "$now" || kill "$now"
+
+check "a command starts the engine" bridge "$(limit 20 "$BIN" network ls -q -f name=bridge --format '{{.Name}}')"
+pid=$(/usr/sbin/lsof -t "$HOME/.capillary/capillary.sock" | head -1); check "which then goes on" 0 "$(sleep 1; kill -0 "$pid"; echo $?)"
+stop
 
 pass=$(grep -c '^ok ' "$d/results"); fail=$(grep -c '^FAIL ' "$d/results")
 echo "$pass passed, $fail failed"; [ "$fail" == 0 ]

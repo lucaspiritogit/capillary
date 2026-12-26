@@ -477,7 +477,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <div class="card"><table id="it" aria-labelledby="hi" aria-busy="true">
 <colgroup><col><col style="width:160px"><col style="width:166px"><col style="width:140px"><col style="width:100px"><col style="width:190px"><col style="width:186px"></colgroup>
 <thead><tr><th data-sort="name">Name<th data-sort="tag">Tag<th>ID<th data-sort="created">Created<th data-sort="size">Size<th data-sort="used">Used by<th><span class="sr">Actions</span></thead><tbody></tbody></table>
-<div class="empty" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>No images yet</h2><p>Pull one by name, or build your own with <code>cap-docker build -t my-app .</code></p><button id="pull2">Pull an image</button></div>
+<div class="empty" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>No images yet</h2><p>Pull one by name, or build your own with <code>capillary build -t my-app .</code></p><button id="pull2">Pull an image</button></div>
 <div class="empty" id="inone" hidden><svg aria-hidden="true"><use href="#search"/></svg><h2>Nothing matches</h2><p></p><button id="iclear">Clear search</button></div></div>
 <p class="note" id="inote" hidden>Pulled layers count with their compressed download size, so they take more room on disk.<span> The total is approximate, because layers that images share are counted once for each image.</span></p>
 </section>
@@ -1649,7 +1649,7 @@ function audit(all){
   $('rl').classList.toggle('dim',!!first);copy_run.setAttribute('aria-disabled',!!first);
   defaults();return first}
 
-const commands=()=>{const p=plan();return[p.first,p.args].filter(Boolean).map(a=>'cap-docker '+a.map(quote).join(' ')).join('\n')};
+const commands=()=>{const p=plan();return[p.first,p.args].filter(Boolean).map(a=>'capillary '+a.map(quote).join(' ')).join('\n')};
 const image_ok=v=>/^[a-zA-Z0-9][\w.\/:@-]*$/.test(v)&&!/\.\.|\/\//.test(v);
 const port_ok=v=>/^\d{1,5}$/.test(v)&&+v>0&&+v<65536;
 const ip_ok=v=>/^\d{1,3}(\.\d{1,3}){3}$/.test(v)&&v.split('.').every(n=>n<256);

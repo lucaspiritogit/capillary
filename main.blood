@@ -2,12 +2,26 @@
 /// Each connection gets its own short-lived process, so a crash there cannot stop the engine.
 namespace capillary
 
+/// Where `install.sh` puts it.
+const CLI: str = "/usr/local/lib/capillary/cli.sh"
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { C, std.os.Libc, std.sys.SystemFs } {
+        let args = std.os.args()
+        if !args.is_empty() && !args[0].starts_with("-") { return command(args) }
         try { daemon()?; 0 } catch {
             Fault { msg, .. } => { std.sys.Stdio.eprintln("capillary: ${msg}"); 1 },
         }
     }
+}
+
+/// `capillary ps` and the like. The script takes the place of this process.
+fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
+    let argv: Vec<str> = ["sh", CLI]
+    for a in args { argv.push(a.clone()) }
+    let _ = exec("/bin/sh", argv, own_env())
+    std.sys.Stdio.eprintln("capillary: could not start /bin/sh")
+    127
 }
 
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
@@ -179,7 +193,7 @@ fn start_options() -> u16 needs { C } fails { Fault } {
             if (port == 0 && v != "off") || port > 65535 { fail fault(400, "--dashboard needs a port number or off") }
         } else if args[i] == "--insecure-registry" {
             if v.is_empty() || v.starts_with("-") || v.contains("/") || v.contains("@") { fail fault(400, "--insecure-registry needs the name of a registry, such as registry.lan:5000, and not ${if v.is_empty() { "nothing" } else { v }}") }
-        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--insecure-registry HOST[:PORT]]...") }
+        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps") }
         i = i + 2
     }
     port.to_u16()

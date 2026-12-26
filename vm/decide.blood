@@ -7,7 +7,7 @@ pub struct Options { app: bool = false, dashboard: bool = true, insecure: Vec<st
 
 pub struct Refused { why: str }
 
-const USAGE: str = "usage: capillary [--memory SIZE] [--cpus NUMBER] [--disk SIZE] [--sleep SECONDS|off] [--sync ordered|full] [--dashboard off] [--insecure-registry HOST[:PORT]]..."
+const USAGE: str = "usage: capillary [--memory SIZE] [--cpus NUMBER] [--disk SIZE] [--sleep SECONDS|off] [--sync ordered|full] [--dashboard off] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps"
 /// The size of a new disk. It takes up only what is written to it.
 pub const NEW_DISK: u64 = 65536
 

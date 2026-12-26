@@ -1,5 +1,7 @@
 #!/bin/sh
-# The normal Docker CLI, pointed at Capillary. On Linux, uses sudo when this user cannot reach the engine.
+# `capillary COMMAND` runs this: the normal Docker CLI, pointed at Capillary. On Linux, it uses sudo when this user cannot reach the engine.
+PATH=$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin
+command -v docker >/dev/null || { echo "capillary: commands need the Docker CLI, which is not installed. Capillary's README says how to install it alone." >&2; exit 127; }
 if [ "$(uname)" = Darwin ]; then
     sock=$HOME/.capillary/capillary.sock sudo=
 else
@@ -22,7 +24,7 @@ fi
 # Without `default-load`, an image would stay inside of BuildKit. This only writes down a name for the builder, and fails if it is
 # there already. The first build downloads BuildKit, and starts it as the container buildx_buildkit_capillary.
 if [ -z "$BUILDX_BUILDER" ]; then
-    BUILDX_BUILDER=cap-docker
-    $sudo docker buildx create --name cap-docker --node capillary --driver docker-container --driver-opt default-load=true "unix://$sock" >/dev/null 2>&1
+    BUILDX_BUILDER=capillary
+    $sudo docker buildx create --name capillary --node capillary --driver docker-container --driver-opt default-load=true "unix://$sock" >/dev/null 2>&1
 fi
 exec $sudo env DOCKER_BUILDKIT="$kit" BUILDX_BUILDER="$BUILDX_BUILDER" docker -H "unix://$sock" "$@"

@@ -22,7 +22,7 @@ blood pkg fetch
 blood build vm.main -o "$bin/capillary"
 (cd ../mac && blood pkg fetch && blood build dashboard.main -o "$bin/capillary-dashboard")
 cp Info.plist "$app/Contents/"
-cp guest/out/Image guest/out/initrd AppIcon.icns "$app/Contents/Resources/"
+cp guest/out/Image guest/out/initrd AppIcon.icns ../cli.sh "$app/Contents/Resources/"
 {
     echo "The Linux system inside Capillary is made of files from these Alpine Linux 3.25 packages, unchanged."
     echo "Their source is at https://gitlab.alpinelinux.org/alpine/aports, in the branch 3.25-stable."

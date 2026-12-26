@@ -23,6 +23,9 @@ docker context inspect capillary >/dev/null 2>&1 && verb=update
 [ $$verb = create ] && docker buildx create --name capillary --node capillary --driver docker-container --driver-opt default-load=true \"unix://$$1\" >/dev/null 2>&1
 why=$$(docker context $$verb capillary --description Capillary --docker \"host=unix://$$1\" 2>&1) || echo \"capillary: no docker context: $$why\" >&2"
 
+/// Starts the engine so that it outlives the terminal, and holds nothing that the command's caller waits for.
+const ENGINE: str = "mkdir -p -m 700 \"$${1%/vm/*}\" \"$${1%/*}\"; set -m; nohup \"$$0\" --dashboard off >\"$$1\" 2>&1 </dev/null &"
+
 /// macOS takes back no memory from a VM that runs. So the VM stops while nobody needs it. `Stopping` is only on the way there.
 @derive(Copy, Eq) enum Mood { Starting, Awake, Stopping, Asleep }
 
@@ -47,8 +50,31 @@ why=$$(docker context $$verb capillary --description Capillary --docker \"host=u
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {
-    provide { C, Mac, objc.BlockSys, std.os.Libc } { boot(std.os.args()) }
+    let args = std.os.args()
+    provide { C, Mac, objc.BlockSys, std.os.Libc } { if !args.is_empty() && !args[0].starts_with("-") { command(args) } else { boot(args) } }
     1
+}
+
+/// `capillary ps` and the like. Starts the engine first if it does not run, without a window.
+fn command(args: Vec<str>) needs { C, std.os.Libc, std.sys.Env } {
+    let me = std.os.self_path() ?? ""
+    let log = "${std.os.env("HOME") ?? ""}/.capillary/vm/capillary.log"
+    let sock = "${std.os.env("HOME") ?? ""}/.capillary/capillary.sock"
+    let nothing = [pollfd(-1)]
+    let tries: u32 = 0
+    while !answers(sock) {
+        if tries == 0 { run(["/bin/sh", "-c", ENGINE, me.clone(), log.clone()]) }
+        tries += 1
+        if tries > 200 { die("the engine does not start. $log may say why") }
+        let _ = (try C.poll(mut nothing, 50)).ok()
+    }
+    exec(["/bin/sh", "${me[0..me.rfind("/") ?? 0]}/../Resources/cli.sh"], args)
+}
+
+fn answers(sock: str) -> bool needs { std.os.Libc } {
+    let fd = try { std.os.unix_connect(sock)? } catch { std.os.Errno { .. } => return false }
+    std.os.close_quiet(move fd)
+    true
 }
 
 fn boot(args: Vec<str>) needs { C, Mac, objc.BlockSys, std.os.Libc, std.sys.Env } {
