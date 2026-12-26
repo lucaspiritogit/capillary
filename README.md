@@ -38,7 +38,7 @@ cap-docker rm -f web
 
 Containers need Linux, so Capillary runs its engine in a small Linux virtual machine. It starts in about half a second. You need no other Docker engine, only the `docker` command if you want to use it.
 
-You need a Mac with Apple silicon, macOS 15 or newer, the Xcode command line tools 16.3 or newer, and GitHub's [`gh`](https://cli.github.com), signed in to an account that can read this repository. The build downloads Capillary's Linux kernel with it. There is no download of the app yet. There are two ways to build it:
+You need a Mac with Apple silicon, macOS 15 or newer, the Xcode command line tools 16.3 or newer, and GitHub's [`gh`](https://cli.github.com), signed in to an account that can read this repository. The build downloads the parts of Capillary's Linux system with it. There is no download of the app yet. There are two ways to build it:
 
 - **As a command:** `./install.sh` asks for your password, to copy it into `/usr/local`. Then run `capillary`, without `sudo`, and leave it running. It opens the window. Closing the window leaves the containers running, and `capillary-dashboard` opens it again. `capillary --dashboard off` starts without it, and Ctrl-C stops everything.
 - **As an app:** with Blood installed, `vm/package.sh` writes `vm/out/Capillary.dmg`. Drag Capillary to Applications. The app starts the engine, and closing its window or quitting it stops the engine and the containers. It asks first if any are running.
@@ -81,7 +81,7 @@ Give them to `capillary`, or write them into `~/.capillary/options`, which the a
 
 #### The kernel of the virtual machine
 
-The virtual machine has a kernel of its own: Linux 7.3.10 with two small patches and only what containers and Apple's virtual devices need. It is 23 MB, starts without modules, and is part of the [releases](https://github.com/lucaspiritogit/capillary/releases) of this repository. `vm/guest/build.sh` downloads it and compares it with the hash in `vm/kernel/release.sha256`.
+The virtual machine has a kernel of its own: Linux 7.3.10 with two small patches and only what containers and Apple's virtual devices need. It is 23 MB, starts without modules, and is part of the [releases](https://github.com/lucaspiritogit/capillary/releases) of this repository. `vm/guest/build.sh` downloads it and compares it with the hash in `vm/kernel/release.sha256`. The programs next to it come from Alpine Linux. Their packages are in a release too, because Alpine deletes old versions.
 
 - **What the patches do:** one is for `fsync`, as described above. The other is for processors: one without work goes to sleep, and waking up a virtual one takes a detour through macOS. That is longer than a database needs for a small answer. So it first waits up to 50 microseconds for more work, but only while its last pauses were about that short. An idle container does not cause this. A database under load does, and then takes more of the Mac's processors but answers more requests: on an M2 Pro, Postgres went from 53,000 to 154,000 reads per second with four clients, and from about 165,000 to 230,000 with sixteen. `vm/kernel/idle-spin.patch` explains why this is safe.
 - **Build it yourself:** `vm/kernel/build.sh` on ARM64 Linux, which takes a few minutes. It checks the source from kernel.org, applies all patches in that folder, and refuses lines of `config` that have no effect. Copy `vm/kernel/out/kernel-*.gz` to `vm/guest/out/apk`, and its `.sha256` over `vm/kernel/release.sha256`. The same versions of the compiler and the other tools give the same file.
