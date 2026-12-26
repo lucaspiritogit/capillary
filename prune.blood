@@ -68,7 +68,7 @@ pub fn wanted(s: Spec, want: Vec<(str, Vec<str>)>) -> bool needs { C, std.sys.Fs
             } else if f.0 == "id" { if s.id.starts_with(v) { hit = true }
             } else if f.0 == "status" { let (state, _) = state_of(s); if state == v { hit = true }
             } else if f.0 == "health" { if health_of(s) == v { hit = true }
-            } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && sub(s.image_id, 7, s.image_id.len()).starts_with(v)) { hit = true }
+            } else if f.0 == "ancestor" { if s.image == canonical(v) || s.image_id == v || (v.len() >= 12 && s.image_id.starts_with("sha256:${v}")) { hit = true }
             } else if f.0 == "label" { if !labelled(s.labels, v) { hit = false }
             } else if f.0 == "before" { if age(s) < (std.num.parse_i64(v) ?? 0) { hit = true }
             } else if f.0 == "since" { if age(s) > (std.num.parse_i64(v) ?? 0) { hit = true }
