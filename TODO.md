@@ -35,7 +35,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **31. ONBUILD, symbolic --chmod, character patterns and escape in the own builder**
 - [ ] **32. Let BuildKit use images that exist only in Capillary**
 - [x] **33. Dashboard: disk use and clean-up**
-- [ ] **34. Dashboard: a shell in a container**
+- [x] **34. Dashboard: a shell in a container**
 - [ ] **35. Less work while idle or busy: dashboard refresh, DNS answers, firewall writes, health checks**
 - [x] **36. Reach containers by name in the browser: NAME.capillary.localhost**
 - [ ] **37. Images as mounts, --platform for save, load, history and inspect, and API version 1.48**

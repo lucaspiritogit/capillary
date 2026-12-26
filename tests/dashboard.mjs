@@ -102,7 +102,8 @@ check('only those go', 'capd-data capd-kept', docker('volume', 'ls', '-qf', 'nam
 const docker_df = () => Object.fromEntries(docker('system', 'df', '--format', '{{.Type}}|{{.Size}}|{{.Reclaimable}}').split('\n').map(l => {
   const [kind, ...n] = l.split('|'); return [kind, n.map(t => { const [, v, u] = /^([\d.]+)(\w+)/.exec(t); return v * {B: 1, kB: 1e3, MB: 1e6, GB: 1e9}[u] })] }))
 const near = (a, b) => Math.abs(a - b) <= Math.max(a, b) / 100
-const asked_df = () => run("performance.getEntriesByType('resource').filter(e=>e.name.endsWith('/system/df')).length")
+const asked_df = () => run('asked')
+await run("asked=0;{const f=fetch;fetch=(p,...a)=>{if(p=='/system/df')asked++;return f(p,...a)}}")
 const only = names => run(`for(const l of $('cl').querySelectorAll('label'))l.firstChild.checked=${JSON.stringify(names)}.some(n=>l.textContent.startsWith(n+' '));ask.draw()`)
 const clean_up = label => run(`press($('dt'),'${label}')`)
 docker('run', '--name', 'capd-gone', IMG, 'dd', 'if=/dev/zero', 'of=/big', 'bs=1M', 'count=3'); docker('create', '--name', 'capd-wake', '--init', IMG, 'sleep', '1000')
@@ -132,7 +133,7 @@ docker('rm', '-f', 'capd-wake')
 
 // ---- Networks
 await go('networks')
-await run("$('nc').click();fill('nn','capd-net');fill('ns','10.99.7.0/24');$('no').checked=true;$('nf').requestSubmit()"); await until("row('nt','capd-net')")
+await run("$('nc').click();fill('nn','capd-net');fill('ns','10.99.7.0/24');$('no').checked=true;$('nf').requestSubmit()"); await until("row('nt','capd-net')&&!$('nd').open")
 check('create a network', '10.99.7.0/24 true', docker('network', 'inspect', '-f', '{{(index .IPAM.Config 0).Subnet}} {{.Internal}}', 'capd-net'))
 await run("$('nc').click();fill('nn','capd-net');$('nf').requestSubmit()"); await until("$('ne').textContent")
 check('a taken name is refused in the dialog', true, await run("$('nd').open&&/already exists/.test($('ne').textContent)&&$('nn').getAttribute('aria-invalid')=='true'"))
@@ -186,7 +187,7 @@ await run("clear_run();$('rd').close()"); reg.close()
 await go('containers/' + await id('capd-one')); await until("info&&!$('ph').hidden&&$('health').children.length>6")
 check('networks with addresses', 'bridge ' + is('{{.NetworkSettings.IPAddress}}', 'capd-one'), await run("$('nets').querySelector('a').textContent+' '+$('nets').querySelector('code').textContent"))
 check('mounts', '/data Volume capd-data #volumes/capd-data', await run("$('mounts').firstChild.textContent+' '+$('mounts').lastChild.textContent+' '+$('mounts').querySelector('a').getAttribute('href')"))
-check('ports link to their page', `http://127.0.0.1:${WEB + 1}/ 1`, await run("$('facts').querySelector('a').href+' '+$('facts').querySelectorAll('a').length"))
+check('ports link to their page', `http://127.0.0.1:${WEB + 1}/ 1`, await run("$('facts').querySelector('a[title]').href+' '+$('facts').querySelectorAll('a[title]').length"))
 check('a link by name with --domains only', '1 http://capd-one.capillary.localhost:8000/ 1', await run(`(()=>{
   const at=()=>$('facts').querySelectorAll('a').length,had=stats.domains,out=[];for(const d of[0,8000,0]){stats.domains=d;paint();out.push(d?[...$('facts').querySelectorAll('a')].at(-1).href:at())}stats.domains=had;paint();return out.join(' ')})()`))
 check('health results', true, await run("/Healthy/.test($('health').textContent)&&/echo fine/.test($('health').textContent)&&/Passed after [1-9]\\d* ms/.test($('health').textContent)"))
@@ -212,11 +213,42 @@ check('a line in such a colour', 'rgb(1, 2, 3)', await run(`(()=>{
 await run("stamps.click()")
 check('no errors in the console', [], b.errors.filter(e => !/(401|404|409) \(/.test(e)))
 
+// ---- The shell
+const text = () => run('sh.t.text()'), row_is = t => until(`sh.t.text().split('\\n').includes(${JSON.stringify(t)})`)
+const ctrl = k => key(k, {modifiers: 2, text: undefined}), say = async t => { for (const c of t) await key(c == '\n' ? 'Enter' : c) }
+const shells = () => docker('exec', 'capd-one', 'sh', '-c', 'ps | grep -c "[s]leep 77"; true')
+// Health checks have a process of the engine too, now and then, so the fewest of some moments count.
+const quiet = async () => { let n = engines(); for (let i = 0; i < 25; i++) { await nap(100); n = Math.min(n, engines()) } return n }
+await b.send('Page.navigate', {url: 'about:blank'}); await nap(1000); const before = await quiet()
+await load(); await go('containers/' + await id('capd-one')); await run("$('t-shell').click()"); await until("sh?.state=='live'&&/[#$] ?$/m.test(sh.t.text())")
+check('the shell gets the keys', 'si', await run('document.activeElement.id'))
+await say('echo $((6*7))\n'); await row_is('42'); check('a shell', true, true)
+await say('stty size\n'); await row_is(await run("sh.t.rows.length+' '+sh.t.cols")); check('its size', true, true)
+await b.size(1100, 700); await until('sh.t.rows.length<28'); await nap(1000); await say('clear; stty size\n'); await row_is(await run("sh.t.rows.length+' '+sh.t.cols")); check('it follows the window', true, true)
+await say('sleep 77\n'); for (let i = 0; i < 50 && shells() != '1'; i++) await nap(100)
+await ctrl('c'); await say('echo b""ack\n'); await row_is('back'); check('Ctrl-C', '0', shells())
+await say('vi /new\n'); await until("/new/.test(sh.t.text().split('\\n').at(-1))"); await say('ihello'); await key('Escape'); await say('yyp'); await until("sh.t.text().startsWith('hello\\nhello\\n~')"); await say(':wq\n')
+await until("sh.t.text().includes('b\"\"ack')"); check('vi, and the screen as it was after it', 'hello\nhello', docker('exec', 'capd-one', 'cat', '/new'))
+await run("(()=>{const d=new DataTransfer;d.setData('text','echo pa\\x1b[201~sted');$('si').dispatchEvent(new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true}))})()"); await say('\n')
+await until("/^pa\\[201~sted$/m.test(sh.t.text())"); check('what is pasted has no control characters', true, true)
+await say("printf '\\033[38:2::1:2:3mhi\\033[m <b>x</b> \\033]52;c;eA==\\007'; echo\n"); await until("$('sp').lastChild.textContent.includes('hi <b>x</b> ')")
+check('colours, and no markup', 'rgb(1, 2, 3) 0', await run("[...$('sp').querySelectorAll('span')].find(e=>e.textContent=='hi').style.color+' '+$('sp').querySelectorAll('b').length"))
+await key('Escape'); check('Escape stays in the shell', true, await run("!$('panel').hidden&&sh.state=='live'"))
+await run("$('t-info').click()"); await run("$('t-shell').click()"); check('it stays while the details are open', 'live', await run('sh.state'))
+await key('Tab', {modifiers: 8}); check('Shift Tab leaves it', false, await run("$('sb').contains(document.activeElement)&&document.activeElement.id=='si'"))
+await run("$('si').focus()"); await say('exit 3\n'); await until("/ended with code 3/.test($('ss').textContent)"); check('its end', false, await run("$('sn').hidden"))
+await run("$('sn').click()"); await until("sh?.state=='live'&&/[#$] ?$/m.test(sh.t.text())"); await say('sleep 77\n'); for (let i = 0; i < 50 && shells() != '1'; i++) await nap(100)
+await b.send('Page.navigate', {url: 'about:blank'}); let on; for (let i = 0; i < 10 && ((on = await quiet()) > before || shells() != '0'); i++);
+check('a closed page ends the shell, and leaves no engine process', `0 ${before}`, shells() + ' ' + Math.max(on, before))
+await load(); await b.size(1280, 900); await go('containers/' + await id('capd-again') + '/shell'); await until("sh?.state=='live'"); docker('rm', '-f', 'capd-again')
+await until("sh.state=='ended'&&/removed|ended/i.test($('ss').textContent)"); check('a shell in a container that goes', true, true)
+await go('containers/' + await id('capd-stop') + '/shell'); await until("info"); check('no shell without a running container', 'Start the container to open a shell in it. true', await run("$('ss').firstChild.textContent+' '+(sh==null)"))
+
 // ---- Every view at five widths, light and dark: nothing sticks out, and everything has a name for a screen reader
 if (SHOTS) mkdirSync(SHOTS, {recursive: true})
 await run("document.querySelectorAll('.toast .icon').forEach(b=>b.click())")
 const one = await id('capd-one'), shop = await id(`${P}-web-1`)
-const views = {containers: '', images: '', volumes: '', networks: '', disk: '', ['containers/' + shop]: 'details', ['containers/' + one + '/logs']: 'log', form: 'form'}
+const views = {containers: '', images: '', volumes: '', networks: '', disk: '', ['containers/' + shop]: 'details', ['containers/' + one + '/logs']: 'log', ['containers/' + one + '/shell']: 'shell', form: 'form'}
 const wide = [], mute = new Set
 for (const [w, h, mobile] of [[1280, 1000], [900, 800], [830, 800], [390, 844, true], [320, 640, true]]) {
   await b.size(w, h, SHOTS && w > 320 ? 1.5 : 1, mobile)

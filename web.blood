@@ -12,8 +12,9 @@ pub fn admit(conn: i32, r: Req, token: str) -> bool needs { C } fails { std.os.E
         return false
     }
     // Browsers say which page a call comes from. Nothing but the dashboard's own may make one.
+    // A WebSocket has to say it: browsers let every page open one to any address.
     let origin = header(r.head, "origin")
-    if !origin.is_empty() && origin != "http://${host}" {
+    if (!origin.is_empty() || is_socket(r)) && origin != "http://${host}" {
         send_last(conn, 403, "text/plain", "wrong origin\n")?
         return false
     }
@@ -21,7 +22,7 @@ pub fn admit(conn: i32, r: Req, token: str) -> bool needs { C } fails { std.os.E
         write_all(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nContent-Length: ${PAGE.len()}\r\n\r\n${PAGE}")?
         return false
     }
-    if !knows(r.head, token) {
+    if !(if is_socket(r) { socket_knows(r.head, token) } else { knows(r.head, token) }) {
         send_last(conn, 401, "application/json", "{\"message\":\"missing or wrong dashboard token\"}")?
         return false
     }

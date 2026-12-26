@@ -395,6 +395,7 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 - **Containers:** CPU and memory with a line for the last 2 minutes, health, search, sorting, and buttons to start, stop, pause, restart and remove.
 - **Compose projects:** their containers stand together below the project's name, with buttons for the whole project. Starting and stopping keeps the order of `depends_on` and waits for health checks, as Compose does. Removing a project keeps its volumes, unless you tick them.
 - **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve, and so does its [name](#names-in-the-browser) with `--domains`. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
+- **Shell:** a terminal in a running container, next to its log. `vi`, `less` and `top` work in it. It uses `bash` if the image has it, or else `sh`, and ends when you close the details or the page. Shift and Tab leaves it for keyboard users.
 - **Images:** pull with progress for each layer, see which containers use an image, and clean up untagged ones.
 - **Volumes and networks:** see which containers use them, create, remove, and clean up unused ones. Before a volume goes, the page says that its data is lost. When it cleans up, it only takes volumes with a name if you pick them.
 - **Disk:** how much room images, containers, volumes and the build cache take, as `docker system df` counts it, and what can go. Each kind has a button of its own, which first lists what it would remove. The page also warns when less than a tenth of the disk is free.
@@ -403,7 +404,7 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 
 It works on a phone-sized window, in light and dark, and with the keyboard alone. Press `?` for the shortcuts. The lines start when you open the page, because the engine keeps no history.
 
-The page only answers on this computer, and only with the token from the link. Treat that link like a root password. Change the port with `sudo capillary --dashboard 8000`, or turn the page off with `--dashboard off`.
+The page only answers on this computer, and only with the token from the link. Treat that link like a root password. A shell also needs the token, and only opens for the page itself, not for other websites. Change the port with `sudo capillary --dashboard 8000`, or turn the page off with `--dashboard off`.
 
 It can run next to Docker. It has its own socket, and keeps its files in `/var/lib/capillary`.
 
@@ -461,6 +462,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `http.blood` | A small HTTP server |
 | `build.blood` | Building images from a Dockerfile |
 | `caches.blood` | `RUN --mount` in it, and the caches that stay |
+| `socket.blood` | WebSockets, for the shell of the dashboard and for `attach/ws` |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
 | `settings.blood` | Limits, capabilities and other options of a container, and refusing the rest |
 | `run.blood` | Namespaces, overlayfs, devices, starting and stopping |
@@ -527,7 +529,6 @@ Capillary speaks version 1.44 of the [Docker Engine API](https://docs.docker.com
 | Calls | Used by |
 |---|---|
 | `GET /images/search` | `docker search` |
-| `GET /containers/{id}/attach/ws` | Web pages. The dashboard has a way of its own |
 | `GET /distribution/{name}/json` | Swarm, and some tools that look at an image before they pull it |
 | `POST /session`, `POST /grpc` | A BuildKit inside of the engine. buildx sees that there is none, and starts one in a container |
 | `PUT /volumes/{name}` | Cluster volumes |

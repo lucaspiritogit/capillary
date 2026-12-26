@@ -150,6 +150,8 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         fail fault(404, "No such container: ${std.text.join(p, "/")}")
     } else if a == "containers" && p.len() == 3 {
         return container_call(conn, r, find(b)?, c, mut carry)?
+    } else if get && a == "containers" && p.len() == 4 && c == "attach" && p[3] == "ws" {
+        return container_call(conn, r, find(b)?, "attach/ws", mut carry)?
     } else if a == "volumes" {
         volume_call(conn, r, b)?
     } else if a == "networks" && p.len() < 4 {
@@ -610,6 +612,15 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
         hijack(conn, r, s.tty)?
         follow(conn, s, move view, true, mut carry)
         return true
+    } else if what == "attach/ws" {
+        if !flag(r, "stream") { fail fault(501, "capillary does not support attaching a WebSocket without stream=1 yet") }
+        if !param(r, "detachKeys").is_empty() { fail fault(501, "capillary does not support detachKeys for a WebSocket yet") }
+        let view = open_view(s, RAW, flag(r, "logs"), Wish { out: flag(r, "stdout"), err: flag(r, "stderr") })?
+        // As in Docker, a page gets both streams as they are, without a label on each piece.
+        view.tty = true
+        let raw = open_socket(conn, r, flag(r, "stdin"), mut carry)?
+        follow(raw, s, move view, true, mut carry)
+        return true
     } else if r.method == "POST" && what == "resize" {
         resize(pid_of(s.id), r)
         send(conn, 200, json, "")?
@@ -719,6 +730,14 @@ fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) 
         send(conn, 200, "application/json", "")?
         return false
     }
+    if what == "ws" {
+        if r.method != "GET" { fail fault(405, "this address needs a WebSocket") }
+        if !e.tty { fail fault(400, "an exec over a WebSocket needs a terminal: create it with Tty") }
+        let pid = pid_ready(e.container)?
+        let raw = open_socket(conn, r, e.stdin, mut carry)?
+        serve_exec(raw, e, pid, path, true, mut carry)?
+        return true
+    }
     if what != "start" { fail fault(501, "capillary does not support this exec call yet") }
     let c = std.json.Cursor.new(r.body.view_of())
     let pid = pid_ready(e.container)?
@@ -729,14 +748,18 @@ fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) 
         return false
     }
     hijack(conn, r, e.tty)?
-    if (try run_exec(conn, e, pid, path, mut carry)) is .Err(f) {
+    serve_exec(conn, e, pid, path, false, mut carry)?
+    true
+}
+
+fn serve_exec(conn: i32, e: Exec, pid: i32, path: str, hang_up: bool, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    if (try run_exec(conn, e, pid, path, hang_up, mut carry)) is .Err(f) {
         // The answer has begun, so an error can only go where the program's own would. The container may just have ended.
         spit("${path}.exit", "126")?
         write_all(conn, frame(e.tty, 2, "${f.msg}\n").view_of())?
     }
     // The time without a build begins with the end of one.
     if exists("${ROOT}/due/sleep-${e.container}") { if load_spec(e.container) is .Some(s) { plan_rest(s) } }
-    true
 }
 
 /// Runs one more program inside a container, with these files or a terminal. Returns a helper process that
@@ -830,8 +853,9 @@ fn run_detached(e: Exec, target: i32, path: str) needs { C, std.sys.Fs } fails {
     if !why.is_empty() { fail fault(500, why) }
 }
 
-/// Runs one more program inside a running container and streams it over the connection.
-fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault } {
+/// Runs one more program inside a running container and streams it over the connection. With `hang_up`, its terminal goes away
+/// together with the client, as when somebody closes the window of one. That ends a shell.
+fn run_exec(conn: i32, e: Exec, target: i32, path: str, hang_up: bool, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault } {
     let i = Pair { r: -1, w: -1 }
     let o = Pair { r: -1, w: -1 }
     let x = Pair { r: -1, w: -1 }
@@ -872,6 +896,7 @@ fn run_exec(conn: i32, e: Exec, target: i32, path: str, mut carry: std.bytes.Byt
             let n = if gone { 0 } else { C.read(client, mut buf) ?? 0 }
             if n > 0 { if input >= 0 { let _ = (try write_all(input, buf[0..n.to_u64()])).ok() } } else {
                 client = -1
+                if hang_up && e.tty { let _ = C.close(pty); break }
                 if input >= 0 && !e.tty { let _ = C.close(input); input = -1 }
             }
         }
