@@ -157,17 +157,21 @@ capillary run --rm my-app
 
 There are two builders:
 
-- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The Docker CLI prints a deprecation note each time, which you can ignore.
-- **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, `ONBUILD`, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
+- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, `ONBUILD`, heredocs, `# escape=`, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, patterns such as `[a-c]*` and, with `--parents`, `**`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The options `--add-host`, `--ulimit`, `--shm-size`, `--memory`, those for processors, and `--network` with a network of yours hold for each `RUN` step. `--cache-from` takes names of images, but only layers on this computer are used again. Stages that the target does not need are skipped, and mistakes such as an unknown target or a wrong tag are reported before the first step. The Docker CLI prints a deprecation note each time, which you can ignore.
+- **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
 
 ```sh
 DOCKER_BUILDKIT=1 capillary build -t my-app .
 capillary build -t my-app --secret id=token,src=token.txt .   # an option that only BuildKit has is enough
 ```
 
+`capillary build` also takes BuildKit if there is a file such as `app.Dockerfile.dockerignore` next to the Dockerfile, or if that asks for another syntax. The own builder refuses such a file by name, so nothing that it should keep out gets into an image. With `docker build` or Compose, it can only see that if your `.dockerignore` does not leave out the file itself. `--progress`, `--provenance=false` and `--sbom=false` mean nothing to the own builder, so they are left out, with a note.
+
 The first such build downloads BuildKit (114 MB) and starts it as the container `buildx_buildkit_capillary`. Nothing of it is there before. Idle it takes about 80 MB of memory, so the engine stops it after five minutes without a build. The next build starts it again, which takes about a second, and finds its cache in a volume. BuildKit's container is privileged, as with Docker. To remove it with its cache, run `capillary buildx rm capillary`.
 
-With both builders, unchanged steps are reused. `capillary builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `capillary buildx prune -a` does it for BuildKit.
+On Linux, this BuildKit gets the certificates that your computer trusts, read-only, and the proxy settings that Capillary itself was started with, such as `https_proxy`. So it also works behind a company's proxy that signs connections again. Both are read again each time BuildKit starts, and no other container gets them. Your `RUN` steps do not get them either: use `--build-arg https_proxy=...` for those, and a secret for the certificates. A proxy at `localhost` or `127.0.0.1` cannot be reached from a container, so BuildKit does without it. Give Capillary an address that containers can reach.
+
+With both builders, unchanged steps are reused. After `--no-cache`, the new results are the ones that count. `capillary builder prune -a` clears those of the own builder that no image uses, and its caches from `RUN --mount=type=cache`. `capillary buildx prune -a` does it for BuildKit.
 
 **With plain `docker build`** and the buildx plugin, BuildKit runs in the same way, but it keeps the image to itself unless you add `--load`. To avoid that, make a builder with the name of your Docker context, before you make the context. On a Mac, Capillary does this when it creates its context:
 
@@ -554,7 +558,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **`--platform` for `save`, `load`, `push` and `image inspect`.** The Docker CLI wants a newer version of the API for those. They work on all platforms of an image.
 - **These options of `docker run`:** `--gpus`, `--cgroup-parent`, `--userns` other than `host`, `--runtime` other than `runc`, `--storage-opt`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--oom-kill-disable`, `--link-local-ip`, `--isolation`, `--umask`, `--volume-driver` other than `local`, and `--link` on the default network. `--memory-swappiness` only works with cgroup v1, and `--blkio-weight-device` depends on the disk's scheduler.
 - **Mounts of an image** (`--mount type=image`), which came with a later version of Docker's API, and mount propagation other than `rprivate`.
-- **In Capillary's own builder:** options for limits, extra hosts, security or a cache from another image, `RUN --mount` with a secret or SSH key, `ONBUILD`, `ADD` from Git, and another `# syntax`. [BuildKit](#build-an-image) does all of these.
+- **In Capillary's own builder:** the options `--security-opt`, `--cgroup-parent` and `--squash`, a cache from another image or a registry, `RUN --mount` with a secret or SSH key, `ADD` from Git or with an archive in xz or bzip2 format, `ADD --chmod` with an archive, exceptions such as `--exclude=!name`, heredocs behind `ONBUILD`, and another `# syntax`. [BuildKit](#build-an-image) does all of these but `--squash`.
 - **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
 - **User namespaces, running without root, and SELinux.** See [Security](#security).
 - **On macOS:** a file with [settings](#settings), Macs with an Intel processor, and ports on IPv6 addresses.
@@ -583,7 +587,7 @@ In the calls that are there, these settings are refused by name:
 | `POST /containers/create` | The options above, `NetworkDisabled`, `KernelMemoryTCP`, lists of your own for `MaskedPaths` and `ReadonlyPaths`, `BindOptions` other than `CreateMountpoint`, `Mounts` of the types `npipe` and `cluster`, `GwPriority` and `DriverOpts` of a network |
 | `POST /containers/{id}/update` | Everything but the restart policy and the limits for memory, processors and processes |
 | `POST /commit` | A config in the body. `changes` works |
-| `POST /build` | `remote`, `extrahosts`, `cachefrom`, `memory`, `memswap`, `cpushares`, `cpusetcpus`, `cpuperiod`, `cpuquota`, `shmsize`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
+| `POST /build` | `remote`, `cachefrom` other than plain names, `networkmode=container:ID`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
 | `POST /build/prune` | `keep-storage`, and filters other than `until` and labels |
 | `POST /volumes/create` | `Driver` other than `local`, `DriverOpts`, `ClusterVolumeSpec` |
 | `POST /networks/create` | See [Networking](#networking) |

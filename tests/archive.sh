@@ -87,6 +87,7 @@ check "missing image"        "1"          "$(says 'No such image' save -o "$d/c.
 import() {
 got=$(t import -c 'ENV K=v' -c 'CMD ["/bin/x"]' -m 'my note' "$a/files" t/imported:1)
 check "import"               "$got from outside [K=v] [/bin/x] my note" "$(id t/imported:1) $(inside t/imported:1 /etc/motd) $(look t/imported:1 '{{.Config.Env}} {{.Config.Cmd}} {{.Comment}}')"
+check "import with ONBUILD"    "[RUN x]"    "$(t import -c 'ONBUILD RUN x' "$a/files" t/imported:7 >/dev/null; look t/imported:7 '{{.Config.OnBuild}}')"
 check "import from a pipe"   "from outside" "$(t import - t/imported:2 <"$a/files-gzip" >/dev/null; inside t/imported:2 /etc/motd)"
 check "import for another processor" "$OTHER" "$(t import --platform linux/$OTHER "$a/files" t/imported:3 >/dev/null; look t/imported:3 '{{.Architecture}}')"
 check "import of a container" "yes"       "$(t create --name arcexp "$IMG" >/dev/null; t export arcexp | t import - t/imported:4 >/dev/null; t rm arcexp >/dev/null; run t/imported:4 echo yes)"

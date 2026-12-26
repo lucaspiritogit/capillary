@@ -342,7 +342,10 @@ file 'COPY secret /';        check "dockerignore" "1" "$(b "$d" | grep -c 'no su
 file 'RUN --mount=type=ssh true'
 check "unsupported is refused" "1"       "$(b "$d" | grep -c 'does not support RUN --mount=type=ssh .*DOCKER_BUILDKIT=1')"
 file 'RUN true'
-for o in "--add-host a:1.2.3.4" "--ulimit nofile=77" "--cpuset-cpus 0" "--cgroup-parent x" "--cache-from x"; do out=$(b $o "$d"); check "build refused: $o" "1 1" "$? $(echo "$out" | grep -c 'capillary .*support')"; done
+for o in "--security-opt x" "--network container:x" "--cgroup-parent x" "--cache-from type=registry,ref=x"; do out=$(b $o "$d"); check "build refused: $o" "1 1" "$? $(echo "$out" | grep -c 'capillary .*support')"; done
+file 'RUN echo $(grep 1.2.3.4 /etc/hosts) $(ulimit -n) $(grep Cpus_allowed_list /proc/self/status)'
+check "build --add-host, --ulimit, --cpuset-cpus" "1" "$(b --add-host a:1.2.3.4 --ulimit nofile=77 --cpuset-cpus 0 --cache-from x "$d" | tr '\t' ' ' | grep -c '^1.2.3.4 a 77 Cpus_allowed_list: 0')"
+file 'RUN true'
 check "build refused: --platform windows/amd64" "1 1" "$(out=$(b --platform windows/amd64 "$d"); echo "$? $(echo "$out" | grep -c 'only runs Linux')")"
 check "build --pull"         "1"         "$(b --pull "$d" | grep -c "^Pulling $IMG")"
 file 'HEALTHCHECK --interval=1m30s --retries=5 CMD ["true"]\nSTOPSIGNAL SIGQUIT'; b -t capillary-e2e:h "$d" >/dev/null

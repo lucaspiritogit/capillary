@@ -676,6 +676,13 @@ fn health_config(h: Option<Health>, signal: str) -> str {
     out
 }
 
+/// The part of an image's `Config` that only counts for builds from it.
+fn build_config(i: Image) -> str {
+    let out = if i.onbuild.is_empty() { "" } else { ",\"OnBuild\":${list(i.onbuild)}" }
+    if !i.shell.is_empty() { out.push(",\"Shell\":${list(i.shell)}") }
+    out
+}
+
 /// The height and width that a client wants for a new terminal, or nothing.
 fn console_size(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
     let .Some(v) = c.opt_field("ConsoleSize")? else { return [] }

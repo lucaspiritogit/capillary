@@ -29,6 +29,7 @@ pub fn parse_ref(name: str) -> Ref fails { Fault } {
         if tag == "latest" { tag = sub(rest, c + 1, rest.len()) }
         rest = sub(rest, 0, c)
     }
+    if !name.contains("@") && (tag.contains(":") || tag.contains("/")) { fail fault(400, "invalid image name") }
     if hub && !rest.contains("/") { rest = "library/${rest}" }
     Ref { host, repo: rest, tag }
 }
@@ -144,6 +145,7 @@ fn read_config(text: str, name: str, cid: str, said: str) -> (Image, Vec<str>) f
         env: strs(c, "Env")?, entrypoint: strs(c, "Entrypoint")?, cmd: strs(c, "Cmd")?,
         cwd: c.str_or("WorkingDir", "")?, user: c.str_or("User", "")?, labels, ports: keys(c, "ExposedPorts")?, volumes: keys(c, "Volumes")?,
         health: health_in(c, strs(c, "Shell")?)?, stop_signal: c.str_or("StopSignal", "")?, plat: noted(plat),
+        onbuild: strs(c, "OnBuild")?, shell: strs(c, "Shell")?,
     }
     (img, inside)
 }
@@ -325,7 +327,7 @@ fn unpack_in(fd: i32, l: Layer, dir: str, recipe: i32) -> Got needs { C } fails 
     let _ = must(try C.chroot(z(dir)), "chroot")?
     let _ = must(try C.chdir(z("/")), "chdir")?
     let _ = C.umask(0)
-    unpack_from(fd, l, "/", false, recipe)?
+    unpack_from(fd, l, "/", false, recipe, [])?
 }
 
 /// How an archive is compressed, by its first bytes. What a registry or a client says about that can be wrong.
@@ -394,14 +396,14 @@ pub fn digest_of(mut h: std.crypto.Sha256) -> str {
 pub const MADE_HERE: str = "made here"
 
 /// Unpacks an archive below `into`. With `keep_kind`, a folder and a file never replace each other. `recipe` is where
-/// to write how to make a layer's archive again, or -1.
-pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32) -> Got needs { C } fails { Fault } {
+/// to write how to make a layer's archive again, or -1. An `owner`, which is a user and a group, gets all of it.
+pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32, owner: Vec<u32>) -> Got needs { C } fails { Fault } {
     let h = std.crypto.Sha256.new()
     let inner = std.crypto.Sha256.new()
     let o = opener()
     let layer = !l.digest.is_empty()
     let checked = layer && l.digest != MADE_HERE
-    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer, into: into.clone(), keep_kind, recipe: recipe_to(recipe) }
+    let w = Untar { tar: reader(), fed: 0, out: -1, cur: tar.Header.file("", 0), layer, into: into.clone(), keep_kind, recipe: recipe_to(recipe), owner: owner.clone() }
     let buf: [u8; 65536] = [0; 65536]
     let total: u64 = 0
     let plain: Vec<u8> = []
@@ -444,7 +446,7 @@ pub fn unpack_from(fd: i32, l: Layer, into: str, keep_kind: bool, recipe: i32) -
 /// bytes of the current file that came.
 struct Untar {
     tar: tar.Reader, fed: u64, out: i32, cur: tar.Header, layer: bool, into: str, keep_kind: bool, recipe: Recipe, told: u64 = 0,
-    before: Vec<u8> = [], attrs: Vec<(str, Vec<u8>)> = [], open: bool = false, folders: Vec<(str, i64)> = [], devices: u64 = 0, labels: Vec<str> = [], held: u64 = 0,
+    before: Vec<u8> = [], attrs: Vec<(str, Vec<u8>)> = [], open: bool = false, folders: Vec<(str, i64)> = [], devices: u64 = 0, labels: Vec<str> = [], held: u64 = 0, owner: Vec<u32> = [],
 }
 
 fn reader() -> tar.Reader { tar.Reader.with_options(tar.Options { validate_paths: false, skip_root_entry: false, max_pax_bytes: 1048576, max_metadata_bytes: 1048576 }) }
@@ -502,6 +504,7 @@ fn Untar.push(mut w: Untar, data: [u8]) needs { C } fails { Fault } {
                 w.open = true
                 w.held = 0
                 header.path = std.path.normalize("${w.into}/${std.path.normalize("/${header.path}")}")
+                if !w.owner.is_empty() { header.uid = w.owner[0].to_u64(); header.gid = w.owner[1].to_u64() }
                 w.out = entry(header, w.layer, w.into, w.keep_kind)?
                 w.cur = move header
                 if w.out >= 0 && w.cur.size > 0 { w.recipe.file(w.cur.path, w.cur.size)? }

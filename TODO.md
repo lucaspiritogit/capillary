@@ -8,8 +8,8 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **4. Restart the container DNS server when it dies**
 - [ ] **5. Stop, kill, rm -f and exit codes must work on a full disk**
 - [ ] **6. Protect the engine and its log collector from the OOM killer**
-- [ ] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
-- [ ] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
+- [x] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
+- [x] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
 - [ ] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
 - [ ] **10. Repair the network after another program flushes the firewall**
 - [ ] **11. Large port ranges: network setup without the argument limit, and one rule per range**
@@ -22,17 +22,17 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **18. Limit the build cache by itself, and support --keep-storage**
 - [ ] **19. A cached COPY must not write its files again**
 - [ ] **20. One disk flush per pull or build instead of one per layer**
-- [ ] **21. Builder: check the whole file first, and skip stages that the target does not need**
+- [x] **21. Builder: check the whole file first, and skip stages that the target does not need**
 - [ ] **22. Options of network create, and address pools**
 - [ ] **23. Mount propagation (rslave, rshared) and bind-recursive**
 - [ ] **24. Upgrade the engine without stopping containers**
-- [ ] **25. Builder: extra hosts, limits, shm size and custom networks**
+- [x] **25. Builder: extra hosts, limits, shm size and custom networks**
 - [ ] **26. Logging options compress, tag, labels, env and mode=non-blocking**
 - [x] **27. New DNS servers for running containers after a change of Wi-Fi or VPN**
 - [ ] **28. --link on the default network, and rm --link**
 - [ ] **29. Complete container and exec inspect and stats, and refuse fields that are dropped today**
 - [ ] **30. GET /distribution, docker search, and Docker's own answers for plugins and swarm**
-- [ ] **31. ONBUILD, symbolic --chmod, character patterns and escape in the own builder**
+- [x] **31. ONBUILD, symbolic --chmod, character patterns and escape in the own builder**
 - [ ] **32. Let BuildKit use images that exist only in Capillary**
 - [ ] **33. Dashboard: disk use and clean-up**
 - [ ] **34. Dashboard: a shell in a container**
@@ -42,7 +42,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **38. macvlan networks**
 - [ ] **39. Volumes on block devices and network shares (driver_opts type, o, device)**
 - [ ] **40. Dashboard: browse, download and upload files of containers and volumes**
-- [ ] **41. BuildKit behind a proxy: use this computer's certificates and proxy settings**
+- [x] **41. BuildKit behind a proxy: use this computer's certificates and proxy settings**
 
 ## Later
 

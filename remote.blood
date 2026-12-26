@@ -44,6 +44,37 @@ fn is_local(host: str) -> bool {
 /// only so for this computer and for the registries that the engine was started with.
 fn is_open(host: str) -> bool needs { C } { is_local(host) || insecure_registries().contains(host) }
 
+/// The container of the BuildKit that `capillary build` starts.
+const BUILDKIT: str = "buildx_buildkit_capillary"
+
+/// The certificates that this computer trusts, in one file, whose place depends on the distribution. curl reads the same variables.
+fn trusted() -> str needs { C } {
+    let own = own_env()
+    let all = [sub(e, (e.find("=") ?? 0) + 1, e.len()) for e in own if e.starts_with("CURL_CA_BUNDLE=") || e.starts_with("SSL_CERT_FILE=")]
+    for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"] { all.push(p.clone()) }
+    for p in all { if p.starts_with("/") && !(slurp(p) ?? "").is_empty() { return p.clone() } }
+    ""
+}
+
+/// BuildKit downloads by itself, so it gets the proxy settings and the certificates that the engine's own downloads use. This happens
+/// at each start, because they can change. No other container gets them. What the user has set for the builder stays.
+/// On a Mac, the engine's VM has neither a proxy nor other certificates than BuildKit itself.
+pub fn equip(mut s: Spec) needs { C } {
+    if s.name != BUILDKIT || on_mac() { return }
+    let had = [lower(sub(e, 0, e.find("=") ?? e.len())) for e in s.env]
+    for e in own_env() {
+        let eq = e.find("=") ?? 0
+        if eq == 0 || eq + 1 == e.len() || !PROXIES.contains(" ${sub(e, 0, eq)} ") || had.contains(lower(sub(e, 0, eq))) { continue }
+        // A proxy that only listens on this computer itself cannot be reached from a container.
+        let host = host_of(sub(e, (e.find("@") ?? eq) + 1, e.len()))
+        if !lower(e).starts_with("no_proxy=") && (is_local(host) || host.starts_with("[::1]")) { continue }
+        s.env.push(e.clone())
+    }
+    let list = trusted()
+    let at = "/etc/ssl/certs/ca-certificates.crt"
+    if !list.is_empty() && !s.binds.any({ b => at == b.dst || at.starts_with("${b.dst}/") }) { s.binds.push(Bind { src: list, dst: at.clone(), ro: true }) }
+}
+
 /// A value for curl's configuration.
 fn quote(name: str, value: str) -> str fails { Fault } {
     for b in std.bytes.of_str(value) { if b < 32 || b == 127 { fail fault(502, "a value for the registry has a control character") } }

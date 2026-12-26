@@ -6,12 +6,15 @@ pub const SOCK: str = "/run/capillary.sock"
 /// The same as in package.blood.
 pub const VERSION: str = "0.0.1"
 
-/// An image under one name. `plat` is the platform it is for, such as `arm64`, and empty for this computer's own.
+/// An image under one name. `onbuild` are the lines of a Dockerfile that a build from this image runs first, and `shell` is what its
+/// `RUN` lines use, if that is not the usual one. `plat` is the platform it is for, such as `arm64`, and empty for this computer's own.
 @derive(std.Json)
 pub struct Image {
     name: str, id: str, digest: str, layers: Vec<str>, size: u64, created: str,
     env: Vec<str>, entrypoint: Vec<str>, cmd: Vec<str>, cwd: str, user: str, labels: str, ports: Vec<str>, volumes: Vec<str> = [],
     health: Option<Health> = .None, stop_signal: str = "", plat: str = "",
+    @std.Json(omit_empty) onbuild: Vec<str> = [],
+    @std.Json(omit_empty) shell: Vec<str> = [],
 }
 
 /// `anon` marks a volume that was made only for this container. For files in memory, `src` is `tmpfs` and

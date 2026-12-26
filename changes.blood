@@ -161,8 +161,8 @@ fn keep_changes(s: Spec) -> str needs { C, std.sys.Fs } fails { Fault } {
 /// A build that only changes the settings of an image.
 pub fn settings_only(img: Image) -> Build {
     Build {
-        conn: -1, id: "", dir: "", ctx: "", net: "none", fresh: false, pull: false, given: [], outer: [], args: [], stages: [],
-        img: img.clone(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: true, quiet: true, logins: [],
+        conn: -1, id: "", dir: "", ctx: "", net: "none", fresh: false, pull: false, like: plain_step(), given: [], outer: [], args: [], stages: [],
+        img: img.clone(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: true, quiet: true, logins: [], esc: 92,
     }
 }
 
@@ -170,8 +170,9 @@ pub fn settings_only(img: Image) -> Build {
 pub fn change_settings(mut b: Build, r: Req) needs { C, std.sys.Fs } fails { Fault } {
     for p in r.query.split("&") {
         if !p.starts_with("changes=") { continue }
-        for l in parse_file(decode(sub(p, 8, p.len())))? {
-            if !" CMD ENTRYPOINT ENV EXPOSE LABEL STOPSIGNAL USER VOLUME WORKDIR HEALTHCHECK ".contains(" ${l.op} ") { fail fault(if l.op == "ONBUILD" { 501 } else { 400 }, "${l.op} is not a valid change command") }
+        for l in parse_file(decode(sub(p, 8, p.len())), 92)? {
+            if !" CMD ENTRYPOINT ENV EXPOSE LABEL STOPSIGNAL USER VOLUME WORKDIR HEALTHCHECK ONBUILD ".contains(" ${l.op} ") { fail fault(400, "${l.op} is not a valid change command") }
+            vet(b, l)?
             step(mut b, l, 0)?
         }
     }
@@ -188,7 +189,7 @@ pub fn commit(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json
     let img = Image {
         name: "", id: "", digest: "", layers: s.layers.clone(), size: if base is .Some(i) { i.size } else { 0 }, created: "", env: s.env.clone(),
         entrypoint: s.argv.slice(0, s.entry), cmd: s.argv.slice(s.entry, s.argv.len()), cwd: s.cwd.clone(), user: s.user.clone(), labels: s.labels.clone(), ports: s.expose.clone(),
-        volumes: [b.dst.clone() for b in s.binds if b.anon], health: s.health.clone(), stop_signal: s.stop_signal.clone(), plat: s.plat.clone(),
+        volumes: [b.dst.clone() for b in s.binds if b.anon], health: s.health.clone(), stop_signal: s.stop_signal.clone(), plat: s.plat.clone(), shell: if base is .Some(i) { i.shell.clone() } else { [] },
     }
     let b = settings_only(img)
     change_settings(mut b, r)?
