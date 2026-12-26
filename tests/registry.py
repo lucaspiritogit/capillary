@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 PORT, DIR = int(sys.argv[1]), sys.argv[2]
+SLOW = int(os.environ.get("SLOW", 1))
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 OCI = "application/vnd.oci.image."
 LOGIN = "Basic " + base64.b64encode(b"tester:geheim-7Kq").decode()
@@ -194,7 +195,7 @@ class Registry(BaseHTTPRequestHandler):
         elif way in ("steps", "ten", "wait", "both"):
             try:
                 for at in range(start, len(data), 600000):
-                    time.sleep(2 if way == "wait" else 1)
+                    time.sleep(2 * SLOW if way == "wait" else 1)
                     self.wfile.write(data[at:at + 600000])
                     self.wfile.flush()
                 self.note("whole")
