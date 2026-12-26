@@ -176,11 +176,14 @@ pub fn wait_for(ino: i32, id: str, what: str, old: str, ms: i64, client: i32) ->
 /// Has everyone who waits for a container look again, by writing its exit file once more.
 fn wake(id: str) needs { C, std.sys.Fs } { if slurp(exit_path(id)) is .Some(t) { let _ = (try spit(exit_path(id), t)).ok() } }
 
+/// On a full disk, an empty file may still find a place where one with contents does not. Without one, the container ends all the same.
+pub fn hold_policy(id: str) needs { C, std.sys.Fs } { let _ = (try spit("${cdir(id)}/manual", "")).ok() }
+
 /// Keeps the restart policy from starting a container. If it has already begun to, this waits for that start.
 /// Returns true if the container was waiting for its restart.
 fn hold_down(s: Spec) -> bool needs { C, std.sys.Fs } fails { Fault } {
     let was = restarting(s.id)
-    spit("${cdir(s.id)}/manual", "1")?
+    hold_policy(s.id)
     if pid_of(s.id) > 0 { return was }
     let _ = C.close(lock_container(s)?)
     // Whoever waits for the end looks again when this file is written.

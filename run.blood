@@ -65,7 +65,7 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     must_run(s.plat)?
     if !begin(s.id, again) { return }
     let dir = cdir(s.id)
-    for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
+    for d in ["upper", "work", "merged"] { need_dir("${dir}/${d}")? }
     let go = Pair { r: 0, w: 0 }
     let up = Pair { r: 0, w: 0 }
     let bad = Pair { r: 0, w: 0 }
@@ -814,9 +814,38 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         close_ports(mut desk, id, at, me)
         if spec is .Some(s) { announce_end(s, code) }
         // Last, because this is what others wait for.
-        let _ = (try spit(exit_path(id), "${code} ${slurp("${cdir(id)}/ident") ?? ""}")).ok()
-        if spec is .Some(s) { ended(s, again) }
+        let end = Late { id: id.clone(), text: "${code} ${slurp("${cdir(id)}/ident") ?? ""}", again, next: now_ms() + 1000 }
+        if !end.write() { desk.late.push(end) }
     }
+}
+
+/// The end of a run: its exit code and whose it was, and when the container starts again.
+pub struct Late { id: str, text: str, again: Option<i64>, next: i64 }
+
+/// Records it, and does what comes after that. False if there is no room on the disk.
+fn Late.write(l: Late) -> bool needs { C, std.sys.Fs } {
+    if (try spit(exit_path(l.id), l.text)).is_err() { return false }
+    if load_spec(l.id) is .Some(s) { ended(s, l.again) }
+    true
+}
+
+/// Tries again to record the ends that found no room, once a second. Returns after how many milliseconds to do so, or -1.
+pub fn write_late(mut desk: Desk) -> i64 needs { C, std.sys.Fs } {
+    if desk.late.is_empty() { return -1 }
+    let left: Vec<Late> = []
+    let next: i64 = 1000
+    while !desk.late.is_empty() {
+        let .Ok(l) = try desk.late.remove(0) else { break }
+        if l.next <= now_ms() {
+            // Whoever waits for one that was removed has seen that.
+            if !exists(cdir(l.id)) || l.write() { continue }
+            l.next = now_ms() + 1000
+        }
+        next = std.num.clamp<i64>(l.next - now_ms(), 0, next)
+        left.push(move l)
+    }
+    desk.late = left
+    next
 }
 
 /// Asks a container to stop, then forces it after `wait` seconds. A negative time waits forever.
@@ -824,7 +853,7 @@ pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
     let old = slurp(exit_path(s.id)) ?? ""
     let pid = pid_of(s.id)
     if pid <= 0 { return }
-    let _ = (try spit("${cdir(s.id)}/manual", "1")).ok()
+    hold_policy(s.id)
     let _ = (try C.kill(pid, sig)).ok()
     thaw(s.id)
     let ino = C.inotify_init(O_CLOEXEC) ?? -1

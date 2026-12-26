@@ -10,9 +10,17 @@ pub fn fault(status: u16, msg: str) -> Fault { Fault { status, msg: msg.clone() 
 pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } {
     match move r {
         .Ok(v) => v,
-        .Err(e) => fail fault(500, "${what}: errno ${e.code}"),
+        .Err(e) => fail fault(500, "${what}: ${reason(e.code)}"),
     }
 }
+
+/// What a full disk is called, also where processes tell each other.
+pub const NO_SPACE: str = "no space left on device. To free some, run docker system prune"
+
+pub fn reason(code: i32) -> str { if is_full(code) { NO_SPACE } else { "errno ${code}" } }
+
+/// The disk is full, or the engine's user has used up its share.
+pub fn is_full(code: i32) -> bool { code == 28 || code == 122 }
 
 @derive(Copy) @repr(C) pub struct PollFd { fd: i32, events: i16, revents: i16 }
 @repr(C) pub struct PollSet { a: PollFd, b: PollFd, c: PollFd, d: PollFd = PollFd { fd: -1, events: 0, revents: 0 } }
@@ -105,6 +113,7 @@ pub shareable extern service C {
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn symlink(@ptr target: [u8], @ptr link: [u8]) -> i32 fails { std.os.Errno } = "symlink"
     fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link"
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename"
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
     fn setxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "setxattr"
     fn lsetxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
@@ -196,14 +205,52 @@ pub fn save(path: str, text: str) needs { C, std.sys.Fs } fails { Fault } { put_
 
 fn put_file(path: str, text: str, sync: bool) needs { C, std.sys.Fs } fails { Fault } {
     let tmp = "${path}.tmp${C.getpid()}"
-    let fd = must(try C.open(z(tmp), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "create ${path}")?
-    must(try write_all(fd, text), "write ${path}")?
+    for last in [false, true] {
+        let done = try write_as(tmp, path, text, sync)
+        let .Err(e) = done else { return }
+        let _ = (try C.unlink(z(tmp))).ok()
+        if last || !is_full(e.code) || !drop_ballast() { fail fault(500, "write ${path}: ${reason(e.code)}") }
+    }
+}
+
+fn write_as(tmp: str, path: str, text: str, sync: bool) needs { C, std.sys.Fs } fails { std.os.Errno } {
+    let fd = C.open(z(tmp), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384)?
+    defer { let _ = C.close(fd) }
+    write_all(fd, text)?
     // An older file must not go before the new contents are on the disk.
-    if sync && exists(path) { let _ = must(try C.fsync(fd), "sync ${path}")? }
-    try { std.sys.Fs.rename(tmp, path)? } catch { std.sys.IoError { .. } => fail fault(500, "rename ${path}") }
+    if sync && exists(path) { let _ = C.fsync(fd)? }
+    let _ = C.rename(z(tmp), z(path))?
     // After the rename, because this also makes the new name last.
-    if sync { let _ = must(try C.fsync(fd), "sync ${path}")? }
-    let _ = C.close(fd)
+    if sync { let _ = C.fsync(fd)? }
+}
+
+/// A file without any use but its size. On a full disk, the engine deletes its contents to write down what it must not lose, such as
+/// how a container ended.
+const BALLAST: str = "/var/lib/capillary/ballast"
+const BALLAST_SIZE: i64 = 4194304
+
+/// True if that made some room.
+pub fn drop_ballast() -> bool needs { C } {
+    let fd = C.open(z(BALLAST), O_WRONLY | O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return false }
+    defer { let _ = C.close(fd) }
+    C.lseek(fd, 0, 2) > 0 && (try C.ftruncate(fd, 0)).is_ok()
+}
+
+/// Makes the ballast again once there is enough room for it and more.
+pub fn keep_ballast() needs { C } {
+    let fd = C.open(z(BALLAST), O_WRONLY | O_CREAT | O_CLOEXEC, 384) ?? -1
+    if fd < 0 { return }
+    defer { let _ = C.close(fd) }
+    let disk: [u64; 32] = [0; 32]
+    // 6 is for not waiting: somebody else is at it then.
+    if C.lseek(fd, 0, 2) >= BALLAST_SIZE || (try C.fstatfs(fd, mut disk)).is_err() || disk[4] * disk[1] < 4 * BALLAST_SIZE.to_u64() || (try C.flock(fd, 6)).is_err() { return }
+    // Zeros would take up nothing on a disk that compresses.
+    let from = C.open(z("/dev/urandom"), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    defer { let _ = C.close(from) }
+    let buf: [u8; 65536] = [0; 65536]
+    let _ = C.lseek(fd, 0, 0)
+    for _ in 0..BALLAST_SIZE / 65536 { if (C.read(from, mut buf) ?? 0) != 65536 || (try write_all(fd, buf)).is_err() { return } }
 }
 
 /// Waits until everything written to the disk that holds `path` is really there.
@@ -300,6 +347,15 @@ pub fn mkdirs(path: str) needs { C } {
         }
         at = at + 1
     }
+}
+
+/// The same for a folder that has to be there afterwards.
+pub fn need_dir(path: str) needs { C, std.sys.Fs } fails { Fault } {
+    mkdirs(path)
+    if exists(path) { return }
+    // The first one that is missing has the reason.
+    if (try std.path.parent(path)) is .Ok(p) { need_dir(p)? }
+    let _ = must(try C.mkdir(z(path), 493), "create ${path}")?
 }
 
 /// Runs in a forked child: closes every descriptor above 2 except the ones named.

@@ -133,7 +133,7 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         if pid_of(s.id) > 0 || restarting(s.id) {
             if !flag(r, "force") { fail fault(409, "container ${s.name} is running: stop it first or use force") }
             // With `keep`, the daemon leaves the files of a `--rm` container to this.
-            spit("${cdir(s.id)}/keep", "1")?
+            let _ = (try spit("${cdir(s.id)}/keep", "")).ok()
             stop(s, 9, 10)
             // Those who are attached still get the last output.
             wait_log(log_dir(s), 1000)
@@ -573,7 +573,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
     } else if r.method == "POST" && (what == "stop" || what == "restart") {
         // Checked before `keep` is there, which would outlast a failure.
         let _ = signal_number(param(r, "signal"))?
-        if what == "restart" { spit("${cdir(s.id)}/keep", "1")? }
+        if what == "restart" { spit("${cdir(s.id)}/keep", "")? }
         let was = halt(s, param(r, "signal"), param(r, "t"))?
         if what == "restart" {
             start(s)?

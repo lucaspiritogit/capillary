@@ -36,7 +36,7 @@ pub fn build(conn: i32, r: Req, mut carry: std.bytes.Bytes) needs { C, std.sys.F
     let id = sub(new_id()?, 0, 12)
     let dir = "${ROOT}/tmp/build-${id}"
     let ctx = "${dir}/ctx"
-    mkdirs(ctx)
+    need_dir(ctx)?
     if (try receive(conn, r, mut carry, ctx)) is .Err(e) {
         let _ = (try std.sys.Fs.remove_tree(dir)).ok()
         fail fault(e.status, e.msg)
@@ -557,7 +557,7 @@ fn run_step(mut b: Build, argv: Vec<str>, net: str, m: Mounts) needs { C, std.sy
         // A folder inside another mount must be attached after it.
         s.binds.sort_by({ (a: Bind, b: Bind) -> Ordering => a.dst.cmp(b.dst) })
         let dir = cdir(s.id)
-        mkdirs(dir)
+        need_dir(dir)?
         defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok(); let _ = (try C.unlink(z(exit_path(id)))).ok() }
         spit("${dir}/spec.json", std.json.encode<Spec>(s))?
         let view = open_view(s, if b.quiet { QUIET } else { LINES }, true, Wish {})?
@@ -627,7 +627,7 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
         if web { name = sub(name, match last_slash(name) { .Some(i) => i + 1, .None => 0 }, name.len()); if name.is_empty() || name == host_of(s) { name = "__unnamed__" } }
         if name.is_empty() || name == "." || name == ".." || name.contains("/") { fail fault(400, "invalid file name: ${name}") }
         let dir = "${b.ctx}/${own}/${h.list.len()}"
-        mkdirs(dir)
+        need_dir(dir)?
         let to = must(try C.open(z("${dir}/${name}"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "create ${name}")?
         defer { let _ = C.close(to) }
         if web {
@@ -675,7 +675,7 @@ struct Copier { hash: std.crypto.Sha256, uid: u32, gid: u32, mode: u32, keep: bo
 /// Does the copying in a process whose file system is the image itself, so links in either
 /// place cannot lead to the host's files. Returns a fingerprint of everything copied.
 fn in_child(layers: Vec<str>, from: Option<Vec<str>>, ctx: str, work: str, h: Haul) -> str needs { C, std.sys.Fs } fails { Fault } {
-    for d in ["upper", "work", "merged", "from", "fup", "fwork"] { mkdirs("${work}/${d}") }
+    for d in ["upper", "work", "merged", "from", "fup", "fwork"] { need_dir("${work}/${d}")? }
     let p = Pair { r: 0, w: 0 }
     let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
     let pid = must(try C.fork(), "fork")?

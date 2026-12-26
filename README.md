@@ -272,7 +272,7 @@ capillary run -d --log-opt max-size=10m --log-opt max-file=3 nginx:alpine
 - **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`.
 - **Drivers:** `json-file`, `local` and `none`. The first two store the same thing here, in a format of Capillary's own, which `docker logs` reads. `none` shows output to whoever is attached and never writes it to disk. Other drivers and options are refused by name.
 - **Nothing is lost for `docker run` and `attach`.** If such a client reads slowly, its container waits, as in Docker. `docker logs -f` does not hold up a container. It skips ahead if it falls behind by more than the limit.
-- **On a full disk,** containers go on, and what they print is not kept.
+- **On a full disk,** containers go on, and what they print is not kept. `stop`, `kill`, `rm -f`, `wait` and `system prune` still work, because the engine keeps 4 MB for that in `/var/lib/capillary/ballast`. `pull` and `build` fail with a clear message and leave nothing behind.
 - **Limits for watching files:** the engine raises `fs.inotify.max_user_instances` to 1024 and `fs.inotify.max_user_watches` to 524288 if they are lower. Programs in containers that wait for edits count towards them. If they are used up all the same, `run`, `wait`, `stop`, `logs -f` and `events` still work, but look for news ten times a second.
 
 Logs from an older version of Capillary, which had no times, are converted when the engine starts. Their lines get the time of the last one. If one is larger than 100 MB, the newest part stays.

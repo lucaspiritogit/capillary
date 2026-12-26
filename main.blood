@@ -47,6 +47,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     }
     let _ = (try C.unlink(z(SOCK))).ok()
     make_nest()
+    keep_ballast()
     recover()
     let desk = open_desk()?
     let old = C.umask(127)
@@ -120,6 +121,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         later = pass_on(mut desk)
         let rest = door_rest(desk)
         if rest >= 0 && (later < 0 || rest < later) { later = rest }
+        let ends = write_late(mut desk)
+        if ends >= 0 && (later < 0 || ends < later) { later = ends }
         if leave >= 0 {
             let up = running()
             if up.is_empty() && (desk.held.is_empty() || now_ms() > leave) && desk.doors.is_empty() { break }
@@ -138,6 +141,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
                 close_but([conn])
                 let _ = (try C.setrlimit(7, files)).ok()
                 let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
+                keep_ballast()
                 serve(conn, if local { .None } else { .Some(token() ?? "") })
                 C.exit_now(0)
             }

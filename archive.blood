@@ -106,7 +106,7 @@ fn packed(i: Image) -> Packed needs { C, std.sys.Fs } fails { Fault } {
 
 /// Starts a process that unpacks one layer into the new folder `tmp`, locked inside of it. Returns it, and where the layer goes.
 fn open_unpacker(tmp: str) -> (i32, i32) needs { C, std.sys.Fs } fails { Fault } {
-    mkdirs(tmp)
+    need_dir(tmp)?
     let p = Pair { r: 0, w: 0 }
     let _ = must(try C.pipe2(mut p, O_CLOEXEC), "pipe")?
     let pid = must(try C.fork(), "fork")?
@@ -122,7 +122,7 @@ fn open_unpacker(tmp: str) -> (i32, i32) needs { C, std.sys.Fs } fails { Fault }
         let buf: [u8; 65536] = [0; 65536]
         while (C.read(p.r, mut buf) ?? 0) > 0 {}
         let _ = (try write_all(note, text)).ok()
-        C.exit_now(0)
+        C.exit_now(if text.starts_with("+") { 0 } else { failed(text) })
     }
     let _ = C.close(p.r)
     (pid, p.w)
@@ -131,7 +131,7 @@ fn open_unpacker(tmp: str) -> (i32, i32) needs { C, std.sys.Fs } fails { Fault }
 /// Waits for that process, and returns what the layer was.
 fn close_unpacker(pid: i32, to: i32, tmp: str) -> Got needs { C } fails { Fault } {
     let _ = C.close(to)
-    let _ = finish(pid)
+    if finish(pid) == 28 { fail fault(500, "unpacking a layer: ${NO_SPACE}") }
     let text = slurp("${tmp}.got") ?? ""
     if text.starts_with("+") { if (try std.json.decode<Got>(sub(text, 1, text.len()))) is .Ok(g) { return g.clone() } }
     fail fault(400, if text.len() > 1 { sub(text, 1, text.len()) } else { "unpacking a layer failed" })
@@ -452,7 +452,7 @@ pub fn load_images(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs 
     let _ = must(try C.pipe2(mut body, O_CLOEXEC), "pipe")?
     let _ = must(try C.pipe2(mut back, O_CLOEXEC), "pipe")?
     let dir = "${ROOT}/tmp/load-${sub(new_id()?, 0, 12)}"
-    mkdirs(dir)
+    need_dir(dir)?
     let pid = must(try C.fork(), "fork")?
     if pid == 0 {
         let _ = C.close(body.w)
