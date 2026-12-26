@@ -290,6 +290,7 @@ stop KILL; check "a crash leaves rules" "yes" "$([ "$( (iptables-save) | grep -c
 start; check "the next start removes them" "" "$(rules | diff "$d/before" - )"
 t run -d --name capt-11 -p 18150:80 "$IMG" sleep 99 >/dev/null; docker network create $v6 capt-z >/dev/null; stop TERM
 check "a stop leaves nothing"    "" "$(rules | diff "$d/before" -)"
+args=("${args[@]:0:${#args[@]}-2}") # the engine goes on as it was before
 start; check "containers ended with it" "exited" "$(docker inspect -f '{{.State.Status}}' capt-11)"
 docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-4 capt-c capt-z >/dev/null 2>&1; docker rmi capt-image >/dev/null 2>&1
 echo "$pass passed, $fail failed"; [ $fail == 0 ]
