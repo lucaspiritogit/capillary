@@ -511,6 +511,8 @@ b -t capillary-e2e:n "$d" >/dev/null; check "the same again leaves nothing" "2 $
 check "image of a running container" "$one []" "$(docker image inspect -f '{{.Id}} {{.RepoTags}}' "$(docker inspect -f '{{.Image}}' e2en)")"
 check "image prune frees layers" "yes $one no" "$([ -d "$l" ] && echo yes) $(t docker image prune -f >/dev/null; bare) $([ -d "$l" ] || echo no)"
 docker rmi -f "$one" >"$d/o" 2>&1; check "rmi -f of a running one" "1 1" "$? $(grep -c 'cannot be forced' "$d/o")"
+t docker tag "$one" capillary-e2e:run; docker rmi capillary-e2e:run >"$d/o" 2>&1; check "rmi of its name"  "1 1" "$? $(grep -c 'must force' "$d/o")"
+check "rmi -f takes only the name" "Untagged: capillary-e2e:run none $one" "$(docker rmi -f capillary-e2e:run) $(tags_of "$one") $(bare)"
 t docker kill e2en >/dev/null; ended e2en
 docker rmi "$one" >"$d/o" 2>&1; check "rmi of a stopped one" "1 1" "$? $(grep -c 'must be forced' "$d/o")"
 check "rmi -f of a stopped one" "Deleted: $one 0" "$(docker rmi -f "$one") $(bare | wc -w)"

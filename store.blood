@@ -114,7 +114,7 @@ fn image_path(name: str, plat: str) -> str { "${ROOT}/images/${name.replace("/",
 pub fn image_file(i: Image) -> str { if i.name.is_empty() { bare_path(i.id) } else { image_path(i.name, i.plat) } }
 
 /// The file of an image without a name.
-fn bare_path(id: str) -> str { "${ROOT}/images/${sub(id, 7, 71)}.json" }
+pub fn bare_path(id: str) -> str { "${ROOT}/images/${sub(id, 7, 71)}.json" }
 
 /// Keeps an image under its name, or without one if it has none. As in Docker, the image that had the name before stays, without a name
 /// if that was its only one. Whoever calls this holds `lock_layers`, because no layer of the two may go in the meantime.

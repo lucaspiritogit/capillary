@@ -212,7 +212,10 @@ fn remove_image(conn: i32, name: str, force: bool) needs { C, std.sys.Fs } fails
         if more && !force { fail fault(409, "conflict: unable to delete ${short} (must be forced) - image is referenced in multiple repositories") }
         for s in all_specs() {
             if s.image_id != g.id { continue }
-            if pid_of(s.id) > 0 || restarting(s.id) { fail fault(409, "conflict: unable to delete ${short} (cannot be forced) - image is being used by running container ${s.name}") }
+            // With force, a name can go while the image is in use.
+            if named && force { break }
+            if named { fail fault(409, "conflict: unable to remove repository reference \"${name}\" (must force) - container ${s.name} is using its referenced image ${short}") }
+            if runs(s) { fail fault(409, "conflict: unable to delete ${short} (cannot be forced) - image is being used by running container ${s.name}") }
             if !force { fail fault(409, "conflict: unable to delete ${short} (must be forced) - image is being used by stopped container ${s.name}") }
         }
         go.append_cloned(same)
@@ -222,8 +225,10 @@ fn remove_image(conn: i32, name: str, force: bool) needs { C, std.sys.Fs } fails
     send(conn, 200, "application/json", "[${std.text.join(rows, ",")}]")?
 }
 
-/// Takes names away, and the images that then have none, with the layers that nothing else uses. Returns the rows for the client, and
-/// the size of those layers.
+fn runs(s: Spec) -> bool needs { C, std.sys.Fs } { pid_of(s.id) > 0 || restarting(s.id) }
+
+/// Takes names away, and the images that then have none, with the layers that nothing else uses. The image of a running container stays
+/// without a name. Returns the rows for the client, and the size of those layers.
 pub fn drop_images(list: Vec<Image>) -> (Vec<str>, u64) needs { C, std.sys.Fs } {
     let gone: Vec<str> = []
     let out = take_away(list, mut gone)
@@ -236,13 +241,21 @@ fn take_away(list: Vec<Image>, mut gone: Vec<str>) -> (Vec<str>, u64) needs { C,
     defer { let _ = C.close(lock) }
     let rows: Vec<str> = []
     let layers: Vec<str> = []
+    let busy = [s.image_id.clone() for s in all_specs() if runs(s)]
     for i in list {
         // The name may be another image's by now.
-        if !all_images().any({ o => o.id == i.id && o.name == i.name }) { continue }
+        let same = [o.clone() for o in all_images() if o.id == i.id]
+        if !same.any({ o => o.name == i.name }) { continue }
+        let stays = busy.contains(i.id) && same.len() == 1
+        if stays {
+            let bare = i.clone()
+            bare.name = ""
+            if i.name.is_empty() || (try save(bare_path(i.id), std.json.encode<Image>(bare))) is .Err(_) { continue }
+        }
         let _ = (try C.unlink(z(image_file(i)))).ok()
         if !i.name.is_empty() {
             // Older engines could keep the image without a name as well.
-            let _ = (try C.unlink(z(bare_path(i.id)))).ok()
+            if !stays { let _ = (try C.unlink(z(bare_path(i.id)))).ok() }
             rows.push("{\"Untagged\":${q(i.name)}}")
             emit_image("untag", i.id, i.name)
         }
