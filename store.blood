@@ -111,9 +111,55 @@ pub fn settled(id: str) -> bool needs { C } {
 fn image_path(name: str, plat: str) -> str { "${ROOT}/images/${name.replace("/", "%")}${if plat.is_empty() { "" } else { "%%${plat.replace("/", "-")}" }}.json" }
 
 /// Where an image is kept. One name can stand for several, each for another platform.
-pub fn image_file(i: Image) -> str { if i.name.is_empty() { "${ROOT}/images/${sub(i.id, 7, 71)}.json" } else { image_path(i.name, i.plat) } }
+pub fn image_file(i: Image) -> str { if i.name.is_empty() { bare_path(i.id) } else { image_path(i.name, i.plat) } }
 
-pub fn keep_image(i: Image) needs { C, std.sys.Fs } fails { Fault } { save(image_file(i), std.json.encode<Image>(i))? }
+/// The file of an image without a name.
+fn bare_path(id: str) -> str { "${ROOT}/images/${sub(id, 7, 71)}.json" }
+
+/// Keeps an image under its name, or without one if it has none. As in Docker, the image that had the name before stays, without a name
+/// if that was its only one. Whoever calls this holds `lock_layers`, because no layer of the two may go in the meantime.
+pub fn keep_image(i: Image) needs { C, std.sys.Fs } fails { Fault } {
+    let lock = locked("names", 2)?
+    defer { let _ = C.close(lock) }
+    let all = all_images()
+    if i.name.is_empty() && all.any({ o => o.id == i.id }) { return }
+    let to = image_file(i)
+    for old in all {
+        if image_file(old) != to || old.id == i.id || all.any({ o => o.id == old.id && image_file(o) != to }) { continue }
+        let bare = old.clone()
+        bare.name = ""
+        save(image_file(bare), std.json.encode<Image>(bare))?
+    }
+    save(to, std.json.encode<Image>(i))?
+    if !i.name.is_empty() { let _ = (try C.unlink(z(bare_path(i.id)))).ok() }
+}
+
+/// An image with all of its names, and the digests by which registries know it, such as `alpine@sha256:...`.
+pub struct Listed { img: Image, names: Vec<str>, digests: Vec<str> }
+
+/// Puts the names of each image together, the newest image first.
+pub fn by_id(list: Vec<Image>) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let at = Map.new<str, u64>()
+    for i in list {
+        if !at.contains(i.id) { at.insert(i.id.clone(), out.len()); out.push(Listed { img: i.clone(), names: [], digests: [] }) }
+        let n = at.get(i.id) ?? 0
+        if i.name.is_empty() { continue }
+        out[n].names.push(i.name.clone())
+        let digest = "${repo_of(i.name)}@${i.digest}"
+        if !i.digest.is_empty() && !out[n].digests.contains(digest) { out[n].digests.push(digest) }
+    }
+    for n in 0..out.len() { out[n].names.sort(); out[n].digests.sort() }
+    out.sort_by({ (a: Listed, b: Listed) -> Ordering => epoch(b.img.created).cmp(epoch(a.img.created)) })
+    out
+}
+
+/// One image with all of its names.
+pub fn all_names(i: Image) -> Listed needs { C, std.sys.Fs } {
+    let same = [o.clone() for o in all_images() if o.id == i.id]
+    if same.is_empty() { same.push(i.clone()) }
+    by_id(same)[0].clone()
+}
 
 /// Finds an image by name or ID. If a name stands for several, that is the one for this computer's own platform.
 pub fn load_image(name: str) -> Option<Image> needs { C, std.sys.Fs } {
@@ -145,23 +191,29 @@ pub fn image_for(name: str, plat: str) -> Option<Image> needs { C, std.sys.Fs } 
     out
 }
 
+/// Each name of an image is one entry, and so is an image without a name.
 pub fn all_images() -> Vec<Image> needs { C, std.sys.Fs } {
     let out: Vec<Image> = []
+    let bare: Vec<Image> = []
     let entries = (try std.sys.Fs.list("${ROOT}/images")).ok() ?? []
     for e in entries {
         if !e.name.ends_with(".json") { continue }
         if slurp("${ROOT}/images/${e.name}") is .Some(t) {
-            if (try std.json.decode<Image>(t)) is .Ok(i) { out.push(i.clone()) }
+            if (try std.json.decode<Image>(t)) is .Ok(i) { if i.name.is_empty() { bare.push(i.clone()) } else { out.push(i.clone()) } }
         }
     }
+    // Older engines could keep an image both ways.
+    for i in bare { if !out.any({ o => o.id == i.id }) { out.push(i.clone()) } }
     out
 }
 
 /// Who deletes layers holds this alone (2), and who comes to rely on some that are there holds it with others (1). Closing the result
 /// gives it back.
-pub fn lock_layers(how: i32) -> i32 needs { C } fails { Fault } {
-    let lock = must(try C.open(z("${ROOT}/layers.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open the lock for layers")?
-    let _ = must(try C.flock(lock, how), "lock the layers")?
+pub fn lock_layers(how: i32) -> i32 needs { C } fails { Fault } { locked("layers", how)? }
+
+fn locked(what: str, how: i32) -> i32 needs { C } fails { Fault } {
+    let lock = must(try C.open(z("${ROOT}/${what}.lock"), O_WRONLY | O_CREAT | O_CLOEXEC, 384), "open the lock for ${what}")?
+    let _ = must(try C.flock(lock, how), "lock the ${what}")?
     lock
 }
 

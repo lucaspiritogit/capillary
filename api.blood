@@ -77,8 +77,9 @@ fn route(conn: i32, r: Req, mut carry: std.bytes.Bytes) -> bool needs { C, std.s
         end_chunks(conn)?
     } else if get && a == "images" && b == "json" {
         let out: Vec<str> = []
-        for i in some_images(filters(r)?)? {
-            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${tags(i)},\"RepoDigests\":${digests(i)},\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":${i.labels}}")
+        for l in by_id(some_images(filters(r)?)?) {
+            let i = l.img.clone()
+            out.push("{\"Id\":${q(i.id)},\"RepoTags\":${list(l.names)},\"RepoDigests\":${list(l.digests)},\"Created\":${epoch(i.created)},\"Size\":${i.size},\"SharedSize\":-1,\"Containers\":-1,\"ParentId\":\"\",\"Labels\":${i.labels}}")
         }
         send(conn, 200, json, "[${std.text.join(out, ",")}]")?
     } else if post && a == "build" && b == "prune" {
@@ -175,20 +176,12 @@ fn image_call(conn: i32, r: Req, p: Vec<str>, get: bool) needs { C, std.sys.Fs }
     } else if get && last == "history" {
         send(conn, 200, "application/json", history(i))?
     } else if r.method == "DELETE" {
-        // As in Docker, one name of several can always go, because the image stays.
-        let rows: Vec<str> = ["{\"Untagged\":${q(i.name)}}"]
-        let gone = images_for(name)
-        let there = all_images()
-        for g in gone {
-            if there.any({ o => o.id == g.id && o.name != g.name }) { continue }
-            for s in all_specs() { if s.image_id == g.id { fail fault(409, "image is used by container ${s.name}") } }
-            rows.push("{\"Deleted\":${q(g.id)}}")
-        }
-        for g in gone { let _ = drop_image(g) }
-        send(conn, 200, "application/json", "[${std.text.join(rows, ",")}]")?
+        remove_image(conn, name, flag(r, "force"))?
     } else if r.method == "POST" && last == "tag" {
         let parts2 = "${param(r, "repo")}:${if param(r, "tag").is_empty() { "latest" } else { param(r, "tag") }}"
         let _ = parse_ref(parts2)?
+        let lock = lock_layers(1)?
+        defer { let _ = C.close(lock) }
         for one in images_for(name) {
             let copy = one.clone()
             copy.name = canonical(parts2)
@@ -201,30 +194,70 @@ fn image_call(conn: i32, r: Req, p: Vec<str>, get: bool) needs { C, std.sys.Fs }
     } else { fail fault(501, "capillary does not support this image call yet") }
 }
 
-/// Deletes an image, and the layers that nothing else uses. Returns their size.
-pub fn drop_image(i: Image) -> u64 needs { C, std.sys.Fs } {
-    let gone: Vec<str> = []
-    let freed = take_away(i, mut gone)
-    sweep(gone)
-    freed
+/// `docker rmi`. One name of several can always go, because the image stays. The last name takes the image along, and so does an ID.
+fn remove_image(conn: i32, name: str, force: bool) needs { C, std.sys.Fs } fails { Fault, std.os.Errno } {
+    let found = images_for(name)
+    let all = all_images()
+    let go: Vec<Image> = []
+    for g in found {
+        let same = [o.clone() for o in all if o.id == g.id]
+        let named = g.name == canonical(name)
+        let first = g.clone()
+        if !named { for o in same { if first.name.contains("@") && !o.name.contains("@") { first = o.clone() } } }
+        // As in Docker, `alpine@sha256:...` goes with the last tag of `alpine`.
+        let more = same.any({ o => o.name != first.name && !(o.name.contains("@") && repo_of(o.name) == repo_of(first.name)) })
+        if named && more { go.push(g.clone()); continue }
+        let short = sub(g.id, 7, 19)
+        if more && !force { fail fault(409, "conflict: unable to delete ${short} (must be forced) - image is referenced in multiple repositories") }
+        for s in all_specs() {
+            if s.image_id != g.id { continue }
+            if pid_of(s.id) > 0 || restarting(s.id) { fail fault(409, "conflict: unable to delete ${short} (cannot be forced) - image is being used by running container ${s.name}") }
+            if !force { fail fault(409, "conflict: unable to delete ${short} (must be forced) - image is being used by stopped container ${s.name}") }
+        }
+        go.append_cloned(same)
+    }
+    let (rows, _) = drop_images(go)
+    if rows.is_empty() { fail fault(404, "No such image: ${name}") }
+    send(conn, 200, "application/json", "[${std.text.join(rows, ",")}]")?
 }
 
-fn take_away(i: Image, mut gone: Vec<str>) -> u64 needs { C, std.sys.Fs } {
+/// Takes names away, and the images that then have none, with the layers that nothing else uses. Returns the rows for the client, and
+/// the size of those layers.
+pub fn drop_images(list: Vec<Image>) -> (Vec<str>, u64) needs { C, std.sys.Fs } {
+    let gone: Vec<str> = []
+    let out = take_away(list, mut gone)
+    sweep(gone)
+    out
+}
+
+fn take_away(list: Vec<Image>, mut gone: Vec<str>) -> (Vec<str>, u64) needs { C, std.sys.Fs } {
     let lock = (try lock_layers(2)).ok() ?? -1
     defer { let _ = C.close(lock) }
-    let _ = (try C.unlink(z(image_file(i)))).ok()
-    if !i.name.is_empty() { emit_image("untag", i.id, i.name) }
-    if load_image(i.id).is_none() { emit_image("delete", i.id, i.id); let _ = (try C.unlink(z(config_path(i.id)))).ok() }
-    // Layers that nothing else uses can go too.
+    let rows: Vec<str> = []
+    let layers: Vec<str> = []
+    for i in list {
+        // The name may be another image's by now.
+        if !all_images().any({ o => o.id == i.id && o.name == i.name }) { continue }
+        let _ = (try C.unlink(z(image_file(i)))).ok()
+        if !i.name.is_empty() {
+            // Older engines could keep the image without a name as well.
+            let _ = (try C.unlink(z(bare_path(i.id)))).ok()
+            rows.push("{\"Untagged\":${q(i.name)}}")
+            emit_image("untag", i.id, i.name)
+        }
+        if load_image(i.id).is_some() { continue }
+        rows.push("{\"Deleted\":${q(i.id)}}")
+        emit_image("delete", i.id, i.id)
+        let _ = (try C.unlink(z(config_path(i.id)))).ok()
+        layers.append_cloned(i.layers)
+    }
     let used = used_layers()
     let freed: u64 = 0
-    for l in i.layers {
+    for l in layers {
         if !used.contains(l) && !gone.contains(l) { freed = freed + tree_size("${ROOT}/layers/${l}"); drop_layer(l); gone.push(l.clone()) }
     }
-    freed
+    (rows, freed)
 }
-
-fn tags(i: Image) -> str { if i.name.is_empty() { "[]" } else { "[${q(i.name)}]" } }
 
 /// The name of an image without its tag or digest.
 pub fn repo_of(name: str) -> str {
@@ -232,9 +265,6 @@ pub fn repo_of(name: str) -> str {
     let from = match last_slash(bare) { .Some(n) => n, .None => 0 }
     sub(bare, 0, bare.find_from(":", from) ?? bare.len())
 }
-
-/// Known for images that were pulled or pushed under this name.
-fn digests(i: Image) -> str { if i.name.is_empty() || i.digest.is_empty() { "[]" } else { "[${q("${repo_of(i.name)}@${i.digest}")}]" } }
 
 fn open_registries() -> str needs { C } {
     let out: Vec<str> = []

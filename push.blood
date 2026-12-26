@@ -65,12 +65,16 @@ fn push_name(conn: i32, name: str, want: str, logins: Vec<Login>) needs { C, std
         digest = sha(text)
         size = text.len()
     }
-    for i in list {
-        // From now on, this is what the name stands for there. The image may be gone or another one by now.
-        for now in images_for(name) { if now.id == i.id && now.name == i.name { let known = now.clone(); known.digest = digest.clone(); keep_image(known)? } }
-        emit_image("push", i.id, i.name)
-    }
+    note_digest(list, name, digest)?
+    for i in list { emit_image("push", i.id, i.name) }
     let _ = (try chunk(conn, "{\"status\":${q("${to.tag}: digest: ${digest} size: ${size}")}}\r\n{\"progressDetail\":{},\"aux\":{\"Tag\":${q(to.tag)},\"Digest\":${q(digest)},\"Size\":${size}}}\r\n")).ok()
+}
+
+/// From now on, this is what the name stands for in the registry. The images may be gone or others by now.
+fn note_digest(list: Vec<Image>, name: str, digest: str) needs { C, std.sys.Fs } fails { Fault } {
+    let lock = lock_layers(1)?
+    defer { let _ = C.close(lock) }
+    for now in images_for(name) { if list.any({ i => i.id == now.id && i.name == now.name }) { let known = now.clone(); known.digest = digest.clone(); keep_image(known)? } }
 }
 
 /// Uploads an image, and its manifest under the tag or only by its digest. Returns the digest and size of that.

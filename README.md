@@ -257,6 +257,7 @@ capillary system prune -a --filter until=24h
 
 These work as in Docker, with its filters: `docker ps -f before=web -f exited=1 -f 'name=^web-[0-9]+$'`, or `docker images 'my-*:1.*'`. A filter that does not exist is refused, because scripts often remove what they get back. `prune` refuses to remove images and build layers while a build or a download runs.
 
+- **Images that lose their name** to a new build, pull or `load` stay as `<none>`, as in Docker, until `capillary image prune` or `rmi` with their ID. A running container keeps its image in any case.
 - `commit` leaves out device files, as `pull` does.
 - `top` uses this computer's own `ps`, so it takes the same options. In the VM on a Mac there is none, so there it only gives the usual list.
 

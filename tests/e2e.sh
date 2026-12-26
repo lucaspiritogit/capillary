@@ -496,6 +496,35 @@ P
 check "page is up to date"   ""          "$(cp page.blood "$d/p"; web/embed.sh; cmp page.blood "$d/p" 2>&1)"
 }
 
+images() { # names that go from one image to another. By itself, because it removes all untagged images
+export DOCKER_BUILDKIT=0
+t docker image prune -f >/dev/null
+layer_of() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["layers"][-1])' "/var/lib/capillary/images/$1.json"; }
+tags_of() { j /images/json "print(*[' '.join(i['RepoTags']) or 'none' for i in d if i['Id']=='$1'])"; }
+old=" $(docker images -q --no-trunc -f dangling=true | xargs) " # containers of other parts can still need some
+bare() { local i; for i in $(docker images -q --no-trunc -f dangling=true | sort); do [[ $old == *" $i "* ]] || echo "$i"; done | xargs; }
+ids=; for i in 1 2 3; do file "RUN echo $i >/n"; b -t capillary-e2e:n "$d" >/dev/null; ids="$ids$(docker image inspect -f '{{.Id}}' capillary-e2e:n) "; [ $i != 1 ] || t docker run -d --name e2en --network none capillary-e2e:n sleep 300 >/dev/null; done
+read -r one two three <<<"$ids"; l=/var/lib/capillary/layers/$(layer_of "${two#*:}")
+check "rebuilt images stay"  "$(printf '%s\n' "$one" "$two" | sort | xargs)" "$(bare)"
+check "listed without a name" "2"        "$(docker images -a --no-trunc --format '{{.Repository}} {{.Tag}} {{.ID}}' | grep -cE "^<none> <none> ($one|$two)$")"
+b -t capillary-e2e:n "$d" >/dev/null; check "the same again leaves nothing" "2 $three" "$(bare | wc -w) $(docker image inspect -f '{{.Id}}' capillary-e2e:n)"
+check "image of a running container" "$one []" "$(docker image inspect -f '{{.Id}} {{.RepoTags}}' "$(docker inspect -f '{{.Image}}' e2en)")"
+check "image prune frees layers" "yes $one no" "$([ -d "$l" ] && echo yes) $(t docker image prune -f >/dev/null; bare) $([ -d "$l" ] || echo no)"
+docker rmi -f "$one" >"$d/o" 2>&1; check "rmi -f of a running one" "1 1" "$? $(grep -c 'cannot be forced' "$d/o")"
+t docker kill e2en >/dev/null; ended e2en
+docker rmi "$one" >"$d/o" 2>&1; check "rmi of a stopped one" "1 1" "$? $(grep -c 'must be forced' "$d/o")"
+check "rmi -f of a stopped one" "Deleted: $one 0" "$(docker rmi -f "$one") $(bare | wc -w)"
+t docker rm e2en >/dev/null
+t docker tag capillary-e2e:n capillary-e2e:m; t docker tag capillary-e2e:n capillary-e2e-other
+check "one image, all names" "capillary-e2e-other:latest capillary-e2e:m capillary-e2e:n 3" "$(tags_of "$three") $(docker image inspect -f '{{len .RepoTags}}' "$three")"
+check "a name goes alone"    "Untagged: capillary-e2e-other:latest capillary-e2e:m capillary-e2e:n" "$(docker rmi capillary-e2e-other) $(tags_of "$three")"
+docker rmi "$three" >"$d/o" 2>&1; check "rmi by ID with two names" "1 1 2" "$? $(grep -c 'referenced in multiple repositories' "$d/o") $(tags_of "$three" | wc -w)"
+check "rmi -f by ID"         "Untagged: capillary-e2e:m Untagged: capillary-e2e:n Deleted: $three" "$(docker rmi -f "$three" | sort -r | sed 's/^D/zD/' | sort | sed 's/^zD/D/' | xargs)"
+id=$(b -q "$d" | tail -1); t docker tag "$id" capillary-e2e:n
+check "a name for one without" "capillary-e2e:n 0" "$(tags_of "$id") $(bare | wc -w)"
+t docker rmi capillary-e2e:n >/dev/null; check "and none is left" "0" "$(docker images -q --no-trunc | grep -c "$id")"
+}
+
 last() { # what looks at the whole engine: nothing else may run
 check "nothing is left planned" "0"      "$(nap .3; ls /var/lib/capillary/due | wc -l)"
 t docker run -d --name e2e-one --label a=1 $IMG sleep 300 >/dev/null; t docker run -d --name e2e-two --label a=2 $IMG true >/dev/null; ended e2e-two
@@ -554,8 +583,8 @@ start() { while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-4}" ]; do wait -n; done
   ( d=$all/$1.d; mkdir "$d"; pass=0; fail=0; "$1" >"$all/$1" 2>&1; echo "$pass $fail" >"$all/$1.sum" ) & }
 finish() { # prints a part, and counts one that broke off as a failure
   cat "$all/$1"; read -r p f <"$all/$1.sum" || { echo "FAIL  $1 did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); }
-parts=${*:-$ALL}
+parts=" ${*:-$ALL images last} "; alone=; for i in images last; do [[ $parts != *" $i "* ]] || alone="$alone $i"; parts=${parts/ $i / }; done
 for i in $parts; do start "$i"; pids="$pids$! "; done
 for i in $parts; do wait ${pids%% *} 2>/dev/null; pids=${pids#* }; finish "$i"; done
-[ $# != 0 ] || { start last; wait; finish last; }
+for i in $alone; do start $i; wait; finish $i; done
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

@@ -117,6 +117,13 @@ check "a layer that a pull relies on stays" "kept" "$(t cp regcp:/common - | tar
 t rm regcp >/dev/null; t rmi $F/late/two >/dev/null; check "the layer goes with the last image" "0 0" "$(cat $ROOT/holds/* 2>/dev/null | grep -c "$k") $(ls $ROOT/layers | grep -c "$k")"
 }
 
+moved() { # a tag that is another image the next time
+t pull -q $F/moved/x >/dev/null; one=$(id $F/moved/x); t create --name regmoved --network none $F/moved/x x >/dev/null
+t pull -q $F/moved/x >/dev/null; c=$(t inspect -f '{{.Image}}' regmoved)
+check "the old image stays"  "$one [] 2" "$(t image inspect -f '{{.Id}} {{.RepoTags}}' "$c") $(file $F/moved/x:latest x)"
+t rm regmoved >/dev/null; check "until it is removed" "Deleted: $one" "$(t rmi "$one")"
+}
+
 broken() { # connections that break, and archives that want to do harm
 for i in cut whole busy; do check "goes on after a break: $i" "fine" "$(t pull -q $F/$i/x >/dev/null; file $F/$i/x:latest x)"; done
 check "goes on where it stopped" "2 0"   "$(grep -c 'GET /v2/cut/.*\[bytes=[1-9]' "$all/log") $(grep 'GET /v2/busy/' "$all/log" | grep -c 'bytes=')"
@@ -173,7 +180,7 @@ python3 -I tests/registry.py 5018 "$all" >"$all/ready" 2>"$all/errors" &
 for _ in $(seq $((300*SLOW))); do grep -q ready "$all/ready" && [ "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://$R/v2/)" == 401 ] && break; sleep .1; done
 grep -q ready "$all/ready" || { echo "tests/registry.py did not start"; cat "$all/errors"; exit 1; }
 check "login"                "1 1"       "$(login tester $PASS $R | grep -c Succeeded) $(login tester $PASS $F | grep -c Succeeded)"
-ALL="login_ push formats shared broken secret"; [ $# == 0 ] || ALL=$*
+ALL="login_ push formats shared moved broken secret"; [ $# == 0 ] || ALL=$*
 for i in $ALL; do ( d=$all/$i.d; me=$i; mkdir "$d"; pass=0; fail=0; "$me" >"$all/$me" 2>&1; echo "$pass $fail" >"$all/$me.sum" ) & pids="$pids$! "; done
 for i in $ALL; do wait ${pids%% *} 2>/dev/null; pids=${pids#* }; cat "$all/$i"; read -r p f <"$all/$i.sum" || { echo "FAIL  $i did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); done
 [ $# != 0 ] || nowhere

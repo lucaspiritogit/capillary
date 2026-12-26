@@ -81,6 +81,9 @@ check "nothing has changed"  "$before $layers" "$(run t/built:1 sh -c "$show") $
 check "the settings too"     "accent"     "$(run t/built:1)"
 check "images keep their IDs" "$own"      "$(id t/caps:2)"
 check "file capabilities"    "1"          "$(t create --name arccap t/built:1 x >/dev/null; t cp arccap:/usr/bin/caddy - | grep -a -c 'SCHILY.xattr.security.capability='; t rm arccap >/dev/null)"
+t tag "$CAPS" t/over:1; t save t/over:1 >"$d/o.tar"; t tag t/built:1 t/over:1; t rmi t/built:1 >/dev/null; old=$(id t/over:1); t create --name arcover t/over:1 x >/dev/null; t load -q -i "$d/o.tar" >/dev/null
+check "load over a name"     "$own $old []" "$(id t/over:1) $(look "$(t inspect -f '{{.Image}}' arcover)" '{{.Id}} {{.RepoTags}}')"
+t rm arcover >/dev/null; t rmi "$old" >/dev/null
 check "missing image"        "1"          "$(says 'No such image' save -o "$d/c.tar" t/none)"
 }
 

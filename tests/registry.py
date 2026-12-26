@@ -61,6 +61,8 @@ for name in ("cut", "whole", "busy", "away", "changed", "private", "slow", "refr
 common, own = tar(("common", b"kept\n", {})), tar(("big", noise, {}), ("late", b"", {}))
 image("late/one", [("", common)])
 image("late/two", [("", common), ("", own)])
+# A name that is another image from the second time on.
+moved = [image("moved/x", [("", tar(("x", b"%d\n" % n, {})))]) for n in (1, 2)]
 LINK, HARD, DIRT, FIFO = tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE, tarfile.FIFOTYPE
 image("bad/dots", [("", tar(("../../../../../../tmp/capillary-escaped", b"x", {}), ("x", b"inside\n", {})))])
 image("bad/link", [("", tar(("tmp", b"", {"type": DIRT}), ("out", b"", {"type": LINK, "linkname": "/tmp"}), ("out/capillary-escaped", b"x", {}), ("up", b"", {"type": LINK, "linkname": "../../../../../../../../tmp"}), ("up/capillary-escaped", b"x", {}), ("x", b"inside\n", {})))])
@@ -152,6 +154,10 @@ class Registry(BaseHTTPRequestHandler):
             return self.refuse(401, "DENIED", "requested access to the resource is denied", ask)
         if kind == "manifests":
             m = manifests.get(what if what in manifests else repo)
+            if way == "moved":
+                with lock:
+                    n = seen[repo] = seen.get(repo, 0) + 1
+                m = manifests[moved[min(n, 2) - 1][0]]
             return self.answer(200, m, ("Content-Type", OCI + "manifest.v1+json")) if m else self.refuse(404, "MANIFEST_UNKNOWN", "manifest unknown")
         data = blobs.get(what)
         if data is None:
