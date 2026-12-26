@@ -61,6 +61,12 @@ for name in ("cut", "whole", "busy", "away", "changed", "private", "slow", "refr
 common, own = tar(("common", b"kept\n", {})), tar(("big", noise, {}), ("late", b"", {}))
 image("late/one", [("", common)])
 image("late/two", [("", common), ("", own)])
+# Layers that take their time: a second for each fifth, and longer in "wait". What they have in common is the first one. The last
+# nine of "ten" are small.
+for name in ("steps/x", "ten/x", "wait/left", "wait/right", "wait/quit", "both/left", "both/right"):
+    alone = name in ("steps/x", "ten/x", "wait/quit")
+    big = tar(("big", hashlib.sha256((name if alone else name.split("/")[0]).encode()).digest() + noise, {}))
+    image(name, [("", big)] + [("", tar(("small", (name + str(n)).encode(), {}))) for n in range(9 if name == "ten/x" else 1)])
 # A name that is another image from the second time on.
 moved = [image("moved/x", [("", tar(("x", b"%d\n" % n, {})))]) for n in (1, 2)]
 LINK, HARD, DIRT, FIFO = tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE, tarfile.FIFOTYPE
@@ -185,6 +191,16 @@ class Registry(BaseHTTPRequestHandler):
             # The connection breaks in the middle, once at each of two places.
             self.wfile.write(data[start:n * 1000000])
             self.close_connection = True
+        elif way in ("steps", "ten", "wait", "both"):
+            try:
+                for at in range(start, len(data), 600000):
+                    time.sleep(2 if way == "wait" else 1)
+                    self.wfile.write(data[at:at + 600000])
+                    self.wfile.flush()
+                self.note("whole")
+            except OSError:
+                self.note("broke off")
+                self.close_connection = True
         elif way in ("slow", "late"):
             for at in range(start, len(data), 300000):
                 self.wfile.write(data[at:at + 300000])

@@ -1594,7 +1594,7 @@ async function work_pull(p){
     const take=l=>{
       if(!l.trim())return;
       const m=JSON.parse(l);if(m.error)throw Error(m.error);
-      if(m.id)p.layers.set(m.id,m.status);else if(/^Digest/.test(m.status))done=true};
+      const g=m.progressDetail;if(m.id)p.layers.set(m.id,g?.total?'Downloading, '+Math.floor(100*g.current/g.total)+'%':m.status);else if(/^Digest/.test(m.status))done=true};
     for(;;){
       const r=await rd.read().catch(()=>{throw Error('The connection to Capillary was lost during the download')});if(r.done)break;
       const ls=(buf+=dec.decode(r.value,{stream:true})).split('\n');buf=ls.pop();ls.forEach(take);draw_pull(p)}
@@ -1607,15 +1607,16 @@ async function work_pull(p){
   // The Images view shows the result itself, and so does the form.
   if($('v-images').hidden&&!$('rd').open)toast(p.end,s+(p.end=='good'?'':': '+p.text));else tell(s);
   refresh();if(p.end=='bad')throw Error(p.text)}
+const on_way=s=>/^(Pulling|Downloading)/.test(s);
 function draw_pull(p){
-  const all=[...p.layers],done=all.filter(l=>l[1]!='Pulling fs layer').length,bad=p.end=='bad';
+  const all=[...p.layers],done=all.filter(l=>!on_way(l[1])).length,bad=p.end=='bad';
   if(!p.end&&all.length)p.text=done+' of '+all.length+(all.length==1?' layer':' layers')+' done';
   put(p.say,p.text);p.el.dataset.s=p.end;if(!p.end)p.watch?.(p.text);
   if(p.end&&p.mark.tagName=='I'){const i=icon(bad?'alert':'check');p.mark.replaceWith(i);p.mark=i;p.x.hidden=false;p.again.hidden=!bad;p.sign.hidden=!bad||!closed(p.text);p.run.hidden=bad}
   p.list.hidden=!all.length||p.end=='good';
   const k=JSON.stringify([all,p.end]);
   if(p.k!=k){p.k=k;p.list.replaceChildren(...all.map(([id,s])=>{
-    const wait=s=='Pulling fs layer',li=el('li','',wait?bad?icon('wipe'):el('i','spin'):icon('check'),el('code','',id),wait?bad?'Not finished':'Downloading':s=='Already exists'?'Already here':'Done');
+    const wait=on_way(s),li=el('li','',wait?bad?icon('wipe'):el('i','spin'):icon('check'),el('code','',id),wait?bad?'Not finished':s=='Pulling fs layer'?'Waiting':s:s=='Already exists'?'Already here':'Done');
     li.dataset.s=wait?'':'good';return li}))}
   $('n-pull').hidden=![...pulls.values()].some(p=>!p.end)}
 const start_pull=n=>pull(n).catch(()=>{});
