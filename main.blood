@@ -27,6 +27,7 @@ fn command(args: Vec<str>) -> u8 needs { C, std.sys.Stdio } {
 fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fault } {
     if std.os.target() is .MacOs { fail fault(500, "this engine runs on Linux. On macOS, build the app with vm/package.sh") }
     let set = config()?
+    let group = if set.group.is_empty() { 0 } else { group_number(set.group)? }
     if set.check { let _ = (try C.write(1, "The settings are fine.\n")).ok(); return }
     protect_self()
     let port = set.dashboard.to_u16()
@@ -54,6 +55,11 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let listener = try { std.os.unix_listen(SOCK, 128)? } catch { std.os.Errno { code } => fail fault(500, "cannot listen on ${SOCK}, errno ${code} (run as root)") }
     let _ = C.umask(old)
     defer std.os.close_quiet(move listener)
+    // Only root could open it until here, and it only gets more open once it belongs to the right group.
+    if group != 0 {
+        let _ = must(try C.lchown(z(SOCK), 0, group), "give ${SOCK} to the group ${set.group}")?
+        let _ = must(try C.chmod(z(SOCK), 432), "open ${SOCK} to the group ${set.group}")?
+    }
     let door = listener.borrow().raw_fd()
 
     let _ = C.signal(13, 1)

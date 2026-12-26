@@ -11,7 +11,7 @@ t() { timeout -k 1 $((15*SLOW)) docker "$@"; }
 check() { # name, wanted, got
   if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
 until_() { for _ in $(seq $((100*SLOW))); do [ "$(eval "$1")" == "$2" ] && break; sleep .1; done; eval "$1"; }
-d=$(mktemp -d); trap 'rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null' EXIT
+d=$(mktemp -d); trap 'rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null; groupdel cap-test-group 2>/dev/null' EXIT
 pid=$(pgrep -xo capillary); mapfile -d '' -t args <"/proc/$pid/cmdline"; cp "/proc/$pid/exe" "$d/capillary"
 again() { # signal
   kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done
@@ -79,5 +79,14 @@ check "logs"                 "{local map[max-file:3 max-size:2m]} {local map[max
 echo '{"dns":["9.8.7.5"]}' >"$d/config.json"
 check "a change works at once" "nameserver 9.8.7.5" "$(t run --rm "$IMG" grep nameserver /etc/resolv.conf)"
 args=("${args[@]:0:${#args[@]}-2}")
+
+# A group that may use the engine without sudo
+as() { local g=--clear-groups; [ -z "$2" ] || g=--groups=$2; setpriv --reuid "$1" --regid "$1" "$g" docker ps -q >/dev/null 2>&1 && echo yes || echo no; }
+check "an unknown group"     "1 no"      "$("$d/capillary" --group cap-none 2>&1 | grep -c 'there is no group cap-none') $(as 65534)"
+again TERM; check "only root by default" "600 0:0 no" "$(stat -c '%a %u:%g' /run/capillary.sock) $(as 65534)"
+groupadd cap-test-group; gid=$(getent group cap-test-group | cut -d: -f3)
+args+=(--group cap-test-group); again TERM
+check "--group"              "660 0:$gid yes no" "$(stat -c '%a %u:%g' /run/capillary.sock) $(as 65534 "$gid") $(as 65534)"
+args=("${args[@]:0:${#args[@]}-2}"); again TERM; groupdel cap-test-group
 kill $web; ip address del $ip/32 dev lo; args=("${args[@]:0:${#args[@]}-2}"); again TERM
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

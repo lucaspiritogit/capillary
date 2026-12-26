@@ -1,6 +1,19 @@
 #!/bin/sh
 # Builds capillary and installs it to /usr/local/bin. Run as your normal user, on Linux, in WSL2 or on macOS.
+#   --group NAME   on Linux, lets the members of this group use the engine without sudo, makes it if needed, and adds you to it.
+#                  Every member can do what root can.
 set -eu
+fail() { echo "$1" >&2; exit 1; }
+group=
+while [ $# != 0 ]; do
+    case $1 in
+        --group) group=${2:-}
+            case $group in '' | -* | *[!a-z0-9_-]*) fail "--group needs the name of a group" ;; esac
+            [ "$(uname)" != Darwin ] || fail "--group is for Linux. On a Mac, the engine is yours alone, and needs no sudo."
+            shift 2 ;;
+        *) fail "usage: ./install.sh [--group NAME]" ;;
+    esac
+done
 cd "$(dirname "$0")"
 BLOOD=0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
@@ -61,4 +74,14 @@ blood build capillary.main -o ./capillary
 sudo install -m 755 ./capillary /usr/local/bin/
 sudo install -D -m 755 ./cli.sh /usr/local/lib/capillary/cli.sh
 sudo rm -f /usr/local/bin/cap-docker # what `capillary COMMAND` was before
+if [ -n "$group" ]; then
+    me=${SUDO_USER:-$(id -un)} set=/etc/capillary/config.json
+    getent group "$group" >/dev/null || sudo groupadd --system "$group"
+    [ "$me" = root ] || sudo usermod -aG "$group" "$me"
+    if [ ! -e "$set" ]; then
+        sudo mkdir -p /etc/capillary
+        echo "{ \"group\": \"$group\" }" | sudo tee "$set" >/dev/null
+    elif ! grep -q "\"group\": *\"$group\"" "$set"; then echo "Add this to $set: \"group\": \"$group\""; fi
+    echo "Members of the group $group can use Capillary without sudo after their next login. Each of them can do everything that root can on this computer."
+fi
 echo "Done. Start it with: sudo capillary"

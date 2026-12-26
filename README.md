@@ -307,7 +307,15 @@ Seccomp and AppArmor can each be turned off with `unconfined`. `--privileged` tu
 
 Where the kernel cannot enforce rules for devices, which needs BPF for cgroup v2, all that a container can write to is mounted so that device files do not work. Options that need the rules, such as `--device` and `--cap-add SYS_ADMIN`, are then refused.
 
-Only root can open the engine's socket. Whoever can use it controls the computer. That is also true for a container that gets it with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. So does the socket's path on the Mac, `~/.capillary/capillary.sock`, which tools such as Testcontainers and `act` pass on. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
+Only root can open the engine's socket. Whoever can use it controls the computer. If you want to use the engine without `sudo`, for example from an IDE or with Testcontainers, name a group:
+
+```sh
+./install.sh --group capillary    # makes the group, adds you to it, and writes it to the settings
+```
+
+Log out and in again, and restart the engine. **Every member of that group is as powerful as root,** because a container can mount all of this computer's files. So only add people whom you would also give the root password. Without a group, only root gets in. `capillary --group NAME` does the same for a group that exists.
+
+A container that gets the socket is as powerful too, for example with `-v /var/run/docker.sock:/var/run/docker.sock`, as Traefik and Portainer want it. If there is no Docker on this computer, that path means Capillary's own socket, and on a Mac it always does. So does the socket's path on the Mac, `~/.capillary/capillary.sock`, which tools such as Testcontainers and `act` pass on. With Docker installed, it is Docker's: write `-v /run/capillary.sock:/var/run/docker.sock` instead.
 
 This version was reviewed for ways out of a container, for hostile images, registries and web pages, and for other users and computers. No way from a default container to the host was found. That was a review by the same kind of tool that wrote most of the code, not by an independent expert.
 
@@ -330,9 +338,10 @@ On Linux, the engine reads `/etc/capillary/config.json`, if it is there. The nam
 | `dns`, `dns-search`, `dns-opts` | Name servers, search domains and options for containers that have none of their own |
 | `log-driver`, `log-opts` | The logging driver and its options, for new containers that have none of their own |
 | `dashboard` | The dashboard's port, or `"off"` |
+| `group` | A group whose members may use the engine without `sudo`, like the option `--group`. See [Security](#security) |
 
 - **Mistakes:** an unknown name or a wrong value stops the start, and the error says which one. `capillary --check-config` only checks the settings. `--config FILE` reads another file. An option such as `--dashboard` wins over the file.
-- **Changes** work at once, except for `dashboard`, which needs a restart. Name servers reach a container when it starts. If the file has a mistake by then, `run`, `create` and `pull` fail and name it.
+- **Changes** work at once, except for `dashboard` and `group`, which need a restart. Name servers reach a container when it starts. If the file has a mistake by then, `run`, `create` and `pull` fail and name it.
 - **Mirrors** help against Docker Hub's limit for pulls. If a mirror cannot be reached or does not have an image or a layer, the next one is asked, and in the end Docker Hub. `pull` says so. Your login for Docker Hub is never sent to a mirror. Digests are checked as always, but which image a tag stands for is the mirror's decision, so only name one that you trust. One with plain `http` has to be in `insecure-registries` too. BuildKit downloads by itself and does not use these mirrors.
 
 On a Mac there is no such file yet.
@@ -447,7 +456,7 @@ These tools were tried with the engine's socket too:
 - **[Testcontainers](https://testcontainers.com) for Node 12:** Postgres, Redis, networks, copying files, building an image, and its own cleanup.
 - **The [devcontainer](https://github.com/devcontainers/cli) command:** a dev container with a Dockerfile, a feature and a command after creation, with `DOCKER_BUILDKIT=0 devcontainer up --buildkit never`. With BuildKit it fails, for the reason [below](#known-problems).
 
-Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`. On Linux they need `sudo`, because only root can open that socket.
+Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`. On Linux they need `sudo`, because only root can open that socket, unless you name a [group](#security) for it.
 
 ## How it works
 
