@@ -7,8 +7,8 @@ namespace capillary
 
 const UNDER: str = ".capillary.localhost"
 
-/// The port from `--domains`, or 0 without it.
-pub fn domain_port() -> u16 needs { C } { match (try config()) { .Ok(o) => o.domains.to_u16(), .Err(_) => 0 } }
+/// The port of `--domains` that the engine listens on, or 0 without one.
+pub fn domain_port() -> u16 needs { C } { std.num.parse_u16(slurp(NAME_PORT) ?? "") ?? 0 }
 
 /// What a request asks for: a port of a container, perhaps as a WebSocket.
 struct Call { id: str, name: str, port: u16, live: bool, body: Body }

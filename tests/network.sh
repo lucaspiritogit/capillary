@@ -84,7 +84,7 @@ rules() { for x in iptables ip6tables; do $x-save 2>/dev/null | sed -n -e 's/ \[
 
 docker image inspect "$IMG" >/dev/null 2>&1 || timeout 200 docker pull -q "$IMG" >/dev/null
 docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-b capt-in capt-4 capt-s >/dev/null 2>&1
-D=18190; quiet=$(ss -Hltn "sport = :$D"); args+=(--domains $D)
+D=18197; quiet=$(ss -Hltn "sport = :$D"); args+=(--domains $D)
 stop TERM; rules >"$d/before"; start
 
 ip netns add $O; ip link add capo0 type veth peer name capo1 netns $O; ip addr add 198.18.7.1/24 dev capo0; ip link set capo0 up

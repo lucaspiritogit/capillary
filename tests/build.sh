@@ -64,8 +64,8 @@ notes() { find $ROOT/layers -maxdepth 1 -name '*.now' | wc -l; }
 local one two three notes; notes=$(notes); one=$(again x); docker tag cap-build-again cap-build-again:old; two=$(again x --no-cache)
 check "--no-cache makes new layers"  "yes"       "$([ -n "$one" ] && [ "$one" != "$two" ] && echo yes)"
 check "and later builds use them"    "$two $two" "$(again x) $(again y)"
-docker rmi cap-build-again >/dev/null; three=$(again x)
-check "but never an older one"       "yes"       "$([ -n "$three" ] && [ "$three" != "$one" ] && echo yes)"
+docker rmi cap-build-again >/dev/null; docker image prune -f --filter label=capbuild=again >/dev/null; three=$(again x)
+check "but never an older one"       "yes"       "$([ -n "$three" ] && [ "$three" != "$one" ] && [ "$three" != "$two" ] && echo yes)"
 docker rmi cap-build-again cap-build-again:old >/dev/null; docker image prune -f --filter label=capbuild=again >/dev/null; "$CAP" builder prune -af >/dev/null 2>&1
 check "nothing of that stays"        "yes"       "$([ "$(notes)" -le "$notes" ] && echo yes)"
 # Only what is needed is built, and mistakes are found before that.

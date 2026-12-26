@@ -76,6 +76,9 @@ args+=(--config "$d/config.json"); again TERM
 check "settings in info"     "local [https://m.example]" "$(t info -f '{{.LoggingDriver}} {{.RegistryConfig.Mirrors}}')"
 check "the dashboard's port" "200"       "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:7999/)"
 check "the port for names"   "127.0.0.1:7998" "$(ss -Hltn "sport = :7998" | awk '{print $4}')"
+sed -i s/7998/7997/ "$d/config.json"; noted=$(cat /run/capillary.domains)
+sed -i 's/"domains":7997/"domains":"off"/' "$d/config.json"; again TERM
+check "the port that is open" "7998 gone" "$noted $([ -e /run/capillary.domains ] || echo gone)"
 check "name servers"         "nameserver 9.8.7.6 options ndots:3 search my.lan" "$(t run --rm "$IMG" cat /etc/resolv.conf | sort | xargs)"
 check "a container's own win" "nameserver 9.9.9.9 options ndots:3 search my.lan" "$(t run --rm --dns 9.9.9.9 "$IMG" cat /etc/resolv.conf | sort | xargs)"
 log() { t create --name e2e "$@" "$IMG" true >/dev/null; t inspect -f '{{.HostConfig.LogConfig}}' e2e; t rm e2e >/dev/null; }

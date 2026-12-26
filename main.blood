@@ -116,7 +116,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     // When containers get new name servers. A change often comes in several steps.
     let renew: i64 = -1
     let next = run_due(files)
-    note_port(if page < 0 { -1 } else { port.to_i64() })
+    note_port(DESK_PORT, if page < 0 { -1 } else { port.to_i64() })
+    note_port(NAME_PORT, if names < 0 { -1 } else { set.domains.to_i64() })
     tell_systemd("READY=1")
 
     let me = C.getpid()
@@ -206,7 +207,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     // One that is just repairing the rules would put them back.
     if desk.guard.pid > 0 { let _ = finish(desk.guard.pid) }
     drop_nets()
-    note_port(-1)
+    for f in [DESK_PORT, NAME_PORT] { note_port(f, -1) }
     let _ = (try C.unlink(z(SOCK))).ok()
 }
 

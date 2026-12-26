@@ -53,10 +53,11 @@ pub fn token() -> str needs { C, std.sys.Fs } fails { Fault } {
     t
 }
 
-/// Holds the port of the dashboard while the engine runs and has one.
-const DESK_PORT: str = "/run/capillary.port"
+/// Hold the port of the dashboard and the one of `--domains` while the engine runs and has them. The settings can already say something else.
+pub const DESK_PORT: str = "/run/capillary.port"
+pub const NAME_PORT: str = "/run/capillary.domains"
 
-pub fn note_port(port: i64) needs { C, std.sys.Fs } { if port < 0 { let _ = (try C.unlink(z(DESK_PORT))).ok() } else { let _ = (try spit(DESK_PORT, "${port}")).ok() } }
+pub fn note_port(file: str, port: i64) needs { C, std.sys.Fs } { if port < 0 { let _ = (try C.unlink(z(file))).ok() } else { let _ = (try spit(file, "${port}")).ok() } }
 
 /// The link to the dashboard of the engine that runs. It is as good as root's password, so only root can make it.
 pub fn dashboard_link() -> str needs { C, std.os.Libc, std.sys.Fs } fails { Fault } {

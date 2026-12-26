@@ -129,14 +129,14 @@ SCTP ports are refused, and so are network drivers such as `macvlan` and `overla
 
 ### Names in the browser
 
-Start the engine with `sudo capillary --domains 8000`, and every container has an address of its own, without publishing a port:
+Write `"domains": 8000` into the [settings](#settings) and restart the engine with `sudo systemctl restart capillary`. If you start it by hand, `sudo capillary --domains 8000` does the same. Then every container has an address of its own, without publishing a port:
 
 | Address | What it leads to |
 |---|---|
 | `http://web.capillary.localhost:8000` | The container `web` |
 | `http://api.shop.capillary.localhost:8000` | The service `api` of the Compose project `shop` |
 
-- **Nothing to set up:** browsers, curl and most systems know that names below `localhost` are this computer. With `--domains 80`, the address needs no port.
+- **Nothing to set up:** browsers, curl and most systems know that names below `localhost` are this computer. With port 80, the address needs no port.
 - **The port in the container** is the one that the label `capillary.port` names, or else the only TCP port that the image or container exposes, or else 80. It must speak plain HTTP. WebSockets work too.
 - **It is off by default,** because it reaches ports that nobody published. It only answers on `127.0.0.1`, and never leads to this computer itself. Every program on this computer can use it.
 - **Web pages:** a website can link to such an address or show a picture from it, as with any address, but it cannot read anything there, send data or open a WebSocket. Pages on `localhost` can. The page of a container can do so with containers that share a network with it.
