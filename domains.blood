@@ -69,8 +69,10 @@ fn asked_for(head: str) -> Call needs { C, std.sys.Fs } fails { Fault } {
     if name.len() <= UNDER.len() || !name.ends_with(UNDER) { fail fault(403, "wrong host name: use NAME${UNDER}") }
     // A website must not change anything in a container. It cannot forge these two, and the second is there when a page of the container hides the first.
     let origin = header(head, "origin")
-    if !origin.is_empty() && !is_near(origin) && header(head, "sec-fetch-site") != "same-origin" { fail fault(403, "wrong origin: only pages from this computer may do this") }
+    let other = !origin.is_empty() && header(head, "sec-fetch-site") != "same-origin"
+    if other && !is_near(origin) { fail fault(403, "wrong origin: only pages from this computer may do this") }
     let s = whose(sub(name, 0, name.len() - UNDER.len()))?
+    if other && !may_call(origin, s) { fail fault(403, "wrong origin: the page of another container may only do this if the two share a network") }
     if pid_of(s.id) <= 0 { fail fault(503, "container ${s.name} is not running") }
     if paused(s.id) { fail fault(503, "container ${s.name} is paused") }
     let coding = header(head, "transfer-encoding")
@@ -91,14 +93,32 @@ fn times(head: str, name: str) -> u64 {
 
 /// True for pages from this computer, such as `http://localhost:3000`.
 fn is_near(origin: str) -> bool {
-    let from = (origin.find("://") ?? return false) + 3
+    let name = host_in(origin)
+    name == "localhost" || name == "127.0.0.1" || name == "[" || name.ends_with(".localhost")
+}
+
+/// The host in an origin, without its port. Of `[::1]`, the only IPv6 address that counts here, that is `[`.
+fn host_in(origin: str) -> str {
+    let from = (origin.find("://") ?? return "") + 3
     let host = sub(origin, from, origin.len())
-    if host.starts_with("[::1]") { return true }
-    let name = sub(host, 0, host.find(":") ?? host.len())
-    name == "localhost" || name == "127.0.0.1" || name.ends_with(".localhost")
+    if host.starts_with("[") && !host.starts_with("[::1]") { return "" }
+    sub(host, 0, host.find(":") ?? host.len())
+}
+
+/// False for the page of a container that cannot reach this one by itself. Networks keep containers apart, and the browser must not
+/// be a way around that.
+fn may_call(origin: str, s: Spec) -> bool needs { C, std.sys.Fs } {
+    let name = host_in(origin)
+    if !name.ends_with(UNDER) { return true }
+    let .Ok(from) = (try whose(sub(name, 0, name.len() - UNDER.len()))) else { return false }
+    if from.id == s.id { return true }
+    let mine = addresses(s.id)
+    for a in addresses(from.id) { for b in mine { if a.id == b.id { return true } } }
+    false
 }
 
 /// Finds a container by its name, or as SERVICE.PROJECT with the names that Compose gives. Browsers write them all in small letters.
+/// Images that Compose built have those names too. Only a container of its own also has a number.
 fn whose(name: str) -> Spec needs { C, std.sys.Fs } fails { Fault } {
     let all = all_specs()
     for s in all { if lower(s.name) == name { return s.clone() } }
@@ -106,7 +126,7 @@ fn whose(name: str) -> Spec needs { C, std.sys.Fs } fails { Fault } {
     let low: u64 = std.u64.MAX
     for s in all {
         let l = labels_of(s)
-        if lower("${l.lookup("com.docker.compose.service") ?? ""}.${l.lookup("com.docker.compose.project") ?? ""}") != name || l.lookup("com.docker.compose.oneoff") == .Some("True") { continue }
+        if lower("${l.lookup("com.docker.compose.service") ?? ""}.${l.lookup("com.docker.compose.project") ?? ""}") != name || l.lookup("com.docker.compose.container-number") is .None || l.lookup("com.docker.compose.oneoff") == .Some("True") { continue }
         // Of several, the first that runs.
         let n = (std.num.parse_u64(l.lookup("com.docker.compose.container-number") ?? "") ?? 1) + (if pid_of(s.id) > 0 { 0 } else { 1000000 })
         if n < low { low = n; best = .Some(s.clone()) }

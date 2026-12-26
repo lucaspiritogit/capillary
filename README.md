@@ -134,7 +134,8 @@ Start the engine with `sudo capillary --domains 8000`, and every container has a
 
 - **Nothing to set up:** browsers, curl and most systems know that names below `localhost` are this computer. With `--domains 80`, the address needs no port.
 - **The port in the container** is the one that the label `capillary.port` names, or else the only TCP port that the image or container exposes, or else 80. It must speak plain HTTP. WebSockets work too.
-- **It is off by default,** because it reaches ports that nobody published. It only answers on `127.0.0.1`, and never leads to this computer itself. A website cannot send anything to a container this way, but pages on `localhost` can. Every program on this computer can use it.
+- **It is off by default,** because it reaches ports that nobody published. It only answers on `127.0.0.1`, and never leads to this computer itself. Every program on this computer can use it.
+- **Web pages:** a website can link to such an address or show a picture from it, as with any address, but it cannot read anything there, send data or open a WebSocket. Pages on `localhost` can. The page of a container can do so with containers that share a network with it.
 - **Left out:** containers that are only on internal networks, and those with `--network host`, `none` or `container:NAME`.
 - **A new connection for each request:** the answer always says `Connection: close`, so that a kept connection never leads to another container.
 

@@ -217,7 +217,7 @@ P
 # In a group of its own, because others still run here.
 ( page capt-W1 80 & page capt-w2 8000 --expose 8000 --expose 8000/udp & page capt-w3 81 --expose 80 --expose 81 --label capillary.port=81 &
 page capt-w4 80 --label com.docker.compose.project=capt --label com.docker.compose.service=api --label com.docker.compose.container-number=2 &
-page capt-w5 80 --network capt-in & page capt-w6 80 --network host --label capillary.port=${PORT:-7117} & page capt-w7 80 & page capt-w8 80 --label capillary.port=9 & wait )
+page capt-w5 80 --network capt-in & page capt-w6 80 --network host --label capillary.port=${PORT:-7117} & page capt-w7 80 & page capt-w8 80 --label capillary.port=9 --label com.docker.compose.project=capt --label com.docker.compose.service=api & wait )
 docker stop -t 0 capt-w7 >/dev/null; for c in 1 2 3 4; do until_ "code capt-w$c" 200 >/dev/null; done
 check "only with --domains"      ", then 127.0.0.1:$D" "$quiet, then $(ss -Hltn "sport = :$D" | awk '{print $4}' | xargs)"
 check "a page by name"           "capt-W1 GET /a?b=c 0 close" "$(path='/a?b=c' at capt-w1)"
@@ -235,6 +235,7 @@ check "internal, and this computer's network" "502 502" "$(code capt-w5) $(code 
 check "a port where nothing answers" "502 1" "$(code capt-w8) $(at capt-w8 | grep -c 'port 9 of container capt-w8')"
 for h in "localhost:$D" "127.0.0.1:$D" "capillary.localhost:$D" "capt-w1.capillary.localhost.evil.example" "capt-w1.localhost" "$(addr capt-W1 bridge)" ""; do check "refused: Host '$h'" 403 "$(code capt-w1 -H "Host:${h:+ $h}")"; done
 check "refused: a website"       "403 403 200 200" "$(code capt-w1 -d x -H 'Origin: https://evil.example') $(code capt-w1 -d x -H 'Origin: null') $(code capt-w1 -d x -H 'Origin: null' -H 'Sec-Fetch-Site: same-origin') $(code capt-w1 -d x -H 'Origin: http://localhost:3000')"
+check "pages of containers"      "200 200 403 403" "$(for o in capt-w1 capt-w2 capt-w5 capt-w9; do code capt-w1 -d x -H "Origin: http://$o.capillary.localhost:$D"; echo; done | xargs)"
 check "refused: two hosts, or two lengths" "400 400" "$(raw "GET / HTTP/1.1\r\nHost: capt-w1.capillary.localhost\r\nHost: capt-w2.capillary.localhost\r\n\r\n" | cut -c10-12) $(code capt-w1 -d x -H 'Transfer-Encoding: chunked' -H 'Content-Length: 1')"
 check "not from outside"         "-" "$(away tcp/$H4/$D)"
 python3 -I - $D <<'P' &
