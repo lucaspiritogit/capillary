@@ -81,7 +81,7 @@ check "early: an unknown mount"          "1 0" "$(early 'RUN --mount=type=what,t
 check "early: an option of BuildKit"     "1 0" "$(early 'COPY --what . /' 'does not support COPY --what')"
 raw() { file 'RUN true'; tar -C "$d" -c Dockerfile | curl -s --unix-socket /run/capillary.sock -H 'Content-Type: application/x-tar' --data-binary @- "http://x/v1.44/build?$1" >"$d/log"; echo "$(grep -c '^{"errorDetail"' "$d/log") $(grep -c Step "$d/log")"; }
 check "early: a wrong tag"               "1 0 1 0" "$(raw t=Not%20one) $(raw t=a:b:c)"
-check "early: an empty extra host"       "1 0" "$(raw extrahosts=%20)"
+check "early: an empty extra host"       "1 0" "$(raw extrahosts=)"
 # What the steps get
 steps() { own --no-cache "$@" "$d" | sed '1,/^Step 2/d' | grep -v '^Step\|^ --->\|^Success' | xargs; }
 file 'RUN grep there /etc/hosts | xargs; ulimit -Sn; ulimit -Hn; df -k /dev/shm | tail -1 | tr -s " " | cut -d" " -f2'
