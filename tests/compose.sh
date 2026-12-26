@@ -31,7 +31,7 @@ o up -d --wait --scale many=2 >/dev/null
 check "compose: conditions and scale" "beat job main many many" "$(o ps -a --format '{{.Service}}' | sort | xargs)"
 in_() { o exec -T main sh -c "$1" | xargs; }
 check "compose: files"           "FROM_FILE=yes in the file not-really-secret yes" "$(in_ 'cat /etc/conf /etc/inline; echo; cat /run/secrets/renamed; echo $FROM_FILE')"
-check "compose: memory folders"  "/dev/shm 10240 /mem 2048 /run 1024" "$(in_ "df -k /dev/shm /mem /run | awk 'NR > 1 {print \$6, \$2}'")"
+check "compose: memory folders"  "/dev/shm 10240 /mem 2048 /memory 3072 /run 1024" "$(in_ "df -k /dev/shm /mem /memory /run | awk 'NR > 1 {print \$6, \$2}'")"
 check "compose: limits"          "1000 2000 777" "$(in_ 'ulimit -n; ulimit -Hn; cat /proc/sys/net/core/somaxconn')"
 check "compose: rights"          "0000000000000001 10.1.2.3" "$(in_ "awk '/CapEff/ {print \$2}' /proc/self/status; getent hosts far | cut -d' ' -f1")"
 check "compose: init and hook"   "2 /hooked" "$(in_ 'pgrep -x sleep; ls /hooked')"

@@ -189,13 +189,26 @@ if plugin=$(command -v docker-compose); then
   . tests/compose.sh; compose_stack; compose_options; rm -rf "${s:?}"
 else echo "skipped: docker-compose is not installed"; fi
 
+# What containers and tools expect of a Mac: its name, the engine's socket under the path on the Mac, and terminals
+check "the engine's socket"  "OK OK" "$(for p in "$HOME/.capillary/capillary.sock" /var/run/docker.sock; do run -v "$p:/s" "$IMG" python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/s"); s.sendall(b"GET /_ping HTTP/1.0\r\n\r\n"); print(s.recv(999).decode()[-2:])'; done | xargs)"
+echo from-mac >"$d/new.txt"; python3 -m http.server -d "$d" $((PORT + 6)) >/dev/null 2>&1 & other=$!; disown; until_ok listens $((PORT + 6)); t network create own >/dev/null
+check "names for the Mac"    "from-mac from-mac from-mac from-mac" "$(for n in bridge own; do run --network $n "$IMG" sh -c "for h in host gateway; do wget -qO- -T 5 http://\$h.docker.internal:$((PORT + 6))/new.txt; done"; done | xargs)"
+check "the user's own wins"  "1.2.3.4" "$(run --network own --add-host host.docker.internal:1.2.3.4 "$IMG" getent hosts host.docker.internal | cut -d' ' -f1)"
+kill $other; t network rm own >/dev/null
+echo 'stty rows 33 cols 99; (sleep 1; stty rows 40 cols 120 </dev/tty) & docker --context capillary exec -it web sh -c "stty size; sleep 2; stty size"' >"$d/size"
+check "terminal size of exec" "33 99 40 120" "$(limit 20 script -q /dev/null sh "$d/size" </dev/null | tr -d '\r\b' | sed 's/^^D//' | xargs)"
+check "--ipc host, more maps and a tunnel" "ok 1048576 10 200" "$(run --ipc host "$IMG" sh -c 'echo ok >/dev/shm/capmac && cat /dev/shm/capmac && rm /dev/shm/capmac; cat /proc/sys/vm/max_map_count' | xargs) $(run --device /dev/net/tun --cap-add NET_ADMIN "$IMG" python3 -c 'import fcntl, os, struct; f = os.open("/dev/net/tun", 2); fcntl.ioctl(f, 0x400454ca, struct.pack("16sH22x", b"tun0", 0x1001)); s = os.fstat(f).st_rdev; print(os.major(s), os.minor(s))')"
+
 # Folders that the VM does not have
 mkdir "$d/new"; run -v "$d/new:/m" "$IMG" touch /m/out; check "bind mount is written to" "out" "$(ls "$d/new")"
 other=$(mktemp -d /private/tmp/capmac.XXXXXX); echo from-host >"$other/f"
-for p in "$other" "$other/none" /tmp /Volumes /opt/capmac /etc /var/lib/x; do
+tmp=$(mktemp -d); echo from-tmp >"$tmp/f"; ln -s "$tmp" "$other/link"; ln -s /etc "$other/bad"; ln -s /var/lib/capillary/volumes "$other/worse"
+check "folders for temporary files" "from-host from-host from-tmp from-tmp from-tmp new" "$(echo $(for p in "$other" "${other#/private}" "$tmp" "/private$tmp" "$other/link"; do run --mount "type=bind,src=$p,dst=/m" "$IMG" cat /m/f; done; run -v "${other#/private}/a/b:/m" "$IMG" touch /m/new; ls "$other/a/b"))"
+t volume create -o type=none -o o=bind -o device="$tmp" there >/dev/null; check "a volume for a folder" "from-tmp" "$(run -v there:/m "$IMG" cat /m/f)"; t volume rm there >/dev/null
+for p in "$other/bad" "$other/worse" "$other/worse/x" /private /private/etc /private/var/db /var/tmp / /run /Volumes /opt/capmac /etc /var/lib/x; do
   o=$(run -v "$p:/m" "$IMG" echo ran 2>&1); check "refuses -v $p" "failed, named" "$([ $? = 0 ] || printf 'failed, '; [[ $o == *"$p"* && $o != ran* ]] && echo named)"
 done
-rm -r "$other"
+rm -r "$other" "$tmp"
 
 # A port that another program has
 python3 -m http.server $((PORT + 1)) >/dev/null 2>&1 & other=$!; disown
