@@ -19,7 +19,10 @@ pub fn admit(conn: i32, r: Req, token: str) -> bool needs { C } fails { std.os.E
         return false
     }
     if r.method == "GET" && r.path == "/" {
-        write_all(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nContent-Length: ${PAGE.len()}\r\n\r\n${PAGE}")?
+        // Not every browser counts WebSockets to this address as 'self'.
+        let port = sub(host, name.len(), host.len())
+        let ws = if port.is_empty() || (std.num.parse_u16(sub(port, 1, port.len())) ?? 0) > 0 { " ws://${host}" } else { "" }
+        write_all(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'${ws}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nContent-Length: ${PAGE.len()}\r\n\r\n${PAGE}")?
         return false
     }
     if !(if is_socket(r) { socket_knows(r.head, token) } else { knows(r.head, token) }) {

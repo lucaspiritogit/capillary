@@ -141,6 +141,7 @@ w() { curl -s --noproxy '*' -m $((10*SLOW)) -o /dev/null -w '%{http_code} ' "$@"
 check "dashboard: token"     "200 401 401 401 " "$(w -H "$T"; w; w -H 'X-Capillary-Token;'; w -H "${T}0")"
 check "dashboard: host name" "403 403 403 200 " "$(w -H "$T" -H 'Host: evil.example'; w -H "$T" -H 'Host: 127.0.0.1.evil.example:7117'; w -H "$T" -H 'Host;'; w -H "$T" -H "Host: localhost:${W#*:}")"
 check "dashboard: origin"    "403 403 403 200 " "$(w -H "$T" -H 'Origin: http://evil.example'; w -H "$T" -H 'Origin: null'; w -H "$T" -H 'Origin: http://127.0.0.1:1'; w -H "$T" -H "Origin: http://$W")"
+check "dashboard: what its page may do" "default-src 'none' script-src 'unsafe-inline' connect-src 'self' ws://$W frame-ancestors 'none'" "$(curl -si --noproxy '*' "http://$W/" | tr -d '\r' | sed -n 's/^Content-Security-Policy: //p' | tr ';' '\n' | grep -E 'default|script|connect|frame' | xargs -d '\n' | tr -s ' ' | sed 's/^ //')"
 check "dashboard is only here" "127.0.0.1:${W#*:}" "$(ss -Hltn "sport = :${W#*:}" | awk '{print $4}' | xargs)"
 t rm -f secw >/dev/null 2>&1; t run -d --name secw --network none $IMG sleep 100 >/dev/null
 tok=${T#*: } python3 -I - "$W" >"$d/ws" <<'P'
