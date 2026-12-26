@@ -239,8 +239,8 @@ pub fn wanted_nets(mut s: Spec, c: std.json.Cursor) -> Vec<Endpoint> needs { C, 
         let other = find(sub(s.net, 10, s.net.len()))?
         if out.len() > 0 || s.publish.len() > 0 || s.dns.len() + s.dns_search.len() + s.dns_options.len() + s.hosts.len() > 0 { fail fault(400, "a container that uses the network of another one cannot have networks, published ports, DNS options or extra hosts of its own") }
         if !c.str_or("Hostname", "")?.is_empty() || !s.domainname.is_empty() { fail fault(400, "a container that uses the network of another one cannot have a host name of its own") }
-        if !own_net(other) { fail fault(501, "capillary cannot share the network of ${other.name}, because it has none of its own") }
-        s.net = "container:${other.id}"
+        // If the other one uses the network of this computer or of a third one, so does this.
+        s.net = if own_net(other) { "container:${other.id}" } else { other.net.clone() }
         s.hostname = other.hostname.clone()
         s.domainname = other.domainname.clone()
         return []
