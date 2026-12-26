@@ -226,18 +226,24 @@ ${hooks(true)}E
 // ---- After somebody else changed the firewall
 
 /// Makes the kernel match the networks on disk again if another program has taken away some of the rules, as `nft flush ruleset` and many
-/// firewall scripts do. Nothing is taken away for that, not even for a moment. Runs under the network lock.
-fn repair_nets() needs { C, std.sys.Fs } fails { Fault } {
-    let nets = [n.clone() for n in all_nets() if !n.subnet.is_empty()]
-    if rules_there(nets, false) && (!has_six() || rules_there(nets, true)) { return }
+/// firewall scripts do. Nothing is taken away for that, not even for a moment. Runs under the network lock. False if nothing was missing.
+fn repair_nets() -> bool needs { C, std.sys.Fs } fails { Fault } {
+    if all_rules_there()? { return false }
     // Without this, whoever can reach this computer could pass through it until the rules are back.
     for v in [("4", "iptables"), ("6", "ip6tables")] { if has_changed(v.0) { tool([v.1, "-w", "-P", "FORWARD", "DROP"], "", 0, [])? } }
     setup_nets()?
+    true
 }
 
-/// True if none of the engine's rules is missing. There can be more for a moment, of a container that has just ended.
-fn rules_there(nets: Vec<Net>, six: bool) -> bool needs { C, std.sys.Fs } {
-    let there = (try hear_tool([if six { "ip6tables-save" } else { "iptables-save" }], "", 0, [])).ok() ?? ""
+/// True if none of the engine's rules is missing.
+fn all_rules_there() -> bool needs { C, std.sys.Fs } fails { Fault } {
+    let nets = [n.clone() for n in all_nets() if !n.subnet.is_empty()]
+    rules_there(nets, false)? && (!has_six() || rules_there(nets, true)?)
+}
+
+/// The same for one kind of addresses. There can be more for a moment, of a container that has just ended.
+fn rules_there(nets: Vec<Net>, six: bool) -> bool needs { C, std.sys.Fs } fails { Fault } {
+    let there = hear_tool([if six { "ip6tables-save" } else { "iptables-save" }], "", 0, [])?
     let own: u64 = 0
     let leads: u64 = 0
     for l in there.lines() { if l.starts_with("-A CAPILLARY") { own = own + 1 } else if l.starts_with("-A ") && l.contains("-j CAPILLARY") { leads = leads + 1 } }
@@ -307,7 +313,7 @@ pub fn guard_nets(mut g: Guard, me: i32) -> i64 needs { C, std.sys.Fs } {
         end_with(me)
         close_rest(-1, -1, -1)
         reset_signals()
-        let why = try { let _ = lock_nets()?; if exists(NET_READY) { repair_nets()? }; "" } catch { Fault { msg, .. } => msg }
+        let why = try { let _ = lock_nets()?; if exists(NET_READY) && repair_nets()? && !all_rules_there()? { "some are missing again" } else { "" } } catch { Fault { msg, .. } => msg }
         if !why.is_empty() { let _ = (try write_all(2, "capillary: could not repair the firewall rules: ${why}\n")).ok() }
         C.exit_now(if why.is_empty() { 0 } else { 1 })
     }
@@ -315,11 +321,12 @@ pub fn guard_nets(mut g: Guard, me: i32) -> i64 needs { C, std.sys.Fs } {
     -1
 }
 
-/// Called when any child of the daemon has ended. One that failed would only fail again at once.
+/// Called when any child of the daemon has ended. One that failed would only fail again at once, and writing the rules makes the kernel
+/// report changes too.
 pub fn guard_free(mut g: Guard, pid: i32, broke: bool) needs { C } {
     if pid != g.pid { return }
     g.pid = 0
-    if broke { g.rest = now_ms() + 30000; g.due = now_ms() }
+    if broke { g.rest = now_ms() + 5000; g.due = now_ms() }
 }
 
 /// Lets connections from this computer to its own 127.0.0.1 be led to a container with published ports. Only its networks get this.
@@ -423,7 +430,7 @@ pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32, new: bool) needs { C, std.s
     defer { let _ = C.close(lock) }
     // After its end, nobody would take its rules away again.
     if pid_of(s.id) != pid { fail fault(409, "container ${s.name} was stopped while it started") }
-    if !exists(NET_READY) { setup_nets()? } else if has_changed("legacy") { repair_nets()? }
+    if !exists(NET_READY) { setup_nets()? } else if has_changed("legacy") { let _ = repair_nets()? }
     for e in to { attach(s, e, pid)? }
     for e in to { if custom(e.net) { serve_names(pid)?; break } }
     let ports = ports_of(s.id)
@@ -432,7 +439,7 @@ pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32, new: bool) needs { C, std.s
         if new {
             let done = try { for six in [false, true] { let rules = port_rules(s.id, six); if !rules.is_empty() { restore("*nat\n${rules}COMMIT\n", six)? } } }
             // Somebody has just taken the chains away. This also writes the rules for this container.
-            if done.is_err() { repair_nets()? }
+            if done.is_err() { let _ = repair_nets()? }
         } else { write_ports()? }
     }
     let used: Vec<str> = []
