@@ -207,12 +207,12 @@ t create --name capt-k --network capt-a -p 18190:80 -p 18191-18196:81-86/udp "$I
 rounds=$((SLOW > 1 ? 40 : 100)); fds() { ls "/proc/$pid/fd" | wc -l; }
 had=$(still fds)
 cat >"$d/kill.py" <<'P'
-import http.client, random, socket, sys, threading, time
+import http.client, os, random, socket, sys, threading, time
 def call(what):
     c = http.client.HTTPConnection("d"); c.sock = socket.socket(socket.AF_UNIX); c.sock.connect("/run/capillary.sock")
     c.request("POST", "/containers/capt-k/" + what); r = c.getresponse(); r.read(); return r.status
 done = 0
-for _ in range(int(sys.argv[1])):
+for i in range(int(sys.argv[1])):
     s = socket.socket(); s.setsockopt(1, 2, 1); end = time.time() + 20
     while True: # the last run may need a moment to let go
         try: s.bind(("0.0.0.0", 18190)); break
@@ -222,12 +222,13 @@ for _ in range(int(sys.argv[1])):
     s.listen()
     threading.Timer(random.random() / 5, s.close).start()
     t = threading.Thread(target=call, args=("start",)); t.start()
+    if i % 2: time.sleep(random.random() * float(sys.argv[3]))
     while call("kill") != 204 and t.is_alive(): pass
-    t.join(); call("kill"); done += call("wait") == 200
+    t.join(); call("kill"); done += call("wait") == 200 and not any(os.path.exists(sys.argv[2] + f) for f in ("ip", "ready", "pid"))
 print(done)
 P
-check "killed while it starts"   "$rounds" "$(python3 -I "$d/kill.py" $rounds)"
 file=/var/lib/capillary/containers/$(docker inspect -f '{{.Id}}' capt-k)/ports.json
+check "killed while it starts"   "$rounds" "$(python3 -I "$d/kill.py" $rounds "${file%ports.json}" $((SLOW > 1 ? 2 : 1)))"
 check "leaves nothing"           "gone free 0 $had" "$(until_ "[ -e $file ] || echo gone" gone) $(python3 -I -c 'import socket; s = socket.socket(); s.setsockopt(1, 2, 1); s.bind(("0.0.0.0", 18190)); s.listen(); print("free")') $(iptables-save | grep -c 'dport 1819') $(until_ fds "$had")"
 s=$(date +%s%N); t start capt-k >/dev/null
 check "and the next start is quick" "true yes" "$(docker inspect -f '{{.State.Running}}' capt-k) $([ $((($(date +%s%N)-s)/1000000)) -lt $((2000*SLOW)) ] && echo yes)"
@@ -292,19 +293,21 @@ while True:
     s.sendto(q[:2] + b"\x81\x80\0\1\0" + bytes([four]) + bytes(4) + q[12:end] + (b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4\xc0\0\2\7" if four else b""), a)
 P
 python3 -I "$d/dns.py" & fake=$!
+# Asks all the time, and says at the end what the answers were and how long there was none at most, in milliseconds.
 cat >"$d/names.py" <<'P'
-import socket, time
-end = time.time() + 20
-for name in ("capt-n2", "outside.example"):
-    while time.time() < end:
-        try: print(socket.gethostbyname(name)); break
-        except OSError: time.sleep(.02)
+import os, socket, time
+last = time.time(); worst = 0; seen = set()
+while not os.path.exists("/t/stop"):
+    try: seen.add(" ".join(socket.gethostbyname(n) for n in ("capt-n2", "outside.example")))
+    except OSError: time.sleep(.02); continue
+    now = time.time(); worst = max(worst, now - last); last = now; time.sleep(.02)
+print(*seen, int(max(worst, time.time() - last) * 1000))
 P
 for i in 1 2; do t run -d --init --name capt-n$i --network capt-4 --dns 127.0.0.9 --dns-option timeout:1 -v "$d:/t:ro" "$IMG" sleep 999 >/dev/null; done
-got=; seen=; for i in 1 2 3 4 5; do
-  p=$(namer); seen="$seen$p "; kill -9 "$p"; s=$(date +%s%N); while [ -d "/proc/$p" ]; do sleep .02; done; o=$(t exec capt-n1 python3 -I /t/names.py | xargs)
-  [ $((($(date +%s%N)-s)/1000000)) -lt $((1000*SLOW)) ] && got="$got$o "; done
-check "names are back within a second" "$(for i in 1 2 3 4 5; do echo "$(addr capt-n2 capt-4) 192.0.2.7"; done | xargs) from 5" "${got}from $(echo $seen | tr ' ' '\n' | sort -u | grep -c .)"
+timeout $((60*SLOW)) docker exec capt-n1 python3 -I /t/names.py >"$d/names" & asks=$!
+sleep $((1+SLOW)); died=0; for i in 1 2 3 4 5; do p=$(namer); kill -9 "$p" && died=$((died+1)); until_ '[ "$(namer)" ] && [ "$(namer)" != "$p" ] && echo new' new >/dev/null; sleep $((1+SLOW)); done
+touch "$d/stop"; wait $asks; read -r one two ms <"$d/names"
+check "names are back within a second" "$(addr capt-n2 capt-4) 192.0.2.7 5 yes" "$one $two $died $([ "$ms" -lt $((1000*SLOW)) ] && echo yes || cat "$d/names")"
 p=$(namer); docker rm -f capt-n1 capt-n2 >/dev/null
 check "the last container takes it along" "gone 0" "$(until_ "[ -d /proc/${p:-self} ] || echo gone" gone) $(until_ 'namer | wc -w' 0)"
 kill $fake

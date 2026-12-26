@@ -132,6 +132,8 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     let pid = (std.num.parse_i64(read_fd(up.r).to_str() ?? "0") ?? 0).to_i32()
     let _ = C.close(up.r)
     let blocked = ""
+    // If it ends meanwhile, either this or the daemon comes last. Whoever does removes what only a running container has.
+    defer { if pid > 0 && pid_of(s.id) != pid { drop_marks(s.id) } }
     if pid > 0 {
         born = true
         spit("${ROOT}/pids/${pid}", s.id)?
@@ -162,8 +164,6 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     let why = if blocked.is_empty() { read_fd(bad.r).to_str() ?? "" } else { blocked }
     let _ = C.close(bad.r)
     if s.tty { let _ = C.close(out) }
-    // If it was killed before it had these, the daemon has already cleaned up behind it.
-    if !blocked.is_empty() && pid_of(s.id) != pid { let _ = (try C.unlink(z("${dir}/ip"))).ok() }
     if !why.is_empty() { spit("${dir}/failed", "1")? }
     let _ = C.close(go.w)
     if pid <= 0 || !why.is_empty() { fail fault(400, if why.is_empty() { "could not start the container" } else { why }) }
@@ -790,6 +790,9 @@ pub fn has(list: Vec<str>, prefix: str) -> bool {
     false
 }
 
+/// Removes the files that say that a container is ready, and which addresses it has.
+fn drop_marks(id: str) needs { C } { for f in ["ready", "ip"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() } }
+
 /// Collects every finished process. Called by the daemon when a child exits.
 pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
     loop {
@@ -807,7 +810,7 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         let code = if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }
         let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
         let at = addresses(id)
-        for f in ["ready", "ip"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
+        drop_marks(id)
         let _ = (try spit("${cdir(id)}/finished", "${now_ns()}")).ok()
         let spec = load_spec(id)
         // Written down now, because the group is about to go.
@@ -817,6 +820,8 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         drop_groups(id)
         let again: Option<i64> = if spec is .Some(s) { again_after(s, code) } else { .None }
         let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
+        // Once more, for a container that ended while it was still being started.
+        drop_marks(id)
         close_ports(mut desk, id, at, me)
         if spec is .Some(s) { announce_end(s, code) }
         // Last, because this is what others wait for.

@@ -144,7 +144,7 @@ check "follow, from a time on" "e3 no end" "$(timeout 2 docker logs -f --since "
 check "a line without an end is shown at once" "no end" "$(t logs --tail 1 logse)"
 check "follow ends with the container" "1 2 3 no end" "$(t logs -f logse 2>/dev/null | xargs)"; t rm -f logse >/dev/null
 up --name logse $IMG sh -c 'echo first; sleep 100'; until_ 't logs logse' first >/dev/null
-(t attach --no-stdin logse >"$d/a"; echo "ended" >>"$d/a") & sleep .4; t restart -t 0 logse >/dev/null; wait
+(t attach --no-stdin logse >"$d/a"; echo "ended" >>"$d/a") & sleep $SLOW; t restart -t 0 logse >/dev/null; wait
 check "attach ends with the run" "ended" "$(cat "$d/a")"
 check "every run is in the log" "first first" "$(until_ 't logs logse | xargs' 'first first')"
 check "one run, by its start" "first"    "$(t logs --since "$(t inspect -f '{{.State.StartedAt}}' logse)" logse)"; t rm -f logse >/dev/null
