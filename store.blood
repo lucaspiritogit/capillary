@@ -295,11 +295,13 @@ pub fn layer_size(key: str) -> u64 needs { C, std.sys.Fs } {
     let built: Option<u64> = try std.num.parse_u64(slurp("${path}.built") ?? "")
     if built is .Some(n) { return n }
     let k = kept(key)
-    if k.bytes == 0 {
-        k.bytes = tree_size(path)
-        if k.bytes > 0 { let _ = (try keep_forms(key, k)).ok() }
-    }
-    k.bytes
+    if k.bytes > 0 { return k.bytes }
+    let n = tree_size(path)
+    // Counting can take a while. The layer may have more notes by now, or be gone.
+    k = kept(key)
+    k.bytes = n
+    if n > 0 && exists(path) { let _ = (try keep_forms(key, k)).ok() }
+    n
 }
 
 /// The size of an image with all of its layers, unpacked. `known` keeps those of the layers for the next image.
