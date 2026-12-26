@@ -91,8 +91,11 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         let open = std.sys.Fs.read_link("/proc/self/fd/2") ?? ""
         let kid = must(try C.fork(), "fork")?
         if kid == 0 {
-            if !open.starts_with("/dev/pts/") && !open.starts_with("/dev/tty") { std.sys.Stdio.eprintln("Dashboard: sudo capillary --link prints the link to it"); C.exit_now(0) }
-            let link = try { "Dashboard: http://127.0.0.1:${port}/#token=${token()?}" } catch { Fault { msg, .. } => "The dashboard does not work: ${msg}" }
+            // This also makes the token if there is none yet, so that nobody has to do that later while others ask for it.
+            let link = try {
+                let t = token()?
+                if open.starts_with("/dev/pts/") || open.starts_with("/dev/tty") { "Dashboard: http://127.0.0.1:${port}/#token=${t}" } else { "Dashboard: sudo capillary --link prints the link to it" }
+            } catch { Fault { msg, .. } => "The dashboard does not work: ${msg}" }
             std.sys.Stdio.eprintln(link)
             C.exit_now(0)
         }
