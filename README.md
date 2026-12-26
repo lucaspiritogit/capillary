@@ -161,7 +161,7 @@ DOCKER_BUILDKIT=1 capillary build -t my-app .
 capillary build -t my-app --secret id=token,src=token.txt .   # an option that only BuildKit has is enough
 ```
 
-`capillary build` also takes BuildKit if there is a file such as `app.Dockerfile.dockerignore` next to the Dockerfile, or if that asks for another syntax. The own builder refuses such a file by name, so nothing that it should keep out gets into an image. `--progress`, `--provenance=false` and `--sbom=false` mean nothing to the own builder, so they are left out, with a note.
+`capillary build` also takes BuildKit if there is a file such as `app.Dockerfile.dockerignore` next to the Dockerfile, or if that asks for another syntax. The own builder refuses such a file by name, so nothing that it should keep out gets into an image. With `docker build` or Compose, it can only see that if your `.dockerignore` does not leave out the file itself. `--progress`, `--provenance=false` and `--sbom=false` mean nothing to the own builder, so they are left out, with a note.
 
 The first such build downloads BuildKit (114 MB) and starts it as the container `buildx_buildkit_capillary`. Nothing of it is there before. Idle it takes about 80 MB of memory, so the engine stops it after five minutes without a build. The next build starts it again, which takes about a second, and finds its cache in a volume. BuildKit's container is privileged, as with Docker. To remove it with its cache, run `capillary buildx rm capillary`.
 

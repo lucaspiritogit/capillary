@@ -97,6 +97,8 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     let lines = parse_file(text, esc)?
     if lines.is_empty() { fail fault(400, "${file} is empty") }
 
+    drop_ignored(ctx, file)
+
     let given: Vec<(str, str)> = []
     let raw = param(r, "buildargs")
     if !raw.is_empty() && raw != "null" {
@@ -176,6 +178,28 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
         keep_image(b.img)?
         emit_image("tag", b.img.id, b.img.name)
         say(b, "Successfully tagged ${b.img.name}\n")
+    }
+}
+
+/// Clients always send the Dockerfile and `.dockerignore`, also if that says to leave them out. As in Docker, they are gone then before
+/// the first step.
+fn drop_ignored(ctx: str, file: str) needs { C, std.sys.Fs } {
+    let list = "${ctx}/.dockerignore"
+    if kind_of(list, false) is .Some(k) { if !(k is .File) { return } } else { return }
+    let lines = (slurp(list) ?? "").lines()
+    for f in [file.clone(), ".dockerignore"] {
+        let path = std.path.normalize("/${f}")
+        let out = false
+        for raw in lines {
+            let t = raw.trim()
+            let back = t.starts_with("!")
+            let p = if back { sub(t, 1, t.len()).trim() } else { t.clone() }
+            if p.is_empty() || t.starts_with("#") { continue }
+            if left_out(sub(path, 1, path.len()), [std.path.normalize("/${p}")]) { out = !back }
+        }
+        // Its folder could be a link to another place.
+        let folder = std.path.parent("${ctx}${path}") ?? ""
+        if out && (std.sys.Fs.resolve(folder) ?? "") == folder { let _ = (try C.unlink(z("${ctx}${path}"))).ok() }
     }
 }
 
