@@ -2,7 +2,7 @@
 
 What Capillary still needs for daily use, for less processor time and memory, and to do what Docker and OrbStack do. From a review of the code on 26 December 2026, most valuable first. A ticked item is done and has a check in `tests/`.
 
-- [ ] **1. Dashboard Stop and Restart must respect the container's own grace period**
+- [x] **1. Dashboard Stop and Restart must respect the container's own grace period**
 - [x] **2. No hang when the inotify limit is used up**
 - [x] **3. Do not leak host ports when a container is killed while it starts**
 - [x] **4. Restart the container DNS server when it dies**
@@ -34,10 +34,10 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **30. GET /distribution, docker search, and Docker's own answers for plugins and swarm**
 - [x] **31. ONBUILD, symbolic --chmod, character patterns and escape in the own builder**
 - [ ] **32. Let BuildKit use images that exist only in Capillary**
-- [ ] **33. Dashboard: disk use and clean-up**
-- [ ] **34. Dashboard: a shell in a container**
+- [x] **33. Dashboard: disk use and clean-up**
+- [x] **34. Dashboard: a shell in a container**
 - [ ] **35. Less work while idle or busy: dashboard refresh, DNS answers, firewall writes, health checks**
-- [ ] **36. Reach containers by name in the browser: NAME.capillary.localhost**
+- [x] **36. Reach containers by name in the browser: NAME.capillary.localhost**
 - [ ] **37. Images as mounts, --platform for save, load, history and inspect, and API version 1.48**
 - [ ] **38. macvlan networks**
 - [ ] **39. Volumes on block devices and network shares (driver_opts type, o, device)**

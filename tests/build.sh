@@ -249,7 +249,7 @@ docker rmi cap-build-node cap-build-inline cap-build-left cap-build-context >/de
 
 wire() { # how requests are read, and programs whose client leaves
 python3 -I - "$d" "$IMG" <<'P' >"$d/wire"
-import io, json, re, socket, sys, tarfile, time
+import io, json, re, socket, sys, tarfile, threading, time
 def dial():
     s = socket.socket(socket.AF_UNIX); s.settimeout(30); s.connect("/run/capillary.sock"); return s
 def ask(s, method, path, body=b"", chunks=None, extra=""):
@@ -269,7 +269,7 @@ def ask(s, method, path, body=b"", chunks=None, extra=""):
     while n and len(out) < int(n[1]): out += s.recv(65536)
     return int(got.split()[1]), out
 s = dial()
-code, out = ask(s, "POST", "/v1.44/containers/create?name=capbuild_buildx_build", json.dumps({"Image": sys.argv[2], "Cmd": ["sleep", "100"], "HostConfig": {"NetworkMode": "none"}}).encode())
+code, out = ask(s, "POST", "/v1.44/containers/create?name=capbuild_buildx_build", json.dumps({"Image": sys.argv[2], "Cmd": ["sleep", "1000"], "HostConfig": {"NetworkMode": "none"}}).encode())
 print("create", code)
 b = io.BytesIO(); a = tarfile.open(fileobj=b, mode="w"); i = tarfile.TarInfo("f"); i.size = 3; a.addfile(i, io.BytesIO(b"abc")); a.close()
 raw = b.getvalue()
@@ -283,10 +283,61 @@ for _ in range(100):
     if not on: break
     time.sleep(.1)
 print("still running", on)
+def web(path): # a WebSocket, and a function that reads the next frame
+    s = dial(); s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n".encode()); f = s.makefile("rb"); code = f.readline().split()[1].decode()
+    while f.readline().strip(): pass
+    def read():
+        a, n = f.read(2); n = n if n < 126 else int.from_bytes(f.read(2), "big"); return a & 15, f.read(n)
+    return code, s, read
+def put(s, first, data): m = b"wxyz"; s.sendall(bytes([first, 128 | len(data)] if len(data) < 126 else [first, 254, len(data) >> 8, len(data) & 255]) + m + bytes(c ^ m[i % 4] for i, c in enumerate(data)))
+def until(read, end):
+    got = b""
+    while not end(got):
+        op, data = read()
+        if op == 8: return got, int.from_bytes(data, "big")
+        got += data
+    return got, 0
+def new_exec(*cmd, tty=True): return json.loads(ask(dial(), "POST", "/v1.44/containers/capbuild_buildx_build/exec", json.dumps({"AttachStdin": True, "Tty": tty, "Cmd": cmd}).encode())[1])["Id"]
+e = new_exec("sh", "-c", "stty -echo raw; printf ready; head -c 40011 | tail -c 11; exit 5"); code, s, read = web(f"/v1.44/exec/{e}/ws"); until(read, lambda g: b"ready" in g)
+put(s, 0x89, b"are you there"); print("| ping", *read()); put(s, 0x02, b"x" * 40000); put(s, 0x00, b"hello "); put(s, 0x8a, b""); put(s, 0x80, b"world")
+got, end = until(read, lambda g: False); print("message", got, end, json.loads(ask(dial(), "GET", f"/v1.44/exec/{e}/json")[1])["ExitCode"])
+e = new_exec("sh", "-c", "echo $$ >/pid; exec cat"); code, s, read = web(f"/v1.44/exec/{e}/ws"); time.sleep(1); put(s, 0x88, b"\x03\xe8"); print("close", until(read, lambda g: False)[1], s.recv(1))
+for _ in range(100):
+    on = json.loads(ask(dial(), "GET", f"/v1.44/exec/{e}/json")[1])["Running"]
+    if not on: break
+    time.sleep(.1)
+print("then running", on, "| refused", web(f"/v1.44/exec/{new_exec('true', tty=False)}/ws")[0], web("/v1.44/exec/abc/ws")[0], ask(dial(), "GET", f"/v1.44/exec/{new_exec('true')}/ws")[0], web("/v1.44/containers/capbuild_buildx_build/attach/ws")[0])
+ask(dial(), "POST", "/v1.44/containers/create?name=capbuild_ws", json.dumps({"Image": sys.argv[2], "OpenStdin": True, "Cmd": ["sh", "-c", "read x; echo got $x; echo err >&2; exit 2"], "HostConfig": {"NetworkMode": "none"}}).encode())
+two = [web(f"/v1.44/containers/capbuild_ws/attach/ws?stream=1&stdout=1{more}") for more in ("&stdin=1&stderr=1", "")]
+ask(dial(), "POST", "/v1.44/containers/capbuild_ws/start"); put(two[1][1], 0x81, b"no\n"); time.sleep(1); put(two[0][1], 0x81, b"it\n")
+def flood(s, n):
+    def go():
+        try:
+            for _ in range(n): put(s, 0x82, b"x" * 15000)
+        except OSError: pass
+    threading.Thread(target=go, daemon=True).start()
+e = new_exec("sh", "-c", "stty -echo raw; printf ready; head -c 600000 | od -v -An -c"); code, s, read = web(f"/v1.44/exec/{e}/ws"); until(read, lambda g: b"ready" in g); flood(s, 40); s.settimeout(20)
+try: print("| flood", until(read, lambda g: False)[0].count(b"x"))
+except OSError: print("| flood stuck")
+e = new_exec("sh", "-c", "stty -echo raw; printf ready; sleep 100"); code, s, read = web(f"/v1.44/exec/{e}/ws"); until(read, lambda g: b"ready" in g); flood(s, 40); time.sleep(2); s.shutdown(2); s.close()
+for _ in range(100):
+    on = json.loads(ask(dial(), "GET", f"/v1.44/exec/{e}/json")[1])["Running"]
+    if not on: break
+    time.sleep(.1)
+print("| gone, still running", on)
+print("| attach", *(sorted(g.split(b"\n")) + [c] for g, c in (until(x[2], lambda g: False) for x in two)))
 P
 t docker exec capbuild_buildx_build cat /ended /f >>"$d/wire"
-check "names with build, uploads, and a client that leaves" "create 201 upload 200 start on the same connection 204 exec 201 still running False end abc" "$(xargs <"$d/wire")"
-docker rm -f capbuild_buildx_build >/dev/null
+check "names with build, uploads, and a client that leaves" "create 201 upload 200 start on the same connection 204 exec 201 still running False end abc" "$(grep -v '[|]' "$d/wire" | grep -v '^message\|^close' | xargs)"
+web() { grep -h "$1" "$d/wire"; }
+check "a WebSocket answers a ping" "| ping 10 b'are you there'" "$(web '^| ping')"
+check "it passes on a message in pieces, and the end" "message b'hello world' 1000 5" "$(web '^message')"
+check "closing it ends the program" "close 1000 b''; then running False | refused 400 404 400 501" "$(web '^close'); $(web '^then')"
+check "attached with a WebSocket" "| attach [b'', b'err', b'got it', 1000] [b'', b'got it', 1000]" "$(web '^| attach')"
+check "much input for a program that writes more" "| flood 600000" "$(web '^| flood')"
+check "a page that goes while the program does not read" "| gone, still running False" "$(web '^| gone')"
+check "the same with docker exec -i" "3000000" "$(head -c 3000000 /dev/zero | tr '\0' x | t docker exec -i capbuild_buildx_build od -v -An -c | tr -cd x | wc -c)"
+docker rm -f capbuild_ws capbuild_buildx_build >/dev/null
 }
 
 idle() { # BuildKit stops after some minutes without a build, and the next build starts it

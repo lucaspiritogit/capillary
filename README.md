@@ -127,6 +127,24 @@ capillary run --rm --network shop redis:alpine redis-cli -h db ping
 
 SCTP ports are refused, and so are network drivers such as `macvlan` and `overlay`. The default network is IPv4 only, as in Docker. A container on a network of your own cannot run a DNS server on port 53 of all its addresses, because the engine answers names at `127.0.0.11:53` there.
 
+### Names in the browser
+
+Start the engine with `sudo capillary --domains 8000`, and every container has an address of its own, without publishing a port:
+
+| Address | What it leads to |
+|---|---|
+| `http://web.capillary.localhost:8000` | The container `web` |
+| `http://api.shop.capillary.localhost:8000` | The service `api` of the Compose project `shop` |
+
+- **Nothing to set up:** browsers, curl and most systems know that names below `localhost` are this computer. With `--domains 80`, the address needs no port.
+- **The port in the container** is the one that the label `capillary.port` names, or else the only TCP port that the image or container exposes, or else 80. It must speak plain HTTP. WebSockets work too.
+- **It is off by default,** because it reaches ports that nobody published. It only answers on `127.0.0.1`, and never leads to this computer itself. Every program on this computer can use it.
+- **Web pages:** a website can link to such an address or show a picture from it, as with any address, but it cannot read anything there, send data or open a WebSocket. Pages on `localhost` can. The page of a container can do so with containers that share a network with it.
+- **Left out:** containers that are only on internal networks, and those with `--network host`, `none` or `container:NAME`.
+- **A new connection for each request:** the answer always says `Connection: close`, so that a kept connection never leads to another container.
+
+The dashboard shows the address in the details of a container. On a Mac, this option is not there yet.
+
 ### Compose
 
 The normal Compose plugin works, also on macOS. It was tested with version 5.6.0:
@@ -368,10 +386,11 @@ On Linux, the engine reads `/etc/capillary/config.json`, if it is there. The nam
 | `dns`, `dns-search`, `dns-opts` | Name servers, search domains and options for containers that have none of their own |
 | `log-driver`, `log-opts` | The logging driver and its options, for new containers that have none of their own |
 | `dashboard` | The dashboard's port, or `"off"` |
+| `domains` | The port for [names in the browser](#names-in-the-browser), like the option `--domains`, or `"off"` |
 | `group` | A group whose members may use the engine without `sudo`, like the option `--group`. See [Security](#security) |
 
 - **Mistakes:** an unknown name or a wrong value stops the start, and the error says which one. `capillary --check-config` only checks the settings. `--config FILE` reads another file. An option such as `--dashboard` wins over the file.
-- **Changes** work at once, except for `dashboard` and `group`, which need a restart. Name servers reach a container when it starts. If the file has a mistake by then, `run`, `create` and `pull` fail and name it.
+- **Changes** work at once, except for `dashboard`, `domains` and `group`, which need a restart. Name servers reach a container when it starts. If the file has a mistake by then, `run`, `create` and `pull` fail and name it.
 - **Mirrors** help against Docker Hub's limit for pulls. If a mirror cannot be reached or does not have an image or a layer, the next one is asked, and in the end Docker Hub. `pull` says so. Your login for Docker Hub is never sent to a mirror. Digests are checked as always, but which image a tag stands for is the mirror's decision, so only name one that you trust. One with plain `http` has to be in `insecure-registries` too. BuildKit downloads by itself and does not use these mirrors.
 
 On a Mac there is no such file yet.
@@ -442,15 +461,17 @@ rm -r ~/Library/"Application Support"/Capillary ~/Library/Logs/Capillary
 
 - **Containers:** CPU and memory with a line for the last 2 minutes, health, search, sorting, and buttons to start, stop, pause, restart and remove.
 - **Compose projects:** their containers stand together below the project's name, with buttons for the whole project. Starting and stopping keeps the order of `depends_on` and waits for health checks, as Compose does. Removing a project keeps its volumes, unless you tick them.
-- **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
+- **Details:** click a container for its settings, networks and addresses, mounts, restart policy, the last health checks, larger charts and its live log. Published ports link to the page they serve, and so does its [name](#names-in-the-browser) with `--domains`. The log has colours, times, search and download. Environment values stay hidden until you ask for them.
+- **Shell:** a terminal in a running container, next to its log. `vi`, `less` and `top` work in it. It uses `bash` if the image has it, or else `sh`, and ends when you close the details or the page. Shift and Tab leaves it for keyboard users.
 - **Images:** pull with progress for each layer, see which containers use an image, and clean up untagged ones.
 - **Volumes and networks:** see which containers use them, create, remove, and clean up unused ones. Before a volume goes, the page says that its data is lost. When it cleans up, it only takes volumes with a name if you pick them.
+- **Disk:** how much room images, containers, volumes and the build cache take, as `docker system df` counts it, and what can go. Each kind has a button of its own, which first lists what it would remove. The page also warns when less than a tenth of the disk is free.
 - **Run a container:** a form for networks, TCP and UDP ports, variables, volumes, limits and the restart policy. It also shows the same run as a `capillary` command to copy.
 - **Private images:** sign in to a registry from the form or after a failed pull. The page keeps the password in memory until you close or reload it. It is not saved, and not part of the command that the form shows.
 
 It works on a phone-sized window, in light and dark, and with the keyboard alone. Press `?` for the shortcuts. The lines start when you open the page, because the engine keeps no history.
 
-The page only answers on this computer, and only with the token from the link. Treat that link like a root password. Change the port with `sudo capillary --dashboard 8000` or in the [settings](#settings), or turn the page off with `off` instead of the port.
+The page only answers on this computer, and only with the token from the link. Treat that link like a root password. A shell also needs the token, and only opens for the page itself, not for other websites. Change the port with `sudo capillary --dashboard 8000` or in the [settings](#settings), or turn the page off with `off` instead of the port.
 
 It can run next to Docker. It has its own socket, and keeps its files in `/var/lib/capillary`.
 
@@ -510,6 +531,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `http.blood` | A small HTTP server |
 | `build.blood` | Building images from a Dockerfile |
 | `caches.blood` | `RUN --mount` in it, and the caches that stay |
+| `socket.blood` | WebSockets, for the shell of the dashboard and for `attach/ws` |
 | `web.blood`, `web/index.html` | The dashboard. Run `web/embed.sh` after editing the page |
 | `settings.blood` | Limits, capabilities and other options of a container, and refusing the rest |
 | `run.blood` | Namespaces, overlayfs, devices, starting and stopping |
@@ -530,6 +552,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `networks.blood` | Networks, and which containers are on them |
 | `net.blood` | Bridges and firewall rules |
 | `ports.blood` | Published ports: reading `-p`, holding the ports, and what the firewall rules cannot pass on |
+| `domains.blood` | Containers by name in the browser, for `--domains` |
 | `address.blood` | IPv4 and IPv6 addresses |
 | `dns.blood` | Container names |
 | `registry.blood` | Downloading and unpacking images |
@@ -565,7 +588,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **In Capillary's own builder:** the options `--security-opt`, `--cgroup-parent` and `--squash`, a cache from another image or a registry, `RUN --mount` with a secret or SSH key, `ADD` from Git or with an archive in xz or bzip2 format, `ADD --chmod` with an archive, exceptions such as `--exclude=!name`, heredocs behind `ONBUILD`, and another `# syntax`. [BuildKit](#build-an-image) does all of these but `--squash`.
 - **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
 - **User namespaces, running without root, and SELinux.** See [Security](#security).
-- **On macOS:** a file with [settings](#settings), Macs with an Intel processor, and ports on IPv6 addresses.
+- **On macOS:** a file with [settings](#settings), Macs with an Intel processor, ports on IPv6 addresses, and [names in the browser](#names-in-the-browser).
 - **A Windows app.**
 
 Options it does not support are refused with an error, not ignored. `tests/options.sh` tries every option that `docker run --help` lists.
@@ -577,7 +600,6 @@ Capillary speaks version 1.44 of the [Docker Engine API](https://docs.docker.com
 | Calls | Used by |
 |---|---|
 | `GET /images/search` | `docker search` |
-| `GET /containers/{id}/attach/ws` | Web pages. The dashboard has a way of its own |
 | `GET /distribution/{name}/json` | Swarm, and some tools that look at an image before they pull it |
 | `POST /session`, `POST /grpc` | A BuildKit inside of the engine. buildx sees that there is none, and starts one in a container |
 | `PUT /volumes/{name}` | Cluster volumes |

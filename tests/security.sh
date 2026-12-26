@@ -158,7 +158,46 @@ w() { curl -s --noproxy '*' -m $((10*SLOW)) -o /dev/null -w '%{http_code} ' "$@"
 check "dashboard: token"     "200 401 401 401 " "$(w -H "$T"; w; w -H 'X-Capillary-Token;'; w -H "${T}0")"
 check "dashboard: host name" "403 403 403 200 " "$(w -H "$T" -H 'Host: evil.example'; w -H "$T" -H 'Host: 127.0.0.1.evil.example:7117'; w -H "$T" -H 'Host;'; w -H "$T" -H "Host: localhost:${W#*:}")"
 check "dashboard: origin"    "403 403 403 200 " "$(w -H "$T" -H 'Origin: http://evil.example'; w -H "$T" -H 'Origin: null'; w -H "$T" -H 'Origin: http://127.0.0.1:1'; w -H "$T" -H "Origin: http://$W")"
+check "dashboard: what its page may do" "default-src 'none' script-src 'unsafe-inline' connect-src 'self' ws://$W frame-ancestors 'none'" "$(curl -si --noproxy '*' "http://$W/" | tr -d '\r' | sed -n 's/^Content-Security-Policy: //p' | tr ';' '\n' | grep -E 'default|script|connect|frame' | xargs -d '\n' | tr -s ' ' | sed 's/^ //')"
 check "dashboard is only here" "127.0.0.1:${W#*:}" "$(ss -Hltn "sport = :${W#*:}" | awk '{print $4}' | xargs)"
+t rm -f secw >/dev/null 2>&1; t run -d --name secw --network none $IMG sleep 100 >/dev/null
+tok=${T#*: } python3 -I - "$W" >"$d/ws" <<'P'
+import base64, hashlib, http.client, json, os, socket, struct, sys
+W, tok = sys.argv[1], os.environ["tok"]; host, port = W.split(":")
+def new():
+    c = http.client.HTTPConnection(host, int(port), timeout=60)
+    c.request("POST", "/containers/secw/exec", json.dumps({"Tty": True, "AttachStdin": True, "Cmd": ["cat"]}), {"X-Capillary-Token": tok, "Content-Type": "application/json"})
+    return json.loads(c.getresponse().read())["Id"]
+key = base64.b64encode(b"0123456789abcdef").decode(); wanted = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+def dial(path=None, send=b"", **change):
+    h = {"Host": W, "Origin": "http://" + W, "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key, "Sec-WebSocket-Protocol": "capillary, token." + tok}
+    for k, v in change.items(): h[k.replace("_", "-")] = v
+    s = socket.create_connection((host, int(port)), 60)
+    s.sendall((f"GET {path or '/exec/' + new() + '/ws'} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items() if v is not None) + "\r\n").encode() + send)
+    f = s.makefile("rb"); code = f.readline().split()[1].decode(); head = {}
+    while (l := f.readline().strip()): k, v = l.decode().split(": ", 1); head[k.lower()] = v
+    return code, head, f, s
+def end(frame): # the code that the engine closes with after such a frame
+    _, _, f, s = dial(send=frame)
+    while True:
+        a, n = f.read(2); n = n if n < 126 else struct.unpack(">H", f.read(2))[0]; data = f.read(n)
+        if a == 0x88: return struct.unpack(">H", data[:2])[0]
+def codes(*all): print(*(c if isinstance(c, (str, int)) else c[0] for c in all))
+c = dial(); print(c[0], c[1]["sec-websocket-accept"] == wanted, c[1]["sec-websocket-protocol"], tok in str(c[1]))
+codes(*(dial(Sec_WebSocket_Protocol=p) for p in ("capillary", "capillary, token." + tok + "0", "capillary, token.", tok, None)), dial(Sec_WebSocket_Protocol="capillary", X_Capillary_Token=tok))
+codes(*(dial(Origin=o) for o in (None, "null", "http://evil.example", "http://127.0.0.1:1", "http://secw.capillary.localhost:8000", "https://" + W)))
+codes(*(dial(Host=o) for o in ("evil.example", "secw.capillary.localhost:" + port, None)), dial(Host="evil.example", Origin="http://evil.example"))
+codes(dial("/containers/json"), dial("/containers/secw/attach/ws?stream=1", Origin=None), dial("/v1.44/containers/secw/attach/ws?stream=1", Sec_WebSocket_Protocol=None))
+codes(end(b"\x82\x01a"), end(b"\x82\xff" + struct.pack(">Q", 65537)), end(b"\x82\xff\xff" + b"\xff" * 7), end(b"\xc2\x80abcd"), end(b"\x09\x80abcd"), end(b"\x80\x80abcd"), end(b"\x83\x80abcd"))
+P
+ws() { sed -n "$1p" "$d/ws"; }
+check "a terminal in the dashboard" "101 True capillary False" "$(ws 1)"
+check "refused: a wrong token" "401 401 401 401 401 401" "$(ws 2)"
+check "refused: another origin, or none" "403 403 403 403 403 403" "$(ws 3)"
+check "refused: another host" "403 403 403 403" "$(ws 4)"
+check "that token is for terminals, which are strict" "401 403 401" "$(ws 5)"
+check "refused: frames without a mask, too long or malformed" "1002 1009 1009 1002 1002 1002 1002" "$(ws 6)"
+t rm -f secw >/dev/null
 api() { curl -s --path-as-is --unix-socket /run/capillary.sock -m $((20*SLOW)) -o /dev/null -w '%{http_code} ' "$@"; }
 new() { api -X POST -H 'Content-Type: application/json' "http://x/$1" -d "$2"; }
 check "volume names"         "400 400 400 400 " "$(for n in .. ../x a/b .x; do new volumes/create "{\"Name\":\"$n\"}"; done)"

@@ -325,9 +325,9 @@ fn container(s: App, t: ui.Theme, mut v: ui.View<Msg>, c: Container, wide: bool,
         tools(mut v) { mut v =>
             if s.armed != c.id {
                 tool(mut v, s, "logs", "Logs", "text.alignleft", true, .ShowLogs { id: c.id.clone(), name: name_of(c) })
-                tool(mut v, s, "restart", "Restart", "arrow.clockwise", !idle && !busy, .Act { method: "POST", path: "/containers/${c.id}/restart?t=5", on: c.id.clone() })
+                tool(mut v, s, "restart", "Restart", "arrow.clockwise", !idle && !busy, .Act { method: "POST", path: "/containers/${c.id}/restart", on: c.id.clone() })
                 if idle { tool(mut v, s, "start", "Start", "play.fill", !busy, .Act { method: "POST", path: "/containers/${c.id}/start", on: c.id.clone() }) } else {
-                    tool(mut v, s, "stop", "Stop", "stop.fill", !busy, .Act { method: "POST", path: "/containers/${c.id}/stop?t=5", on: c.id.clone() })
+                    tool(mut v, s, "stop", "Stop", "stop.fill", !busy, .Act { method: "POST", path: "/containers/${c.id}/stop", on: c.id.clone() })
                 }
             }
             remove(mut v, s, c.id, "/containers/${c.id}", idle)

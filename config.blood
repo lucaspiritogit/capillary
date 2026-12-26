@@ -11,6 +11,7 @@ usage: capillary [OPTION]...     starts the engine, as root
   --config FILE                  reads the settings from FILE instead of /etc/capillary/config.json
   --check-config                 only checks the settings and the other options
   --dashboard PORT|off           the port of the dashboard on 127.0.0.1, which is 7117, or no dashboard
+  --domains PORT|off             shows containers at http://NAME.capillary.localhost:PORT, or not, which is usual
   --group NAME                   lets the members of this group use the engine. Each of them can do what root can
   --insecure-registry HOST[:PORT]
                                  a registry that may do without TLS. Give it once for each
@@ -19,10 +20,10 @@ usage: capillary [OPTION]...     starts the engine, as root
   --help                         prints this
 """
 
-/// `dashboard` is a port, and 0 for none. `group` is who may use the engine besides root. `check` is true if the engine shall only say whether all of this is right.
+/// `dashboard` and `domains` are ports, and 0 for none. `group` is who may use the engine besides root. `check` is true if the engine shall only say whether all of this is right.
 pub struct Config {
     mirrors: Vec<str> = [], insecure: Vec<str> = [], dns: Vec<str> = [], dns_search: Vec<str> = [], dns_options: Vec<str> = [],
-    log: str = "json-file", log_opts: Vec<(str, str)> = [], dashboard: u64 = 7117, group: str = "", check: bool = false,
+    log: str = "json-file", log_opts: Vec<(str, str)> = [], dashboard: u64 = 7117, domains: u64 = 0, group: str = "", check: bool = false,
 }
 
 /// Reads and checks all settings. An option wins over the file, and registries of both count.
@@ -46,7 +47,8 @@ fn read_options(mut o: Config, args: Vec<str>) fails { Fault } {
         if args[i] == "--config" {
             // Processes of the engine read it from other folders too.
             if !v.starts_with("/") { fail fault(400, "--config needs the full path of a file") }
-        } else if args[i] == "--dashboard" { o.dashboard = dashboard_port(v, "--dashboard")?
+        } else if args[i] == "--dashboard" { o.dashboard = port_of(v, "--dashboard")?
+        } else if args[i] == "--domains" { o.domains = port_of(v, "--domains")?
         } else if args[i] == "--group" {
             if v.is_empty() || v.starts_with("-") { fail fault(400, "--group needs the name of a group") }
             o.group = v
@@ -114,7 +116,8 @@ fn read_setting(mut o: Config, key: str, v: std.json.Cursor) fails { Fault, std.
         }
         let _ = log_wish(o.log, o.log_opts)?
     } else if key == "dashboard" {
-        o.dashboard = dashboard_port(if v.kind()? is .Number { std.text.from_utf8_lossy(v.raw()?).trim().clone() } else { text_of(v, key)? }, key)?
+        o.dashboard = port_of(port_text(v, key)?, key)?
+    } else if key == "domains" { o.domains = port_of(port_text(v, key)?, key)?
     } else if key == "group" { o.group = text_of(v, key)?
     } else { fail fault(400, "capillary does not know the setting ${key}") }
 }
@@ -135,8 +138,13 @@ fn texts(v: std.json.Cursor, key: str) -> Vec<str> fails { Fault, std.json.Bad }
     out
 }
 
-/// The port of the dashboard, which is 0 for `off`.
-fn dashboard_port(v: str, name: str) -> u64 fails { Fault } {
+/// A port can be a number or a text in quotes, which `off` needs.
+fn port_text(v: std.json.Cursor, key: str) -> str fails { Fault, std.json.Bad } {
+    if v.kind()? is .Number { std.text.from_utf8_lossy(v.raw()?).trim().clone() } else { text_of(v, key)? }
+}
+
+/// A port, which is 0 for `off`.
+fn port_of(v: str, name: str) -> u64 fails { Fault } {
     let port = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
     if (port == 0 && v != "off") || port > 65535 { fail fault(400, "${name} needs a port number or off") }
     port

@@ -388,7 +388,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Uni
         .Project { name, start } => {
             let all: Vec<str> = []
             for c in s.containers { if project(c) == name && (c.state != "running") == start { all.push(c.id.clone()) } }
-            for id in all { send(mut s, "POST", if start { "/containers/$id/start" } else { "/containers/$id/stop?t=5" }, "", .Act { on: id.clone() }) }
+            for id in all { send(mut s, "POST", if start { "/containers/$id/start" } else { "/containers/$id/stop" }, "", .Act { on: id.clone() }) }
         }
         .Arm { on } => {
             s.armed = on.clone()

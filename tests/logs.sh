@@ -148,6 +148,8 @@ up --name logse $IMG sh -c 'echo first; sleep 100'; until_ 't logs logse' first 
 check "attach ends with the run" "ended" "$(cat "$d/a")"
 check "every run is in the log" "first first" "$(until_ 't logs logse | xargs' 'first first')"
 check "one run, by its start" "first"    "$(t logs --since "$(t inspect -f '{{.State.StartedAt}}' logse)" logse)"; t rm -f logse >/dev/null
+check "more input than the program takes" "0 5" "$(for c in true 'sleep .5; exit 5'; do head -c 3000000 /dev/zero | run -i $IMG sh -c "$c"; echo $?; done | xargs)"
+check "much input for a program that writes more" "3000000" "$(head -c 3000000 /dev/zero | tr '\0' x | run -i $IMG od -v -An -c | tr -cd x | wc -c)"
 check "the end waits for the log" "20"   "$(for i in $(seq 20); do up --name logse$i $IMG sh -c 'seq 20000; echo done'; t wait logse$i >/dev/null; t logs --tail 1 logse$i; t rm logse$i >/dev/null; done | grep -c done)"
 }
 

@@ -107,6 +107,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         std.sys.Stdio.eprintln("The dashboard is off because port ${port} is taken. Pick another with --dashboard PORT.")
     }
 
+    let names = open_domains(set.domains.to_u16())
+
     // Restarts and health checks are files that say when. A new one wakes this process too.
     let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
     let due = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
@@ -122,12 +124,15 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let buf: [u8; 4096] = [0; 4096]
     // The processes that talk to the dashboard. Every local user can reach its port, so there is a limit to them.
     let guests: Vec<i32> = []
+    // The same for those that show pages of containers. A browser holds up to six connections for each, and more for WebSockets.
+    let visitors: Vec<i32> = []
     // Once it stops: until when containers may take their time.
     let leave: i64 = -1
     while true {
         if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
+        if visitors.len() >= 256 { visitors = visitors.filter({ p => (try C.kill(p, 0)).is_ok() }) }
         watch_doors(mut desk)
-        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line), pollfd(desk.crowd)]
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line), pollfd(desk.crowd), pollfd(if visitors.len() < 256 { names } else { -1 })]
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
         if later >= 0 && (nap < 0 || later < nap) { nap = later }
         if renew >= 0 { let rest = std.num.max<i64>(renew - now_ms(), 0); if nap < 0 || rest < nap { nap = rest } }
@@ -182,6 +187,21 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             if !local && kid > 0 { guests.push(kid) }
             let _ = C.close(conn)
         }
+        if set[7].revents != 0 {
+            let conn = C.accept4(names, 0, 0, O_CLOEXEC) ?? -1
+            if conn < 0 { continue }
+            let kid = C.fork() ?? -1
+            if kid == 0 {
+                end_with(me)
+                close_but([conn])
+                reset_signals()
+                let _ = C.signal(13, 1)
+                visit(conn)
+                C.exit_now(0)
+            }
+            if kid > 0 { visitors.push(kid) }
+            let _ = C.close(conn)
+        }
     }
     // One that is just repairing the rules would put them back.
     if desk.guard.pid > 0 { let _ = finish(desk.guard.pid) }
@@ -198,6 +218,16 @@ fn allow_watchers() needs { C } {
         let path = "/proc/sys/fs/inotify/${l.0}"
         if (std.num.parse_i64((slurp(path) ?? "").trim()) ?? l.1) < l.1 { let _ = (try put(path, "${l.1}")).ok() }
     }
+}
+
+/// Listens for `--domains`, or returns -1.
+fn open_domains(port: u16) -> i32 needs { C, std.os.Libc, std.sys.Stdio } {
+    if port == 0 { return -1 }
+    let fd = try { std.os.into_raw(std.os.tcp_listen(2130706433, port, 64)?) } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { std.sys.Stdio.eprintln("Containers have no names in the browser because port ${port} is taken. Pick another with --domains PORT."); return -1 }
+    let _ = (try C.fcntl(fd, 2, 1)).ok()
+    std.sys.Stdio.eprintln("Containers by name: http://NAME.capillary.localhost${if port == 80 { "" } else { ":${port}" }}/")
+    fd
 }
 
 /// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.

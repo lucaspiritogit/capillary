@@ -91,6 +91,7 @@ nav a:hover{color:var(--ink)}
 nav a[aria-current]{color:var(--ink);border-bottom-color:var(--accent-ink)}
 .count{min-width:22px;padding:0 6px;border-radius:var(--round);background:var(--tint);color:var(--dim);font-size:var(--t1);line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
 .count:empty{visibility:hidden}
+nav svg,#dn[data-s=warn]{color:var(--warn)}
 #conn{display:flex;align-items:center;gap:var(--s2);color:var(--dim);white-space:nowrap}
 #conn i,.badge i{width:8px;height:8px;border:2px solid;border-radius:50%;flex:none}
 #conn[data-s=on] i{color:var(--good);background:currentColor}
@@ -132,7 +133,7 @@ td .spark{height:26px;stroke-width:1.5}
 #tip{position:fixed;z-index:4;padding:var(--s1) var(--s2);transform:translate(-50%,-100%);pointer-events:none;white-space:nowrap;font-size:var(--t1);color:var(--dim);background:var(--card);border:1px solid var(--edge);border-radius:var(--r1);box-shadow:var(--e2)}
 #tip b{color:var(--ink);margin-right:6px}
 
-#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote,#nnote{margin-top:var(--s2)}
+#ir:empty{display:none}#ir{margin-bottom:var(--s3)}#inote,#nnote,#dn{margin-top:var(--s2)}
 
 /* Search and filters */
 .tools{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s2) var(--s3);margin-bottom:var(--s3)}
@@ -150,10 +151,10 @@ th{height:38px;padding:0 var(--s4);text-align:left;font-size:var(--t1);font-weig
 td{height:52px;padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover,tr.open{background:var(--hover)}
-tbody tr{cursor:pointer}:is(#vt,#nt) tbody tr{cursor:default}
+tbody tr{cursor:pointer}:is(#vt,#nt,#dt) tbody tr{cursor:default}
 tr.open{box-shadow:inset 3px 0 var(--accent-ink)}
-:is(#ct,#vt,#nt) td{height:60px}
-:is(#ct,#vt,#nt) td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
+:is(#ct,#vt,#nt,#dt) td{height:60px}
+:is(#ct,#vt,#nt,#dt) td small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t1);font-weight:400;color:var(--dim)}
 .sort{gap:var(--s1);height:28px;margin:0 -7px;padding:0 6px;font-size:inherit;color:inherit;background:none;border-color:transparent}
 .sort:hover{color:var(--ink);background:var(--tint)}
 .sort svg{width:12px;height:12px;opacity:0}
@@ -253,6 +254,17 @@ dd .icon{width:24px;height:24px;margin:-2px 0}
 #ls p[data-s=on]{color:var(--good)}#ls[data-s=bad]{background:var(--bad-bg)}#ls[data-s=bad] p{color:var(--bad)}#ls p[data-s=retry]{color:var(--warn)}
 #lk i{margin-right:6px}
 
+/* Shell */
+#p-shell{flex:1;min-height:0;display:flex;flex-direction:column}
+#sp{position:absolute;inset:0;padding:var(--s2) var(--s4);overflow-x:hidden;overflow-y:scroll;font:13px/20px var(--mono);cursor:text;font-variant-ligatures:none}
+#sp div div{height:20px;white-space:pre}
+#sp .two{display:inline-block;width:2ch;overflow:hidden;vertical-align:top;height:20px}
+#sp .cur{background:var(--log-ink)!important;color:var(--log)!important;opacity:1!important}
+.box:not(:focus-within) #sp .cur{background:none!important;color:inherit!important;outline:1px solid var(--log-ink);outline-offset:-1px}
+#si{position:absolute;left:var(--s4);bottom:0;width:1px;height:20px;padding:0;border:0;opacity:0;resize:none}
+#ss{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s1) var(--s4);min-height:48px;padding:var(--s2) var(--s4);font-size:var(--t1);color:var(--dim);border-top:1px solid var(--line)}
+#ss p{flex:1 1 240px;font-weight:550;color:var(--ink)}#ss p[data-s=on]{color:var(--good)}#ss p[data-s=bad]{color:var(--bad)}
+
 /* Dialog */
 dialog{width:min(520px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:hidden;padding:0;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:var(--r3);box-shadow:var(--e2)}
 dialog::backdrop{background:#1208088c}
@@ -332,18 +344,18 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   table,thead,tbody{display:block}
   colgroup{display:none}
   thead tr{display:flex;flex-wrap:wrap;gap:0 var(--s2);padding:var(--s1) var(--s4);border-bottom:1px solid var(--line)}
-  :is(#ct,#it,#vt,#nt) thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
-  :is(#ct,#it,#vt,#nt) thead th:not([data-sort]){display:none}
+  :is(#ct,#it,#vt,#nt,#dt) thead th{display:flex;align-items:center;height:36px;padding:0;border:0}
+  :is(#ct,#it,#vt,#nt,#dt) thead th:not([data-sort]){display:none}
   .sort{height:32px;margin:0 0 0 -6px}
   tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2) var(--s4);padding:var(--s3) var(--s4);border-bottom:1px solid var(--line)}
   tbody tr:last-child{border-bottom:0}
-  :is(#ct,#it,#vt,#nt) tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
+  :is(#ct,#it,#vt,#nt,#dt) tbody td{display:block;height:auto;padding:0;border:0;overflow:visible}
   td[data-label]::before{content:attr(data-label);display:block;font-size:var(--t1);color:var(--dim)}
   tbody .name{grid-column:span 2}
   td[data-label=Tag] code{display:block;overflow:hidden;text-overflow:ellipsis}
   tbody .name a{display:block;overflow:hidden;text-overflow:ellipsis;font-size:var(--t3)}
   .num{text-align:left}
-  :is(#ct,#it,#vt,#nt) tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
+  :is(#ct,#it,#vt,#nt,#dt) tbody .acts{display:flex;align-items:flex-end;justify-content:flex-end;margin:0 -8px 0 0}
   .acts button{flex:none;min-width:40px;height:40px}
   tr.in{padding-left:30px;box-shadow:inset 14px 0 var(--bg)}
   tr.in.open{box-shadow:inset 14px 0 var(--bg),inset 17px 0 var(--accent-ink)}
@@ -352,6 +364,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   tbody td:empty{display:none!important}
   td[data-label=Path]{grid-column:span 2;white-space:normal!important;overflow-wrap:anywhere}
   .acts>span{margin-right:8px}
+  #dt thead{display:none}#dt .name small{white-space:normal}#dt tbody .acts{grid-column:1/-1;margin:0}
 }
 @container (min-width:560px) and (max-width:869px){tbody tr{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @container (max-width:780px){.tiles{grid-template-columns:1fr 1fr}}
@@ -395,7 +408,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
   nav{justify-content:space-between;gap:var(--s2)}nav a{gap:var(--s1)}
 }
 @media (max-width:440px){nav .count{display:none}}
-@media (max-width:350px){nav{font-size:13px}.brand{font-size:0}}
+@media (max-width:350px){nav{font-size:12px}nav svg{display:none}.brand{font-size:0}}
 @media (prefers-reduced-motion:reduce){*{animation-duration:0s!important;transition:none!important}}
 </style>
 
@@ -430,6 +443,7 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <a href="#images">Images <span class="count" id="n-images"></span><i class="spin" id="n-pull" role="img" aria-label="Downloading" title="Downloading" hidden></i></a>
 <a href="#volumes">Volumes <span class="count" id="n-volumes"></span></a>
 <a href="#networks">Networks <span class="count" id="n-networks"></span></a>
+<a href="#disk">Disk<svg id="n-disk" role="img" aria-label="Little room left" hidden><use href="#alert"/></svg></a>
 </nav>
 <div id="conn"><i></i><span>Connecting…</span></div>
 <fieldset id="theme" class="seg"><legend class="sr">Theme</legend>
@@ -508,12 +522,21 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <p class="note" id="nnote">Containers on a network that you create reach each other by name. On <b>bridge</b> they only do by address.</p>
 </section>
 
+<section id="v-disk" aria-labelledby="hd" hidden>
+<div class="head"><h1 id="hd" tabindex="-1">Disk</h1><button id="dm">Measure again</button></div>
+<p class="error" id="de" role="alert"></p>
+<div class="card"><table id="dt" aria-labelledby="hd">
+<colgroup><col><col style="width:150px"><col style="width:150px"><col style="width:210px"></colgroup>
+<thead><tr><th>What<th>Size<th>Can be freed<th><span class="sr">Actions</span></thead><tbody></tbody></table></div>
+<p class="note" id="dn"></p>
+</section>
+
 <div class="card empty" id="off" hidden><svg aria-hidden="true"><use href="#mark"/></svg><h2>Not connected</h2><p>Your containers and images appear here once this page reaches Capillary.</p></div>
 </main>
 
 <section class="panel" id="panel" role="dialog" aria-labelledby="pn" hidden>
 <div class="top"><h2 id="pn" tabindex="-1"></h2><button class="icon" id="pc" title="Close (Escape)" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
-<div class="bar" id="pt"><div role="tablist" aria-label="Details"><button role="tab" id="t-info" aria-controls="p-info">Overview</button><button role="tab" id="t-logs" aria-controls="p-logs">Logs</button></div><div class="does" id="pa"></div></div>
+<div class="bar" id="pt"><div role="tablist" aria-label="Details"><button role="tab" id="t-info" aria-controls="p-info">Overview</button><button role="tab" id="t-logs" aria-controls="p-logs">Logs</button><button role="tab" id="t-shell" aria-controls="p-shell">Shell</button></div><div class="does" id="pa"></div></div>
 <div class="empty" id="px" hidden><h2>No such container</h2><p>It may have been removed.</p></div>
 <div class="info" role="tabpanel" id="p-info" aria-labelledby="t-info" tabindex="0"><div class="charts"></div><div id="pd"><dl id="facts"></dl>
 <div class="sub"><h3>Networks</h3></div><dl id="nets"></dl>
@@ -525,6 +548,10 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <div id="lt"><div class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="lq" placeholder="Find in logs" aria-label="Find in logs" autocomplete="off" autocapitalize="none" spellcheck="false"></div><span id="ln"></span></div>
 <div class="box"><div id="lp" role="region" aria-label="Log output" tabindex="0"></div><p id="le"></p><button class="small primary" id="lj"><svg aria-hidden="true"><use href="#up"/></svg>Jump to latest</button></div>
 <div id="ls"><p role="status"></p><span id="lk"><i></i>stderr. Its order next to stdout is not exact.</span><span id="lc"></span></div>
+</div>
+<div role="tabpanel" id="p-shell" aria-labelledby="t-shell">
+<div class="box" id="sb"><div id="sp" tabindex="-1" role="region" aria-label="Shell"><div></div><div></div></div><textarea id="si" aria-label="Type into the shell. Shift and Tab leaves it" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></textarea></div>
+<div id="ss"><p role="status"></p><span id="sh">Closing these details ends the shell.</span><button class="small" id="sn">New shell</button></div>
 </div></section>
 
 <section class="panel" id="ip" role="dialog" aria-labelledby="in" hidden>
@@ -573,7 +600,9 @@ body:has(.panel:not([hidden])) #toasts{right:calc(var(--panel) + var(--s5))}
 <dt>Run a container<dd><kbd>n</kbd>
 <dt>Show this list<dd><kbd>?</kbd>
 <dt>Next or previous match in a log<dd><kbd>Enter</kbd> <kbd>Shift Enter</kbd>
-<dt>Switch between Overview and Logs<dd><kbd>←</kbd> <kbd>→</kbd>
+<dt>Switch between Overview, Logs and Shell<dd><kbd>←</kbd> <kbd>→</kbd>
+<dt>Leave the shell, which gets all other keys<dd><kbd>Shift Tab</kbd>
+<dt>Copy what is selected in the shell<dd><kbd>Ctrl C</kbd>
 <dt>Close the details or a dialog<dd><kbd>Escape</kbd>
 </dl><label class="check"><input type="checkbox" id="ko" checked><span>Use the one-key shortcuts <small>/, n and ?</small></span></label></div></dialog>
 
@@ -587,11 +616,12 @@ function take_token(){
   const t=location.hash.slice(7);if(t)sessionStorage.setItem('token',token=t);
   history.replaceState(null,'','/');return true}
 // The views, with the heading and the table of each.
-const VIEWS={containers:['hc','ct'],images:['hi','it'],volumes:['hv','vt'],networks:['hw','nt']};
-let view='containers';
+const VIEWS={containers:['hc','ct'],images:['hi','it'],volumes:['hv','vt'],networks:['hw','nt'],disk:['hd','']};
+let view='containers',used=null;
 function route(){
   const[at,id,t]=location.hash.slice(1).split('/'),v=VIEWS[at]?at:'containers';let ref='';
   if(v!='containers'&&id&&!off)try{ref=decodeURIComponent(id)}catch{}
+  if(v!='disk'||off)used=null;else if(!used)measure();
   if(v!='images')for(const p of pulls.values())if(p.end=='good')forget(p);
   view=v;
   for(const n in VIEWS){
@@ -861,8 +891,8 @@ function look(c){
 function controls(id,name,text){
   const u='/containers/'+id,cls=text?'small':'icon',word=w=>text?w:'';let on,still;
   const hold=button(cls,()=>still?act(id,'Unpausing','Unpaused '+name,()=>call('POST',u+'/unpause')):act(id,'Pausing','Paused '+name,()=>call('POST',u+'/pause')));
-  const flip=button(cls,()=>on?act(id,'Stopping','Stopped '+name,()=>call('POST',u+'/stop?t=5')):act(id,'Starting','Started '+name,()=>call('POST',u+'/start')));
-  const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart?t=5')));
+  const flip=button(cls,()=>on?act(id,'Stopping','Stopped '+name,()=>call('POST',u+'/stop')):act(id,'Starting','Started '+name,()=>call('POST',u+'/start')));
+  const again=button(cls,()=>act(id,'Restarting','Restarted '+name,()=>call('POST',u+'/restart')));
   const del=button(cls+' danger',()=>{if(sure(id,name))act(id,'Removing','Removed '+name,async()=>{await call('DELETE',u);if(shown==id)close_panel()})});
   return{all:[hold,flip,again,del],paint(c,busy){
     on=alive(c);still=c.State=='paused';const f=document.activeElement,w=on?'Stop':'Start',h=still?'Unpause':'Pause';
@@ -1088,15 +1118,18 @@ $('vf').onsubmit=async e=>{
   b.disabled=true;
   try{await call('POST','/volumes/create',{Name:n});i.value='';toast('good','Created volume '+n)}catch(x){toast('bad',x.message)}
   b.disabled=false;refresh()};
+// A list for ask() with a box for each thing. `on` says which are ticked at first, and `words` gives the name of one and what there is to say about it.
+function pick(all,on,words){
+  const boxes=all.map(x=>{const i=el('input');i.type='checkbox';i.checked=on(x);i.onchange=ask.draw;return i});
+  return{picked:()=>all.filter((_,k)=>boxes[k].checked),list:all.map((x,k)=>{const[name,more]=words(x);return el('label','check',boxes[k],el('span','',name+' ',el('small','',more.filter(Boolean).join(' · '))))})}}
 // Each one is named and removed by itself, so that what came in the meantime stays. Those with a name have to be picked,
 // because somebody wanted to keep them.
 $('vu').onclick=()=>{
   const l=volumes.filter(v=>!mounters(v).length).sort((a,b)=>nameless(b)-nameless(a)||names.compare(a.Name,b.Name));
   if(!l.length)return toast('warn','A container uses every volume.');
-  const boxes=l.map(v=>{const i=el('input');i.type='checkbox';i.checked=nameless(v);i.onchange=ask.draw;return i}),picked=()=>l.filter((_,k)=>boxes[k].checked);
+  const{list,picked}=pick(l,nameless,v=>[volume_name(v),[nameless(v)?'without a name':project(v)&&'project '+project(v),v.Created&&age(v.Created)]]);
   ask({title:'Remove unused volumes?',text:'No container uses these. All data in the ones you pick is lost for good.',
-    list:l.map((v,k)=>el('label','check',boxes[k],el('span','',volume_name(v)+' ',el('small','',[nameless(v)?'without a name':project(v)&&'project '+project(v),v.Created&&age(v.Created)].filter(Boolean).join(' · '))))),
-    go:()=>{const n=picked().length;return n?'Remove '+plural(n,'volume'):'Pick a volume'},ready:()=>picked().length,
+    list,go:()=>{const n=picked().length;return n?'Remove '+plural(n,'volume'):'Pick a volume'},ready:()=>picked().length,
     wait:true,async run(){let n=0;const p=picked();for(const v of p){await call('DELETE','/volumes/'+v.Name);n++}toast('good','Removed '+plural(n,'volume'))}})};
 const idle=()=>networks.filter(n=>!BUILTIN[n.Name]&&!joined(n).length);
 $('nu').onclick=()=>{
@@ -1126,7 +1159,7 @@ function ask(q){
   $('cg').onclick=async()=>{
     const b=$('cg');if(b.disabled||b.getAttribute('aria-disabled')=='true')return;b.disabled=true;$('cw').textContent='';
     try{const w=q.run(box.checked);if(q.wait)await w;$('cd').close()}catch(e){$('cw').textContent=e.message}
-    b.disabled=false;refresh()};
+    b.disabled=false;refresh();if(view=='disk')measure()};
   $('cd').showModal()}
 
 // Pruning takes the untagged images that no container uses.
@@ -1136,6 +1169,53 @@ $('cu').onclick=()=>{
   ask({title:'Clean up untagged images?',text:(n==1?'This image has':'These '+n+' images have')+' no name, and no container uses '+(n==1?'it':'them')+'. They are left over from builds without a tag.',
     list:l.map(i=>el('span','',el('code','',short(i)),' · '+size(i.Size)+(i.Created?' · '+age(i.Created):''))),note:'Builds that reuse their steps have to run those steps again.',go:'Remove',
     wait:true,async run(){const n=(await(await call('POST','/images/prune')).json()).ImagesDeleted.length;toast('good','Removed '+plural(n,'untagged image'))}})};
+
+// Room on the disk. Measuring reads the size of every file, so it happens when the view opens and after a clean-up, and never on a timer.
+// `used` holds one [size, what can go, things that can go] for each kind, computed as `docker system df` does.
+const sum=(l,f)=>l.reduce((n,x)=>n+f(x),0);
+function weigh(d){
+  // Those without an image are the steps of a build that is under way.
+  const old=d.Containers.filter(c=>!alive(c)&&c.ImageID),idle=d.Images.filter(i=>!i.Containers),free=d.Volumes.filter(v=>!v.UsageData.RefCount),built=(d.BuildCache||[]).filter(b=>!b.Shared),rest=built.filter(b=>!b.InUse);
+  // How many images share a layer is not known, only that several do. So this is what goes at least.
+  const used=new Map(d.Images.filter(i=>i.Containers>0).map(i=>[i.Id,i.Size])),least=Math.max(d.LayersSize-sum([...used.values()],n=>n),sum(idle,i=>i.SharedSize<0?0:i.Size-i.SharedSize));
+  return{images:[d.LayersSize,idle.length?least:0,idle],containers:[sum(d.Containers,c=>c.SizeRw||0),sum(old,c=>c.SizeRw||0),old],
+    volumes:[sum(d.Volumes,v=>Math.max(0,v.UsageData.Size)),sum(free,v=>Math.max(0,v.UsageData.Size)),free],cache:[sum(built,b=>b.Size),sum(rest,b=>b.Size),rest]}}
+async function measure(){
+  used||={};if(measure.busy){measure.more=true;return}
+  measure.busy=true;measure.more=false;$('de').textContent='';$('dt').setAttribute('aria-busy',true);paint_disk();
+  try{const u=weigh(await(await call('GET','/system/df')).json());if(used)used=u;tell('Measured')}catch(e){if(used)$('de').textContent='Could not measure: '+e.message}
+  measure.busy=false;$('dt').removeAttribute('aria-busy');paint_disk();if(measure.more&&view=='disk'&&!off)measure()}
+$('dm').onclick=()=>measure();
+// Removes things one by one. What a container uses by now stays, and so does what is already gone.
+async function remove_each(all,what,path){
+  let n=0,left=[];
+  for(const x of all)try{await call('DELETE',path(x));n++}catch(e){if(e.status==409)left.push(e.message);else if(e.status!=404)throw e}
+  toast(left.length?'warn':'good','Removed '+plural(n,what)+(left.length?'. Not removed: '+left.join('; '):''))}
+const KINDS=[
+  ['images','Images','Layers that several images share count once',l=>{
+    const{list,picked}=pick(l,()=>true,i=>[i.RepoTags?.join(', ')||'untagged image '+short(i),[size(i.Size),i.Created&&age(i.Created)]]);
+    ask({title:'Remove unused images?',text:'No container uses these. They have to be downloaded or built again when they are needed.',list,
+      go:()=>{const n=picked().length;return n?'Remove '+plural(n,'image'):'Pick an image'},ready:()=>picked().length,
+      wait:true,run:()=>remove_each(picked().flatMap(i=>i.RepoTags?.length?i.RepoTags:[i.Id]),'image',r=>'/images/'+r)})}],
+  ['containers','Containers','What they wrote outside of volumes',l=>{
+    const{list,picked}=pick(l,()=>true,c=>[name_of(c),[c.Status,size(c.SizeRw||0)]]);
+    ask({title:'Remove stopped containers?',text:'Their logs and all that they wrote outside of volumes are lost for good. Volumes stay.',list,
+      go:()=>{const n=picked().length;return n?'Remove '+plural(n,'container'):'Pick a container'},ready:()=>picked().length,
+      wait:true,run:()=>remove_each(picked(),'container',c=>'/containers/'+c.Id)})}],
+  ['volumes','Volumes','The data of containers, kept until you remove it',()=>$('vu').onclick()],
+  ['cache','Build cache','Steps that builds use again, and folders of RUN --mount=type=cache',l=>{
+    const caches=l.filter(b=>b.Type=='exec.cachemount'),n=l.length-caches.length;
+    ask({title:'Remove the build cache?',text:'The next builds have to run all of their steps again. Images stay.',list:[...(n?[plural(n,'saved step')+' · '+size(sum(l.filter(b=>!caches.includes(b)),b=>b.Size))]:[]),...caches.map(b=>(b.Description||b.ID)+' · '+size(b.Size))],go:'Remove the build cache',
+      wait:true,async run(){const r=await(await call('POST','/build/prune?all=1')).json();toast('good','Freed '+size(r.SpaceReclaimed)+' of build cache')}})}]];
+const disk_rows=KINDS.map(([kind,title,note,on])=>{
+  const tr=el('tr'),cell=cells(tr),nm=cell('name'),all=cell('','Size'),rest=cell('','Can be freed'),b=button('small',()=>on(used[kind][2]));nm.append(title,el('small','',note));cell('acts').append(b);
+  $('dt').tBodies[0].append(tr);
+  return()=>{const u=used?.[kind];put(all,u?size(u[0]):'…');put(rest,u?(kind=='images'&&u[1]?'About ':'')+size(u[1]):'…');face(b,'',kind=='cache'?'Clean up':'Remove unused',title.toLowerCase(),(kind=='cache'?'Clean up':'Remove unused')+(u&&kind!='cache'?' ('+u[2].length+')':''),!u?.[2].length||measure.busy)}});
+const low=()=>stats?.room>0&&stats.free<stats.room/10;
+function paint_disk(){
+  for(const f of disk_rows)f();if(!stats)return;
+  $('n-disk').toggleAttribute('hidden',!low());$('dn').dataset.s=low()?'warn':'';
+  put($('dn'),size(stats.free)+' of '+size(stats.room)+' are free where Capillary keeps its data.'+(low()?' That is less than a tenth: downloads, builds and databases fail when nothing is left.':''))}
 
 let containers,images,volumes,networks,stats,off=false;
 function paint(){
@@ -1164,7 +1244,7 @@ function paint(){
     sync(id,list,l.key,row)}
   arrive();
   for(const[b,n]of[['vu',volumes.filter(v=>!mounters(v).length).length],['nu',idle().length]]){put($(b),'Remove unused ('+n+')');$(b).setAttribute('aria-disabled',!n)}
-  if($('rd').open)audit()}
+  paint_disk();if($('rd').open)audit()}
 function state(s,text,problem){
   $('conn').dataset.s=s;put($('conn').lastChild,text);$('conn').title=text;
   const p=$('banner').querySelector('p');if(p.textContent!=(problem||''))p.textContent=problem||'';
@@ -1188,9 +1268,9 @@ async function refresh(){
     const tags=is.map(i=>i.RepoTags[0]).filter(Boolean).sort();
     containers=cs;stats=st;sample();
     images=is;volumes=vs.Volumes;networks=ns;for(const x of[...volumes,...networks])x.Created=Date.parse(x.CreatedAt??x.Created)/1e3||0;
-    for(const n in VIEWS)put($('n-'+n),lists[VIEWS[n][1]].all().length+'');fill_form();
+    for(const n in VIEWS)if(VIEWS[n][1])put($('n-'+n),lists[VIEWS[n][1]].all().length+'');fill_form();
     if($('known').dataset.k!=tags.join()){$('known').dataset.k=tags.join();$('known').replaceChildren(...tags.map(t=>new Option(t)))}
-    if($('conn').dataset.s=='retry')tell('Connected again');paint();state('on','Connected')
+    if($('conn').dataset.s=='retry')tell('Connected again');paint();state('on','Connected');if(low()&&!low.said){low.said=true;toast('warn','Only '+size(stats.free)+' of disk space are left. The Disk view shows what can go.')}
   }catch(e){
     cut=true;
     // Only a new link can fix a wrong token, so there is no point in asking again.
@@ -1205,7 +1285,7 @@ document.addEventListener('visibilitychange',()=>{cut=true;document.hidden?clear
 // `seen` is what the list last said about it, `info` the answer of inspect, asked for at `info_at`.
 let shown='',tab='info',seen,info,info_at=0,opened=0,reveal=false,does;
 const mark=badge(),narrow=matchMedia('(max-width:820px)');
-const address=(id,t)=>'#containers/'+id+(t=='logs'?'/logs':'');
+const TABS=['info','logs','shell'],address=(id,t)=>'#containers/'+id+(t&&t!='info'?'/'+t:'');
 const close_panel=()=>location.hash=view;
 // On a narrow window the panel covers everything, so nothing behind it may take the focus.
 const cover=()=>{
@@ -1223,26 +1303,27 @@ addEventListener('keydown',e=>{
   if(e.ctrlKey||e.altKey||e.metaKey||e.repeat||e.isComposing||e.defaultPrevented||!$('ko').checked||document.querySelector('dialog[open]')
     ||e.target.closest?.('select,textarea,input:not([type=checkbox],[type=radio])'))return;
   const search=()=>{
-    const f=shown&&tab=='logs'?$('lq'):$(lists[VIEWS[view][1]].q);
-    if(f.checkVisibility()&&!f.closest('[inert]')){f.focus();f.select()}};
+    const f=shown&&tab=='logs'?$('lq'):$(lists[VIEWS[view][1]]?.q);
+    if(f?.checkVisibility()&&!f.closest('[inert]')){f.focus();f.select()}};
   const on={'/':search,n:()=>open_run(),'?':()=>$('kd').showModal()}[e.key];
   if(on){e.preventDefault();on()}});
 
 function panel(id,t){
-  t=t=='logs'?t:'info';const was=shown,fresh=id!=was;if(!fresh&&t==tab)return;
+  t=TABS.includes(t)?t:'info';const was=shown,fresh=id!=was;if(!fresh&&t==tab)return;
   if(fresh){
-    log_stop();shown=id;seen=info=does=null;reveal=false;opened=performance.now();
+    log_stop();shell_stop();shown=id;seen=info=does=null;reveal=false;opened=performance.now();
     $('env').replaceChildren();$('env').k='';$('pa').replaceChildren();$('panel').hidden=!id;cover()}
   tab=t;
-  for(const n of['info','logs']){const b=$('t-'+n),on=n==t;b.setAttribute('aria-selected',on);b.tabIndex=on?0:-1;$('p-'+n).hidden=!on}
+  for(const n of TABS){const b=$('t-'+n),on=n==t;b.setAttribute('aria-selected',on);b.tabIndex=on?0:-1;$('p-'+n).hidden=!on}
   if(id&&t=='logs'){if(log)settle();else log_open()}
+  if(id&&t=='shell'&&sh){fit();shell_enter()}
   if(fresh&&id){$('p-info').scrollTop=0;$('pn').focus()}
   if(containers)paint();else paint_panel();
   if(fresh&&id&&containers)refresh();
   if(fresh&&!id)(rows.ct.get(was)?.tr.querySelector('a')||$('hc')).focus()}
-for(const[t,o]of[['info','logs'],['logs','info']]){const b=$('t-'+t);
+for(const t of TABS){const b=$('t-'+t);
   b.onclick=()=>{history.replaceState(null,'',address(shown,t));route()};
-  b.onkeydown=e=>{if(/^Arrow(Left|Right)$/.test(e.key)){$('t-'+o).focus();$('t-'+o).click()}}}
+  b.onkeydown=e=>{const by={ArrowLeft:2,ArrowRight:1}[e.key];if(by){const o=$('t-'+TABS[(TABS.indexOf(t)+by)%3]);o.focus();o.click();o.focus()}}}
 
 function copier(what,text){
   const show=ic=>face(b,ic,ic=='copy'?'Copy':'Copied',what,'');
@@ -1261,9 +1342,16 @@ function sheet(dl,list,id){
     dl.append(el('dt','',n),dd)}
   return f}
 const fact=(e,v)=>{put(e,v||'–');const b=e.nextSibling;if(b)b.hidden=!v};
-const facts=sheet($('facts'),['Image','ID','Project','Command','Created','Started','Finished','Exit code','Restart policy','Ports','Working directory','User'],()=>shown);
+const facts=sheet($('facts'),['Image','ID','Project','Command','Created','Started','Finished','Exit code','Restart policy','Ports','By name','Working directory','User'],()=>shown);
 // A list whose rows are [name, value]. It is made again only when `k`, which stands for all of it, has changed.
 function table(dl,k,make){if(dl.k==k)return;dl.k=k;const l=make();dl.replaceChildren(...l.flatMap(([a,b])=>[el('dt','',a),el('dd','',b)]));if(!l.length)dl.append(el('dd','dim','None'))}
+// Where a container is reached by its name with --domains, as domains.blood decides it, or ''. Compose names a service and its project.
+function domain(s,i){
+  const at=stats.domains,nets=i.NetworkSettings.Networks;if(!at||!Object.keys(nets).some(n=>nets[n].IPAddress&&!networks.find(x=>x.Name==n)?.Internal))return'';
+  const tcp=Object.keys(i.Config.ExposedPorts||{}).filter(p=>p.endsWith('/tcp')),port=+i.Config.Labels?.['capillary.port']||(tcp.length==1?parseInt(tcp[0]):80);
+  // An image can bring labels of its own, and these must not turn into another address.
+  const own=label(s,'service')+'.'+project(s),name=label(s,'container-number')=='1'&&label(s,'oneoff')!='True'&&/^[a-z\d][\w-]*\.[a-z\d][\w-]*$/i.test(own)?own:name_of(s);
+  return MUTE.has(port)?'':'http://'+name.toLowerCase()+'.capillary.localhost'+(at==80?'':':'+at)+'/'}
 const link=(text,to)=>{const a=el('a','',text);a.href=to;return a};
 const RESTARTS={no:'Does not restart',always:'Always restarts','unless-stopped':'Restarts unless someone stopped it','on-failure':'Restarts after a failure'};
 const span_of=ns=>ns<1e9?Math.round(ns/1e6)+' ms':ns<6e10?+(ns/1e9).toFixed(1)+' s':+(ns/6e10).toFixed(1)+' min';
@@ -1298,7 +1386,7 @@ function paint_panel(){
   const c=containers?.find(c=>c.Id==shown),gone=!c&&list_at>=opened;if(c)seen=c;
   const s=seen,name=s?.Names[0].slice(1),missing=gone&&!s;
   put($('pn'),name||(gone?'Not found':'Loading…'));mark.hidden=!s;$('px').hidden=!missing;$('pt').hidden=missing;
-  if(missing)for(const n of['info','logs'])$('p-'+n).hidden=true;
+  if(missing)for(const n of TABS)$('p-'+n).hidden=true;
   if(s){
     const busy=doing.get(shown),h=hist.get(shown)||{s:[]},x=c&&alive(c)&&stats.list[shown]&&h.s.at(-1);
     if(!does){does=controls(shown,name,true);$('pa').append(...does.all)}
@@ -1316,9 +1404,12 @@ function paint_panel(){
     // A stopped container has no ports. Say which ones it asks for when it starts.
     const want=n=='host'||n=='none'?[]:Object.entries(i.HostConfig.PortBindings).flatMap(([k,l])=>l.map(b=>(b.HostPort||'any')+' → '+k.replace('/tcp','')));
     if(live||!want.length)ports(facts.Ports,s.Ports,true);else{facts.Ports.dataset.k='-';facts.Ports.textContent=want.join(', ')+' while it runs'}
+    const url=live?domain(s,i):'',at=facts['By name'];for(const e of[at.parentNode,at.parentNode.previousSibling])e.hidden=!url;
+    if(at.dataset.k!=url){at.dataset.k=url;const a=link(url,url);a.target='_blank';a.rel='noreferrer';at.replaceChildren(...(url?[a]:[]))}
     put($('rv'),reveal?'Hide values':'Show values');$('rv').hidden=!g.Env.length;
     pairs($('env'),g.Env.map(e=>{const at=e.indexOf('=');return at<0?[e,'']:[e.slice(0,at),e.slice(at+1)]}),!reveal);
     pairs($('labels'),Object.entries(g.Labels||{}));paint_nets(i);paint_mounts(i);paint_health(i)}
+  if(tab=='shell'&&!missing){if(!sh&&c?.State=='running')shell_open();shell_paint(c,gone)}
   if(!log)return;
   if(gone&&log.ctl){log.ctl.abort();log.ctl=null;log.state='ended'}
   // Only an answer asked for after the stream ended can say whether the container runs again.
@@ -1402,12 +1493,16 @@ async function connect(g){
 const COLORS='#9a8d90 #ff7b86 #7fd99a #f0c05a #7db4ff #e29bf0 #62d0d8 #ece3e2 #b5a9ac #ffa3ab #a5ecb8 #ffdc8a #a9ceff #f0bff9 #96e7ec #ffffff'.split(' ');
 const xterm=n=>n<16?COLORS[n]:n<232?'rgb('+[(n-16)/36,(n-16)/6%6,(n-16)%6].map(x=>(x|=0)&&x*40+55)+')':'rgb('+Array(3).fill(n*10-2312)+')';
 function sgr(old,codes){
-  const n=codes.split(/[;:]/).map(Number);let s={...old};
+  const n=codes.split(';');let s={...old};
   for(let i=0;i<n.length;i++){
-    const c=n[i],k=c<40||c>=90&&c<98?'f':'b';
+    // What follows a colon belongs to the code in front of it, as in 4:3 for a wavy line or 38:2::R:G:B.
+    const[c,...own]=n[i].split(':').map(Number),k=c<40||c>=90&&c<98?'f':'b';
     if(!c)s={};
-    else if(c==38||c==48){if(n[i+1]==2){s[k]='rgb('+n.slice(i+2,i+5)+')';i+=4}else{s[k]=xterm(n[i+2]);i+=2}}
-    else if(c<10)s[c]=true;
+    // A colour is 5 and a number, or 2 and three of them. After a colon, those have the colour space in front. 58 is for underlines.
+    else if(c==38||c==48||c==58){
+      let v=own;if(v.length>4)v.splice(1,1);else if(!v.length){v=n.slice(i+1,i+5).map(Number);i+=v[0]==2?4:2}
+      if(c<58)s[k]=v[0]==2?'rgb('+v.slice(1,4)+')':xterm(v[1])}
+    else if(c<10)s[c]=own[0]!==0;
     else if(c==22)s[1]=s[2]=false;
     else if(c>22&&c<28)s[c-20]=false;
     else if(c==39||c==49)s[k]='';
@@ -1545,6 +1640,212 @@ function log_paint(){
   let all=0,at=0;if(find)for(const l of g.lines){if(l==spot?.l)at=all+spot.i+1;all+=hits(l).length}
   put($('ln'),!find?'':!all?'No matches':at?at+' of '+all:all+(all==1?' match':' matches'));
   prev.setAttribute('aria-disabled',!all);next.setAttribute('aria-disabled',!all);light()}
+
+// The shell: a small terminal that knows what vi, less, top and the line editors of shells need of an xterm. What programs send only
+// ever becomes text and colours here. They cannot read the screen, set the clipboard or make this page type anything.
+const BOXES='◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·',PAST=2000;
+// Letters that join the one before, and those that take two places, such as emoji and those of East Asia.
+const JOINS=/^[\p{Mn}\p{Me}\u200b-\u200d\u2060\ufe00-\ufe0f]$/u,TWICE=/^[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\p{Emoji_Presentation}\u{20000}-\u{3fffd}]$/u;
+// `rows` is the screen, `past` what went off its upper edge and is not on the page yet. A row holds cells, which are [letter, style].
+// `end` says that the last column was written, because only the next letter goes on to the next row.
+function terminal(cols,rows,answer){
+  const line=()=>({c:[],e:null,new:true}),many=n=>Array.from({length:n},line);
+  const t={cols,rows:many(rows),past:[],x:0,y:0,top:0,bot:rows-1,s:null,end:false,wrap:true,show:true,keys:false,paste:false,insert:false,box:[false,false],g:0,main:null,kept:null};
+  const dec=new TextDecoder;let rest='',last=' ';
+  const now=()=>{const r=t.rows[t.y];r.new=true;return r},clamp=(n,a,b)=>Math.min(b,Math.max(a,n));
+  // What is erased keeps the background colour.
+  const none=()=>t.s?.b&&!t.s[7]?[' ',{b:t.s.b}]:undefined;
+  const wiped=()=>{const r=line(),n=none();if(n)r.c=Array(t.cols).fill(n);return r};
+  function up(n,top=t.top){
+    for(n=Math.min(n,t.bot-top+1);n>0;n--){
+      const[r]=t.rows.splice(top,1);if(!top&&!t.main)t.past.push(r);t.rows.splice(t.bot,0,wiped())}
+    if(t.past.length>PAST)t.past.splice(0,t.past.length-PAST)}
+  function down(n,top=t.top){for(n=Math.min(n,t.bot-top+1);n>0;n--){t.rows.splice(t.bot,1);t.rows.splice(top,0,wiped())}}
+  const feed_line=()=>{t.end=false;if(t.y==t.bot)up(1);else if(t.y<t.rows.length-1)t.y++};
+  function go(x,y){t.end=false;t.x=clamp(x,0,t.cols-1);t.y=clamp(y,0,t.rows.length-1)}
+  // Up and down stop at the edge of the part that scrolls, if they began inside of it.
+  const climb=n=>go(t.x,clamp(t.y+n,t.y>=t.top?t.top:0,t.y<=t.bot?t.bot:t.rows.length-1));
+  function wipe_cells(a,b){const r=now(),n=none();for(let i=a;i<b;i++)r.c[i]=n;mend(r,a);mend(r,b)}
+  // Half of a wide letter is none.
+  function mend(r,i){const c=r.c;if(c[i]?.[0]===''&&!(i&&c[i-1]&&TWICE.test(c[i-1][0])))c[i]=undefined;if(i&&c[i-1]&&TWICE.test(c[i-1][0])&&c[i]?.[0]!=='')c[i-1]=undefined}
+  function write(ch){
+    if(JOINS.test(ch)){const c=now().c,i=t.end?t.x:t.x-1,at=c[i]?.[0]===''?i-1:i;if(c[at]&&c[at][0].length<16)c[at]=[c[at][0]+ch,c[at][1]];return}
+    const w=TWICE.test(ch)?2:1;last=ch;
+    if(t.wrap&&(t.end||t.x+w>t.cols)){feed_line();t.x=0}
+    t.x=Math.min(t.x,t.cols-w);const r=now();
+    if(t.insert){r.c.splice(t.x,0,...Array(w).fill(undefined));r.c.length=Math.min(r.c.length,t.cols)}
+    r.c[t.x]=[ch,t.s];if(w>1)r.c[t.x+1]=['',t.s];
+    mend(r,t.x);mend(r,t.x+w);t.x+=w;t.end=t.x>=t.cols;if(t.end)t.x=t.cols-1}
+  const keep=()=>t.kept={x:t.x,y:t.y,s:t.s,box:[...t.box],g:t.g},back=()=>{const k=t.kept||{x:0,y:0,s:null,box:[false,false],g:0};go(k.x,k.y);t.s=k.s;t.box=[...k.box];t.g=k.g};
+  // Programs that fill the window draw on a second screen, so that the first one is there again after them.
+  function other(on){
+    if(on&&!t.main){t.main=t.rows;t.rows=many(t.main.length)}else if(!on&&t.main){t.rows=t.main;t.main=null}else return;
+    t.top=0;t.bot=t.rows.length-1;for(const r of t.rows)r.new=true}
+  function mode(n,on){
+    if(n==1)t.keys=on;else if(n==7)t.wrap=on;else if(n==25)t.show=on;else if(n==2004)t.paste=on;
+    else if(n==47||n==1047)other(on);
+    else if(n==1049){if(on){keep();t.first=t.kept;other(true);go(t.x,t.y)}else if(t.main){other(false);t.kept=t.first;back()}}}
+  function reset(){other(false);t.rows=many(t.rows.length);Object.assign(t,{x:0,y:0,top:0,bot:t.rows.length-1,s:null,end:false,wrap:true,show:true,keys:false,paste:false,insert:false,box:[false,false],g:0,kept:null})}
+  function control(mark,args,mid,f){
+    const v=args.split(';').map(a=>parseInt(a)||0),n=clamp(v[0]||1,1,9999),h=t.rows.length;
+    if(mid){if(mid=='!'&&f=='p')reset();return}
+    if(mark=='?'){if(f=='h'||f=='l')for(const m of v)mode(m,f=='h');return}
+    if(mark)return;
+    if(f=='m'){const s=sgr(t.s,args);t.s=Object.values(s).some(Boolean)?s:null}
+    else if(f=='A')climb(-n);else if(f=='B'||f=='e')climb(n);else if(f=='C'||f=='a')go(t.x+n,t.y);else if(f=='D')go(t.x-n,t.y);
+    else if(f=='E'){climb(n);t.x=0}else if(f=='F'){climb(-n);t.x=0}
+    else if(f=='G'||f=='`')go(n-1,t.y);else if(f=='d')go(t.x,n-1);else if(f=='H'||f=='f')go((v[1]||1)-1,n-1);
+    else if(f=='J'){
+      const y=t.y;if(v[0]==3){t.past=[];t.forget=true;return}
+      if(!v[0]){wipe_cells(t.x,t.cols);for(let i=y+1;i<h;i++)t.rows[i]=wiped()}
+      else{for(let i=0;i<(v[0]>1?h:y);i++)t.rows[i]=wiped();if(v[0]==1)wipe_cells(0,t.x+1)}}
+    else if(f=='K')wipe_cells(v[0]?0:t.x,v[0]==1?t.x+1:t.cols);
+    else if(f=='X')wipe_cells(t.x,Math.min(t.cols,t.x+n));
+    else if(f=='P'||f=='@'){
+      const r=now(),k=Math.min(n,t.cols-t.x),blank=()=>Array(k).fill(none());r.c.length=t.cols;
+      if(f=='P'){r.c.splice(t.x,k);r.c.push(...blank())}else{r.c.splice(t.x,0,...blank());r.c.length=t.cols}
+      mend(r,t.x);mend(r,t.x+k)}
+    else if(f=='L'||f=='M'){if(t.y>=t.top&&t.y<=t.bot){f=='L'?down(n,t.y):drop_lines(n);t.x=0;t.end=false}}
+    else if(f=='S')up(n);else if(f=='T')down(n);
+    else if(f=='r'){const a=n-1,b=Math.min(v[1]||h,h)-1;if(a<b){t.top=a;t.bot=b;go(0,0)}}
+    else if(f=='b'){for(let i=0;i<Math.min(n,t.cols*h);i++)write(last)}
+    else if(f=='s')keep();else if(f=='u')back();
+    else if(f=='h'||f=='l'){if(v.includes(4))t.insert=f=='h'}
+    // Where the cursor is, and what this is: the two questions that programs wait for an answer to.
+    else if(f=='n'&&v[0]==6)answer('\x1b['+(t.y+1)+';'+(t.x+1)+'R');else if(f=='n'&&v[0]==5)answer('\x1b[0n');
+    else if(f=='c'&&!v[0])answer('\x1b[?1;2c')}
+  // Deleted lines are not history.
+  function drop_lines(n){const had=t.past.length;up(n,t.y);t.past.length=Math.min(had,t.past.length)}
+  function escape(mid,f){
+    if(mid=='('||mid==')')t.box[mid=='('?0:1]=f=='0';
+    else if(mid)return;
+    else if(f=='7')keep();else if(f=='8')back();else if(f=='c')reset();
+    else if(f=='D')feed_line();else if(f=='E'){feed_line();t.x=0}else if(f=='M'){t.end=false;if(t.y==t.top)down(1);else if(t.y)t.y--}}
+  const TOKEN=/\x1b\[([<-?]?)([\d;:]*)([ -\/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b([ -\/]*)([0-~])|[\0-\x1f\x7f]|[^\0-\x1f\x7f]+/g;
+  t.write=bytes=>{
+    let s=rest+dec.decode(bytes,{stream:true});rest='';
+    const cut=s.search(/\x1b(\[[0-?]*[ -\/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -\/]*)$/);
+    if(cut>=0){if(s.length-cut<65536)rest=s.slice(cut);s=s.slice(0,cut)}
+    if(t.rows[t.y])now();
+    for(const m of s.matchAll(TOKEN)){
+      const[all,mark,args,mid,f,mid2,f2]=m;
+      if(f)control(mark,args,mid,f);else if(f2)escape(mid2,f2);
+      else if(all=='\n'||all=='\v'||all=='\f')feed_line();else if(all=='\r'){t.x=0;t.end=false}
+      else if(all=='\b')go(t.x-1,t.y);else if(all=='\t')go((t.x>>3)+1<<3,t.y);
+      else if(all=='\x0e')t.g=1;else if(all=='\x0f')t.g=0;
+      else if(all>='\x20'&&all!='\x7f')for(const ch of all.replace(/[\x80-\x9f]/g,''))write(t.box[t.g]&&ch>='`'&&ch<='~'?[...BOXES][ch.charCodeAt()-96]:ch)}
+    now()};
+  t.size=(cols,n)=>{
+    for(const all of[t.rows,t.main])if(all){
+      const live=all==t.rows;
+      while(all.length>n){if(live?t.y<all.length-1:!all.at(-1).c.length)all.pop();else{const r=all.shift();if(!t.main||!live)t.past.push(r);if(live)t.y--}}
+      while(all.length<n)all.push(line());
+      for(const r of all){r.new=true;r.c.length=Math.min(r.c.length,cols)}}
+    t.cols=cols;t.top=0;t.bot=n-1;go(t.x,t.y)};
+  t.text=()=>t.rows.map(r=>Array.from(r.c,c=>c?c[0]:' ').join('').trimEnd()).join('\n');
+  return t}
+// Makes one row of the page. Letters of the same style go together, except the cursor and wide ones.
+function draw_row(r,x){
+  const e=r.e||=el('div'),out=[];let run='',style;
+  const end=()=>{if(run)out.push(piece([run,style]));run=''};
+  for(let i=0;i<Math.max(r.c.length,x+1);i++){
+    const c=r.c[i],ch=c?c[0]:' ',s=c?.[1]||null;if(ch==='')continue;
+    const wide=r.c[i+1]?.[0]==='',cur=i==x||wide&&i+1==x;
+    if(cur||wide||s!=style)end();
+    style=s;run+=ch;
+    if(cur||wide){const p=el('span','',piece([ch,s]));p.className=(wide?'two ':'')+(cur?'cur':'');if(cur)p.firstChild.className='cur';out.push(p);run=''}}
+  end();e.replaceChildren(...out);r.new=false;return e}
+
+// The shell of the open panel. There is one at most, and it ends with the panel, because the engine then hangs up its terminal.
+let sh=null;
+const SHELL='exec "$(command -v bash || echo sh)"';
+function shell_stop(){if(!sh)return;const g=sh;sh=null;clearTimeout(g.sizing);cancelAnimationFrame(g.frame);g.ws?.close();for(const e of $('sp').children)e.replaceChildren()}
+function shell_size(){
+  const p=$('sp');if(!p.clientHeight)return null;
+  const probe=el('span','','0'.repeat(100));p.lastChild.append(probe);const w=probe.getBoundingClientRect().width/100;probe.remove();
+  const n=Math.max(4,Math.floor((p.clientHeight-16)/20));
+  // What is left of the height goes below, so that no half row shows above.
+  p.lastChild.style.paddingBottom=Math.max(0,p.clientHeight-8-n*20)+'px';
+  return[Math.max(20,Math.floor((p.clientWidth-32)/w)),n]}
+// Not for somebody who goes along the tabs with the keyboard, or is in a dialog.
+const shell_enter=()=>{if(tab=='shell'&&!$('t-shell').matches(':focus-visible')&&!document.querySelector('dialog[open]'))$('si').focus()};
+async function shell_open(){
+  const size=shell_size();if(!size||!shown)return;
+  shell_stop();const g=sh={id:shown,state:'starting',frame:0};g.t=terminal(...size,s=>shell_send(s));shell_paint();
+  try{
+    const x=(await(await call('POST','/containers/'+g.id+'/exec',{AttachStdin:true,AttachStdout:true,AttachStderr:true,Tty:true,ConsoleSize:[g.t.rows.length,g.t.cols],Env:['TERM=xterm-256color'],Cmd:['sh','-c',SHELL]})).json()).Id;
+    if(g!=sh)return;
+    // The token goes along as the name of a protocol, because a page can set no header here, and addresses end up in logs.
+    const ws=g.ws=new WebSocket('ws://'+location.host+'/exec/'+x+'/ws',['capillary','token.'+token]);ws.binaryType='arraybuffer';
+    ws.onopen=()=>{g.exec=x;g.state='live';if(g==sh){fit();shell_paint();shell_enter()}};
+    ws.onmessage=m=>{if(g!=sh)return;g.t.write(new Uint8Array(m.data));shell_soon(g)};
+    ws.onclose=async e=>{
+      if(g!=sh)return;g.state=e.code==1000?'ended':'lost';g.t.show=false;
+      if(e.code==1000)g.code=(await get('/exec/'+x+'/json').catch(()=>null))?.ExitCode;
+      if(g==sh){shell_draw(g);shell_paint();tell($('ss').firstChild.textContent)}}
+  }catch(e){if(g!=sh)return;g.state='failed';g.why=e.message;shell_paint()}}
+const shell_soon=g=>g.frame||=requestAnimationFrame(()=>{g.frame=0;if(g==sh)shell_draw(g)});
+function shell_draw(g){
+  const p=$('sp'),[past,screen]=p.children,t=g.t,low=p.scrollHeight-p.scrollTop-p.clientHeight<30;
+  if(t.forget){past.replaceChildren();t.forget=false}
+  if(t.past.length){past.append(...t.past.map(r=>draw_row(r,-1)));t.past=[];while(past.children.length>PAST)past.firstChild.remove()}
+  // The cursor moves without a change to the rows it leaves and enters.
+  if(g.at!=t.rows[t.y]){if(g.at)g.at.new=true;g.at=t.rows[t.y]}g.at.new=true;
+  const rows=t.rows.map(r=>r.new||!r.e?draw_row(r,t.show&&r==g.at?t.x:-1):r.e);
+  if(rows.length!=screen.children.length||rows.some((e,i)=>screen.children[i]!=e))screen.replaceChildren(...rows);
+  if(low||g.jump)p.scrollTop=1e9;g.jump=false}
+function fit(){
+  const g=sh,size=g&&shell_size();if(!size)return;
+  if(size[0]!=g.t.cols||size[1]!=g.t.rows.length){g.t.size(...size);shell_draw(g)}
+  const want=size.join();if(!g.exec||g.state!='live'||g.told==want)return;
+  clearTimeout(g.sizing);g.sizing=setTimeout(()=>{g.told=want;call('POST','/exec/'+g.exec+'/resize?w='+size[0]+'&h='+size[1]).catch(()=>{})},80)}
+new ResizeObserver(fit).observe($('sp'));
+function shell_send(text){
+  if(sh?.state!='live')return;const b=new TextEncoder().encode(text);
+  for(let i=0;i<b.length;i+=16384)sh.ws.send(b.subarray(i,i+16384))}
+const shell_type=text=>{if(sh){sh.jump=true;shell_soon(sh)}shell_send(text)};
+function shell_paint(c=containers?.find(c=>c.Id==shown),gone){
+  const g=sh,e=$('ss').firstChild,runs=c?.State=='running';let s,k='';
+  if(!g)s=!c&&!gone?'Loading…':gone?'Container removed.':c.State=='paused'?'Unpause the container to open a shell.':'Start the container to open a shell in it.';
+  else if(g.state=='starting')s='Starting a shell…';else if(g.state=='live'){s='Connected';k='on'}
+  else if(g.state=='failed'){s='Could not start a shell: '+g.why;k='bad'}else if(g.state=='lost'){s='The connection was lost, and the shell has ended.';k='bad'}
+  else if(g.code==126||g.code==127){s='This image has no shell, or it could not start.';k='bad'}
+  else s='The shell has ended'+(g.code?' with code '+g.code:'')+'.';
+  put(e,s);e.dataset.s=k;$('sh').hidden=g?.state!='live';$('sn').hidden=!runs||!g||g.state=='live'||g.state=='starting'}
+$('sn').onclick=()=>{shell_open();$('si').focus()};
+
+// What the keys send, as an xterm does.
+const KEYS={Enter:'\r',Backspace:'\x7f',Tab:'\t',Escape:'\x1b',Insert:'2~',Delete:'3~',PageUp:'5~',PageDown:'6~',ArrowUp:'A',ArrowDown:'B',ArrowRight:'C',ArrowLeft:'D',Home:'H',End:'F',
+  F1:'P',F2:'Q',F3:'R',F4:'S',F5:'15~',F6:'17~',F7:'18~',F8:'19~',F9:'20~',F10:'21~',F11:'23~',F12:'24~'};
+function key_of(e){
+  const k=KEYS[e.key],m=1+e.shiftKey+2*e.altKey+4*e.ctrlKey;
+  if(k&&k<' '||k=='\x7f')return(e.altKey?'\x1b':'')+(k=='\x7f'&&e.ctrlKey?'\b':k);
+  if(k?.endsWith('~'))return'\x1b['+(m>1?k.slice(0,-1)+';'+m+'~':k);
+  if(k)return m>1?'\x1b[1;'+m+k:(/[P-S]/.test(k)||sh.t.keys?'\x1bO':'\x1b[')+k;
+  if([...e.key].length!=1)return'';
+  // AltGr counts as Ctrl and Alt on some systems, but only makes another letter.
+  if(e.getModifierState('AltGraph'))return e.key;
+  if(e.ctrlKey){const c=e.key==' '?0:e.key=='/'?31:e.key.toUpperCase().charCodeAt();return c&&(c<63||c>95)&&c!=31?'':(e.altKey?'\x1b':'')+String.fromCharCode(c&31)}
+  return(e.altKey?'\x1b':'')+e.key}
+$('sb').onkeydown=e=>{
+  if(sh?.state!='live')return;
+  // Nothing typed here may reach the shortcuts of this page. Shift and Tab is the way out for the keyboard.
+  e.stopPropagation();
+  if(e.isComposing||e.keyCode==229||e.key=='Tab'&&e.shiftKey)return;
+  if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&e.key=='c'&&getSelection()+''){navigator.clipboard.writeText(getSelection()+'').then(()=>tell('Copied'),()=>{});getSelection().removeAllRanges();$('si').focus();return e.preventDefault()}
+  // The browser pastes, and keeps its own keys: Cmd on a Mac, and Ctrl with Shift.
+  if(e.metaKey||e.ctrlKey&&(e.shiftKey||e.key=='v'))return;
+  const s=key_of(e);if(!s)return;
+  e.preventDefault();shell_type(s)};
+// Keyboards on a screen and input methods write into the field first.
+$('si').oninput=e=>{if(e.isComposing)return;const v=$('si').value;$('si').value='';if(v)shell_type(v.replace(/\n/g,'\r'))};
+$('si').addEventListener('compositionend',()=>$('si').oninput({}));
+$('sb').onpaste=e=>{
+  e.preventDefault();if(sh?.state!='live')return;
+  // Control characters in a copied text could otherwise do more than write.
+  const s=e.clipboardData.getData('text').replace(/\r?\n/g,'\r').replace(/[\0-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g,'');
+  shell_type(sh.t.paste?'\x1b[200~'+s+'\x1b[201~':s)};
+$('sp').onclick=()=>{if(!(getSelection()+''))$('si').focus({preventScroll:true})};
 
 // Downloads. The engine names the layers but not their sizes, so only whole layers are counted.
 // A few run at once: each one holds a connection, and a browser allows this page only six.

@@ -12,7 +12,7 @@ Package {
             "setuid", "setgid", "setgroups", "mkdir", "mkfifo", "mknod", "lchown", "chmod", "symlink", "link", "unlink",
             "setxattr", "lsetxattr", "lgetxattr", "llistxattr", "umask", "usleep", "time", "inotify_init1", "inotify_add_watch", "posix_openpt",
             "unlockpt", "fchdir", "getpid", "getppid", "syscall", "utimensat", "statx", "socket", "setsockopt", "bind", "listen", "connect", "getsockname", "getpeername", "recvfrom", "sendto", "alarm", "flock", "rmdir",
-            "lseek", "socketpair", "sendmsg", "recvmsg", "getrlimit", "fchmod", "fchown", "ftruncate", "splice", "rename", "clock_gettime", "fsync", "syncfs", "fstatfs", "memmove", "personality",
+            "lseek", "socketpair", "sendmsg", "recvmsg", "getrlimit", "fchmod", "fchown", "ftruncate", "splice", "rename", "clock_gettime", "fsync", "syncfs", "fstatfs", "statfs", "memmove", "personality",
         ]
     }
 }

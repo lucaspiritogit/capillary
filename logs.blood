@@ -974,7 +974,7 @@ pub fn follow(conn: i32, s: Spec, move view: View, keep: bool, mut carry: std.by
     let v = move view
     let dir = cdir(s.id)
     let raw = v.mode == RAW
-    let input: i32 = if s.open_stdin && raw { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
+    let input: i32 = if s.open_stdin && raw { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC | 2048, 0) ?? -1 } else { -1 }
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
     let watched = watch_path(ino, dir, 1410) && watch_path(ino, log_dir(s), 1410) && watch_path(ino, "${ROOT}/exits", 128)
     let buf: [u8; 65536] = [0; 65536]
@@ -983,9 +983,16 @@ pub fn follow(conn: i32, s: Spec, move view: View, keep: bool, mut carry: std.by
     let closing = false
     let ended = false
     let patience = now_ms() + 5000
-    if carry.len() > 0 && input >= 0 { let _ = (try write_all(input, carry.view_of())).ok() }
-    carry.clear()
     loop {
+        // What the program does not take yet waits in `carry`, because its end and its output must not wait for that.
+        if input >= 0 && !carry.is_empty() {
+            match (try C.write(input, carry.view_of())) {
+                .Ok(n) => { carry.consume(n.to_u64()) },
+                .Err(f) => { if f.code != 11 && f.code != 4 { carry.clear() } },
+            }
+        }
+        if input < 0 { carry.clear() }
+        let full = !carry.is_empty()
         // Looked at first, so that output written just before it is still sent.
         let still = pid_of(s.id) <= 0 && settled(s.id)
         let closed = !still || log_closed(log_dir(s))
@@ -994,16 +1001,14 @@ pub fn follow(conn: i32, s: Spec, move view: View, keep: bool, mut carry: std.by
         ended = (try { play(conn, mut v)? } catch { std.os.Errno { .. } => { over = true; true } }) || ended
         // A build also wants the exit code after this.
         if over || (late && keep) || (ended && (raw || v.mode == CHUNKS || still)) { break }
-        if closing && input >= 0 && exists("${dir}/ready") { let _ = C.close(input); input = -1 }
-        let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
+        if closing && !full && input >= 0 && exists("${dir}/ready") { let _ = C.close(input); input = -1 }
+        let set = PollSet { a: pollfd(ino), b: pollfd(if full { -1 } else { client }), c: PollFd { fd: if full { input } else { -1 }, events: POLLOUT, revents: 0 } }
         let wait: i64 = if !keep { 100 } else if v.wish.until >= 0 { std.num.clamp<i64>((v.wish.until - now_ns()) / 1000000 + 1, 0, 2147483647) } else { -1 }
-        let _ = (try C.poll(mut set, 2, sleep_for(watched, wait))).ok()
+        let _ = (try C.poll(mut set, 3, sleep_for(watched, wait))).ok()
         if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
         if set.b.revents != 0 {
             let n = C.read(client, mut buf) ?? 0
-            if n > 0 {
-                if input >= 0 { let _ = (try write_all(input, buf[0..n.to_u64()])).ok() }
-            } else {
+            if n > 0 { carry.push_bytes(buf[0..n.to_u64()]) } else {
                 client = -1
                 closing = true
                 if !raw || set.b.revents & POLLGONE != 0 { break }

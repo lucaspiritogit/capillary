@@ -42,6 +42,30 @@ for what in sys.argv[1:]:
         s.settimeout(1.5); s.connect((ip, int(port))); s.send(b"x") if proto == "udp" else None; print(s.recv(99).decode() or "-")
     except OSError: print("-")
 P
+# A web server with connections that stay, which says its name, the method, the path, the length of a body, and what it was told about the
+# connection. It speaks back what a WebSocket says.
+cat >"$d/web.py" <<'P'
+import http.server, sys
+class Page(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def body(self):
+        if self.headers.get("Transfer-Encoding") != "chunked": return self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        all = b""
+        while n := int(self.rfile.readline().split(b";")[0], 16): all += self.rfile.read(n); self.rfile.readline()
+        while self.rfile.readline().strip(): pass
+        return all
+    def do_GET(self):
+        if self.headers.get("Upgrade") == "websocket":
+            self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade"); self.end_headers()
+            while said := self.rfile.read1(99): self.wfile.write(sys.argv[1].encode() + b" " + said)
+            self.close_connection = True; return
+        if self.headers.get("Expect"): self.send_response_only(103); self.end_headers()
+        said = " ".join([sys.argv[1], self.command, self.path, str(len(self.body())), self.headers.get("Connection", "-")]).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(said))); self.send_header("Connection", "keep-alive"); self.end_headers(); self.wfile.write(said)
+    do_POST = do_GET
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("", int(sys.argv[2])), Page).serve_forever()
+P
 here() { python3 -I "$d/ask.py" "$@" | xargs; }
 away() { ip netns exec $O python3 -I "$d/ask.py" "$@" | xargs; }
 in_() { local c=$1; shift; nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$c")" -n python3 -I "$d/ask.py" "$@" | xargs; }
@@ -60,6 +84,7 @@ rules() { for x in iptables ip6tables; do $x-save 2>/dev/null | sed -n -e 's/ \[
 
 docker image inspect "$IMG" >/dev/null 2>&1 || timeout 200 docker pull -q "$IMG" >/dev/null
 docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-b capt-in capt-4 capt-s >/dev/null 2>&1
+D=18190; quiet=$(ss -Hltn "sport = :$D"); args+=(--domains $D)
 stop TERM; rules >"$d/before"; start
 
 ip netns add $O; ip link add capo0 type veth peer name capo1 netns $O; ip addr add 198.18.7.1/24 dev capo0; ip link set capo0 up
@@ -177,6 +202,52 @@ check "EXPOSE"                   "7000/udp 7001/udp 7002/tcp" "$(docker image in
 t run -d -P --expose 7003/udp --name capt-8 capt-image sleep 99 >/dev/null
 check "-P"                       "7000/udp 7001/udp 7002/tcp 7003/udp" "$(docker port capt-8 | cut -d' ' -f1 | sort -u | xargs)"
 [ $six ] && check "the same port in both" "4" "$(docker port capt-8 | sed 's/.*://' | sort | uniq -c | awk '$1 == 2' | wc -l)"
+
+# ---- Names in the browser, with --domains
+page() { local n=$1 p=$2; shift 2; t run -d --name "$n" -v "$d:/t:ro" "$@" "$IMG" python3 -I /t/web.py "$n" "$p" >/dev/null; } # name, port, options
+at() { local h=$1; shift; curl -s --noproxy '*' -m $((10*SLOW)) --resolve "*:$D:127.0.0.1" "$@" "http://$h.capillary.localhost:$D${path-/}"; }
+code() { at "$@" -o /dev/null -w '%{http_code}'; }
+# Sends one text, and then each of the others once something new has come. Prints all that comes, with what the server says about itself cut out.
+raw() { python3 -I - $D "$@" <<'P'
+import re, socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 20); got = ""
+for say in sys.argv[2:]: s.sendall(say.encode().decode("unicode_escape").encode("latin1")); got += s.recv(9999).decode()
+s.shutdown(1)
+while d := s.recv(9999): got += d.decode()
+print(re.sub(r"(Server|Date|Content-[\w-]*|Api-Version|Ostype): .*\r\n", "", got).replace("\r\n", "|"), end="")
+P
+}
+# In a group of its own, because others still run here.
+( page capt-W1 80 & page capt-w2 8000 --expose 8000 --expose 8000/udp & page capt-w3 81 --expose 80 --expose 81 --label capillary.port=81 &
+page capt-w4 80 --label com.docker.compose.project=capt --label com.docker.compose.service=api --label com.docker.compose.container-number=2 &
+page capt-w5 80 --network capt-in & page capt-w6 80 --network host --label capillary.port=${PORT:-7117} & page capt-w7 80 & page capt-w8 80 --label capillary.port=9 --label com.docker.compose.project=capt --label com.docker.compose.service=api & wait )
+docker stop -t 0 capt-w7 >/dev/null; for c in 1 2 3 4; do until_ "code capt-w$c" 200 >/dev/null; done
+check "only with --domains"      ", then 127.0.0.1:$D" "$quiet, then $(ss -Hltn "sport = :$D" | awk '{print $4}' | xargs)"
+check "a page by name"           "capt-W1 GET /a?b=c 0 close" "$(path='/a?b=c' at capt-w1)"
+check "its port"                 "capt-w2 capt-w3" "$(for c in 2 3; do at capt-w$c; echo; done | cut -d' ' -f1 | xargs)"
+check "a page by Compose service" "capt-w4 GET / 0 close" "$(at api.capt)"
+head -c 3000000 /dev/zero >"$d/big"
+check "bodies"                   "capt-W1 POST / 3000000 close, capt-W1 POST / 3000000 close" "$(at capt-w1 --data-binary @"$d/big"), $(at capt-w1 --data-binary @"$d/big" -H 'Transfer-Encoding: chunked')"
+check "a WebSocket"              "HTTP/1.1 101 Switching Protocols|Upgrade: websocket|Connection: Upgrade||capt-W1 onecapt-W1 two" "$(raw "GET / HTTP/1.1\r\nHost: capt-w1.capillary.localhost:$D\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nOrigin: http://localhost:3000\r\n\r\n" one two)"
+one="GET /1 HTTP/1.1\r\nHost: capt-w1.capillary.localhost\r\nConnection: keep-alive\r\n\r\n"; two="GET /2 HTTP/1.1\r\nHost: capt-w2.capillary.localhost\r\n\r\n"
+check "a connection has one request" "HTTP/1.1 200 OK|Connection: close||capt-W1 GET /1 0 close" "$(raw "$one$two")"
+check "two containers for a client that keeps connections" "capt-W1 GET / 0 closecapt-w2 GET / 0 close" "$(curl -s --noproxy '*' --resolve "*:$D:127.0.0.1" "http://capt-w1.capillary.localhost:$D/" "http://capt-w2.capillary.localhost:$D/")"
+check "nothing after a chunked body" "HTTP/1.1 103 Early Hints||HTTP/1.1 200 OK|Connection: close||capt-W1 POST /3 5 close" "$(raw "POST /3 HTTP/1.1\r\nHost: capt-w1.capillary.localhost\r\nExpect: x\r\nTransfer-Encoding: chunked\r\n\r\n2;x=y\r\nab\r\n3\r\ncde\r\n0\r\nA: b\r\n\r\n$two")"
+check "an unknown name, and a stopped container" "404 404 503" "$(code capt-w9) $(code web.capt) $(code capt-w7)"
+check "internal, and this computer's network" "502 502" "$(code capt-w5) $(code capt-w6)"
+check "a port where nothing answers" "502 1" "$(code capt-w8) $(at capt-w8 | grep -c 'port 9 of container capt-w8')"
+for h in "localhost:$D" "127.0.0.1:$D" "capillary.localhost:$D" "capt-w1.capillary.localhost.evil.example" "capt-w1.localhost" "$(addr capt-W1 bridge)" ""; do check "refused: Host '$h'" 403 "$(code capt-w1 -H "Host:${h:+ $h}")"; done
+check "refused: a website"       "403 403 200 200" "$(code capt-w1 -d x -H 'Origin: https://evil.example') $(code capt-w1 -d x -H 'Origin: null') $(code capt-w1 -d x -H 'Origin: null' -H 'Sec-Fetch-Site: same-origin') $(code capt-w1 -d x -H 'Origin: http://localhost:3000')"
+check "pages of containers"      "200 200 403 403" "$(for o in capt-w1 capt-w2 capt-w5 capt-w9; do code capt-w1 -d x -H "Origin: http://$o.capillary.localhost:$D"; echo; done | xargs)"
+check "refused: two hosts, or two lengths" "400 400" "$(raw "GET / HTTP/1.1\r\nHost: capt-w1.capillary.localhost\r\nHost: capt-w2.capillary.localhost\r\n\r\n" | cut -c10-12) $(code capt-w1 -d x -H 'Transfer-Encoding: chunked' -H 'Content-Length: 1')"
+check "not from outside"         "-" "$(away tcp/$H4/$D)"
+python3 -I - $D <<'P' &
+import socket, sys, time
+all = [socket.create_connection(("127.0.0.1", int(sys.argv[1])), 20) for _ in range(300)]; time.sleep(60)
+P
+until_ '[ $(pgrep -xc capillary) -gt 256 ] && echo yes' yes >/dev/null; sleep 1; check "no more processes than 256" "yes" "$(n=$(pgrep -xc capillary); [ $n -gt 256 ] && [ $n -lt 290 ] && echo yes || echo $n)"; kill $!; wait $! 2>/dev/null
+check "and then it goes on"      "capt-W1 GET / 0 close" "$(at capt-w1)"
+t rm -f capt-W1 capt-w{2..8} >/dev/null 2>&1
 
 # ---- After the end
 flow() { python3 -I - "$1" <<'P'
@@ -359,6 +430,7 @@ if [ "${now##*/}" == iptables-nft ] && iptables-legacy -t nat -S >/dev/null 2>&1
   check "iptables-legacy: the next start repairs it" "0 " "$(grep -c CAPILLARY "$d/full" | grep -cx 0) $(rules | sort | diff "$d/full" -)"
   stop TERM; pick "${now%/*}" -nft; now=
 else now=; echo "skipped: iptables-legacy, which does not work here"; fi
+args=("${args[@]:0:${#args[@]}-2}") # the engine goes on as it was before
 start; check "containers ended with it" "exited" "$(docker inspect -f '{{.State.Status}}' capt-11)"
 docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-4 capt-c capt-z >/dev/null 2>&1; docker rmi capt-image >/dev/null 2>&1
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

@@ -8,13 +8,14 @@ CHROME=${CHROME:-$(command -v chromium || command -v chromium-browser || command
 [ -x "$CHROME" ] || { echo "no browser found: name one with CHROME=/path/to/chrome"; exit 1; }
 command -v node >/dev/null || { echo "this needs node"; exit 1; }
 docker version >/dev/null 2>&1 || { echo "capillary is not running, or this user cannot reach it (use sudo)"; exit 1; }
-c() { timeout -k 1 200 docker compose -f tests/compose/compose.yaml -p $P "$@" </dev/null; }
-clean() { { c down -v --rmi local; docker ps -aq -f name=^capd- | xargs -r docker rm -f; docker volume ls -q -f name=^capd- | xargs -r docker volume rm; docker network ls -q -f name=^capd- | xargs -r docker network rm; } >/dev/null 2>&1; }
+c() { timeout -k 1 $((200*${SLOW:-1})) docker compose -f tests/compose/compose.yaml -p $P "$@" </dev/null; }
+clean() { { c down -v --rmi local; docker ps -aq -f name=^capd- | xargs -r docker rm -f; docker image rm capd-image; docker volume ls -q -f name=^capd- | xargs -r docker volume rm; docker network ls -q -f name=^capd- | xargs -r docker network rm; } >/dev/null 2>&1; }
 trap clean EXIT; clean
 docker image inspect "$IMG" >/dev/null 2>&1 || timeout 100 docker pull -q "$IMG" >/dev/null
 c up -d --wait >/dev/null 2>&1 &
-{ docker run -d --name capd-sick --health-cmd 'echo no database; exit 1' --health-interval 200ms --health-retries 2 "$IMG" sleep 1000
+{ docker run -d --name capd-sick --health-cmd 'echo no database; exit 1' --health-interval 200ms --health-retries 2 "$IMG" sleep 9999
 docker run -d --name capd-flaky --restart always "$IMG" sh -c 'exit 3'
-docker run -d --name capd-one --stop-signal KILL --health-cmd 'echo fine' --health-interval 1s -p 127.0.0.1:$((WEB + 1)):80 -p 127.0.0.1:$((WEB + 2)):53/udp -v capd-data:/data "$IMG" sh -c 'echo out; echo err >&2; exec sleep 1000'; } >/dev/null
+for n in stop again; do docker run -d --name capd-$n --stop-timeout 20 "$IMG" sh -c 'trap "sleep 7; echo saved >>/saved; exit 3" TERM; sleep 9999 & wait'; done
+docker run -d --name capd-one --stop-signal KILL --health-cmd 'echo fine' --health-interval 1s -p 127.0.0.1:$((WEB + 1)):80 -p 127.0.0.1:$((WEB + 2)):53/udp -v capd-data:/data "$IMG" sh -c 'echo out; echo err >&2; exec sleep 9999'; } >/dev/null
 wait
-timeout -k 5 200 node tests/dashboard.mjs "$CHROME" "http://127.0.0.1:${PORT:-7117}"
+timeout -k 5 $((200*${SLOW:-1})) node tests/dashboard.mjs "$CHROME" "http://127.0.0.1:${PORT:-7117}"

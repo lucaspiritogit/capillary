@@ -1,0 +1,258 @@
+/// Containers by name in the browser: `http://NAME.capillary.localhost:PORT`, with the option `--domains PORT`. Systems and browsers
+/// know that every name below `localhost` is this computer, so this needs no DNS server.
+///
+/// It reaches ports that nobody published, so it is off by default, and only answers on 127.0.0.1. A connection only ever leads to an address
+/// that the engine gave to a container, so neither the engine nor the dashboard can be reached this way.
+namespace capillary
+
+const UNDER: str = ".capillary.localhost"
+
+/// The port from `--domains`, or 0 without it.
+pub fn domain_port() -> u16 needs { C } { match (try config()) { .Ok(o) => o.domains.to_u16(), .Err(_) => 0 } }
+
+/// What a request asks for: a port of a container, perhaps as a WebSocket.
+struct Call { id: str, name: str, port: u16, live: bool, body: Body }
+
+/// Finds the end of a request that comes in pieces. `left` is what is still to come of it, or of a chunk with the end of its line.
+/// `part` is 0 in the line with a chunk's size, 1 in a chunk, and 2 after the last one.
+struct Body { chunked: bool = false, left: u64 = 0, part: u8 = 0, line: str = "", done: bool = false }
+
+/// Answers one connection to the port of `--domains`. It carries one request, or browsers and proxies that keep connections would send
+/// a later one for another container along the same way.
+pub fn visit(conn: i32) needs { C, std.sys.Fs } {
+    // Where the kernel lets others on the network address 127.0.0.1, as some programs set it, they still get nothing from here.
+    if !is_loopback(conn, false) || !is_loopback(conn, true) { return }
+    let _ = (try C.sockopt_time(conn, 1, 20, Moment { s: 60, ns: 0 }, 16)).ok()
+    let got = std.bytes.Bytes.new()
+    let cut: u64 = 0
+    loop {
+        let d = got.view_of()
+        cut = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+        if cut < d.len() { break }
+        if d.len() > 65536 || !more(conn, mut got) { return }
+    }
+    let _ = (try C.sockopt_time(conn, 1, 20, Moment { s: 0, ns: 0 }, 16)).ok()
+    let head = std.text.from_utf8_lossy(got.view_of()[0..cut])
+    try {
+        let c = asked_for(head)?
+        let pid = pid_of(c.id)
+        let life = (C.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0) ?? -1).to_i32()
+        if pid <= 0 || life < 0 { fail fault(503, "container ${c.name} is not running") }
+        if leads_to(c.id, false).is_empty() { fail fault(502, "container ${c.name} has no address of its own that leads out: it is on an internal network, on this computer's own, or on none") }
+        // Something that never answers must not hold this process for long.
+        let _ = C.alarm(20)
+        let far = reach(c.id, c.port, false, false)
+        let _ = C.alarm(0)
+        if far < 0 { fail fault(502, "nothing answers on port ${c.port} of container ${c.name}. The label capillary.port names another one") }
+        for f in [conn, far] { let _ = (try C.sockopt(f, 6, 1, Word { v: 1 }, 4)).ok() }
+        let _ = (try write_all(far, one_only(got.view_of()[0..cut + 2], c.live).view_of())).ok()
+        got.consume(cut + 4)
+        exchange(conn, far, life, mut c, got.view_of())?
+    } catch {
+        Fault { status, msg } => { let _ = (try send_last(conn, status, "text/plain; charset=utf-8", if head.starts_with("HEAD ") { "" } else { "${msg}\n" })).ok() },
+    }
+    drain(conn)
+}
+
+/// Reads who is meant, and refuses what does not come from this computer's own pages and programs.
+fn asked_for(head: str) -> Call needs { C, std.sys.Fs } fails { Fault } {
+    let first = head.lines()[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !(first[1].starts_with("/") || first[1] == "*") { fail fault(400, "this is not a request for a web page") }
+    for n in ["host", "content-length", "transfer-encoding"] { if times(head, n) > 1 { fail fault(400, "the request has more than one ${n}") } }
+    let host = header(head, "host")
+    let name = sub(host, 0, host.find(":") ?? host.len())
+    if name.len() <= UNDER.len() || !name.ends_with(UNDER) { fail fault(403, "wrong host name: use NAME${UNDER}") }
+    // A website must not change anything in a container. It cannot forge these two, and the second is there when a page of the container hides the first.
+    let origin = header(head, "origin")
+    let other = !origin.is_empty() && header(head, "sec-fetch-site") != "same-origin"
+    if other && !is_near(origin) { fail fault(403, "wrong origin: only pages from this computer may do this") }
+    let s = whose(sub(name, 0, name.len() - UNDER.len()))?
+    if other && !may_call(origin, s) { fail fault(403, "wrong origin: the page of another container may only do this if the two share a network") }
+    if pid_of(s.id) <= 0 { fail fault(503, "container ${s.name} is not running") }
+    if paused(s.id) { fail fault(503, "container ${s.name} is paused") }
+    let coding = header(head, "transfer-encoding")
+    let len = header(head, "content-length")
+    if !coding.is_empty() && (coding != "chunked" || !len.is_empty()) { fail fault(400, "capillary cannot tell where this request ends") }
+    let left = if len.is_empty() { 0 } else { std.num.parse_u64(len) catch { _ => fail fault(400, "capillary cannot tell where this request ends") } }
+    Call {
+        id: s.id.clone(), name: s.name.clone(), port: page_port(s)?, live: header(head, "upgrade") == "websocket" && header(head, "connection").contains("upgrade"),
+        body: Body { chunked: !coding.is_empty(), left, done: coding.is_empty() && left == 0 },
+    }
+}
+
+fn times(head: str, name: str) -> u64 {
+    let n: u64 = 0
+    for l in head.lines() { if lower(l).starts_with("${name}:") { n = n + 1 } }
+    n
+}
+
+/// True for pages from this computer, such as `http://localhost:3000`.
+fn is_near(origin: str) -> bool {
+    let name = host_in(origin)
+    name == "localhost" || name == "127.0.0.1" || name == "[" || name.ends_with(".localhost")
+}
+
+/// The host in an origin, without its port. Of `[::1]`, the only IPv6 address that counts here, that is `[`.
+fn host_in(origin: str) -> str {
+    let from = (origin.find("://") ?? return "") + 3
+    let host = sub(origin, from, origin.len())
+    if host.starts_with("[") && !host.starts_with("[::1]") { return "" }
+    sub(host, 0, host.find(":") ?? host.len())
+}
+
+/// False for the page of a container that cannot reach this one by itself. Networks keep containers apart, and the browser must not
+/// be a way around that.
+fn may_call(origin: str, s: Spec) -> bool needs { C, std.sys.Fs } {
+    let name = host_in(origin)
+    if !name.ends_with(UNDER) { return true }
+    let .Ok(from) = (try whose(sub(name, 0, name.len() - UNDER.len()))) else { return false }
+    if from.id == s.id { return true }
+    let mine = addresses(s.id)
+    for a in addresses(from.id) { for b in mine { if a.id == b.id { return true } } }
+    false
+}
+
+/// Finds a container by its name, or as SERVICE.PROJECT with the names that Compose gives. Browsers write them all in small letters.
+/// Images that Compose built have those names too. Only a container of its own also has a number.
+fn whose(name: str) -> Spec needs { C, std.sys.Fs } fails { Fault } {
+    let all = all_specs()
+    for s in all { if lower(s.name) == name { return s.clone() } }
+    let best: Option<Spec> = .None
+    let low: u64 = std.u64.MAX
+    for s in all {
+        let l = labels_of(s)
+        if lower("${l.lookup("com.docker.compose.service") ?? ""}.${l.lookup("com.docker.compose.project") ?? ""}") != name || l.lookup("com.docker.compose.container-number") is .None || l.lookup("com.docker.compose.oneoff") == .Some("True") { continue }
+        // Of several, the first that runs.
+        let n = (std.num.parse_u64(l.lookup("com.docker.compose.container-number") ?? "") ?? 1) + (if pid_of(s.id) > 0 { 0 } else { 1000000 })
+        if n < low { low = n; best = .Some(s.clone()) }
+    }
+    match move best { .Some(s) => s, .None => fail fault(404, "there is no container or Compose service with the name ${name}") }
+}
+
+/// The port of a container's page: what its label says, or else the only TCP port that it exposes, or else 80.
+fn page_port(s: Spec) -> u16 fails { Fault } {
+    if labels_of(s).lookup("capillary.port") is .Some(p) {
+        let port = std.num.parse_u16(p) ?? 0
+        if port == 0 { fail fault(502, "the label capillary.port of container ${s.name} is not a port: ${p}") }
+        return port
+    }
+    let tcp = [p.clone() for p in s.expose if p.ends_with("/tcp")]
+    if tcp.len() == 1 { std.num.parse_u16(tcp[0].split("/")[0]) ?? 80 } else { 80 }
+}
+
+/// The lines of a request or an answer, changed to say that nothing else follows on this connection. `live` keeps the switch to a WebSocket.
+fn one_only(head: [u8], live: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let skip = false
+    while at < head.len() {
+        let end = std.num.min<u64>(std.bytes.find(head, at, head.len(), "\r\n"), head.len())
+        let l = head[at..end]
+        // A line that begins with a space belongs to the one above.
+        if l.len() > 0 && l[0] != ' ' && l[0] != '\t' {
+            let name = lower(std.text.from_utf8_lossy(l[0..std.num.min<u64>(std.bytes.find(l, 0, l.len(), ":"), l.len())]))
+            skip = " connection keep-alive proxy-connection ".contains(" ${name} ") || (!live && " upgrade http2-settings ".contains(" ${name} "))
+        }
+        if !skip { out.push_bytes(l); out.push_str("\r\n") }
+        at = end + 2
+    }
+    out.push_str(if live { "Connection: Upgrade\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out
+}
+
+/// Carries the rest of one request to the container, and its answer back. What the client sends after the request is left out.
+fn exchange(conn: i32, far: i32, life: i32, mut c: Call, early: [u8]) needs { C } fails { Fault } {
+    let _ = (try write_all(far, early[0..count(mut c.body, early)])).ok()
+    let said = std.bytes.Bytes.new()
+    // Once the answer has begun, and once both sides may say what they like.
+    let begun = false
+    let free = false
+    let left = false
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        let set = PollSet { a: pollfd(if left { -1 } else { conn }), b: pollfd(far), c: pollfd(life) }
+        // Most clients that say no more are gone, so what never ends is not waited for.
+        if (C.poll(mut set, 3, if left { 60000 } else { -1 }) ?? 0) <= 0 { return }
+        if set.a.revents != 0 {
+            let n = (C.read(conn, mut buf) ?? 0).to_u64()
+            if n == 0 { left = true; let _ = C.shutdown(far, 1) }
+            let k = if free { n } else { count(mut c.body, buf[0..n]) }
+            // A program that has heard enough may still answer.
+            let _ = (try write_all(far, buf[0..k])).ok()
+        }
+        if set.b.revents == 0 {
+            if set.c.revents == 0 { continue }
+            if begun { return }
+            fail fault(502, "container ${c.name} has ended")
+        }
+        let n = (C.read(far, mut buf) ?? 0).to_u64()
+        if n == 0 { if begun { return }; fail fault(502, "container ${c.name} closed the connection without an answer") }
+        if begun { if (try write_all(conn, buf[0..n])).is_err() { return }; continue }
+        said.push_bytes(buf[0..n])
+        while !begun {
+            let d = said.view_of()
+            let cut = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+            if cut >= d.len() {
+                if d.len() > 65536 || (d.len() > 6 && !std.text.from_utf8_lossy(d[0..7]).starts_with("HTTP/1.")) { fail fault(502, "what answers on port ${c.port} of container ${c.name} is not a web page") }
+                break
+            }
+            let code = std.text.from_utf8_lossy(d[0..cut]).split(" ")
+            let what = if code.len() > 1 && code[0].starts_with("HTTP/1.") { std.num.parse_u64(sub(code[1], 0, std.num.min<u64>(3, code[1].len()))) ?? 0 } else { 0 }
+            if what < 100 || (what == 101 && !c.live) { fail fault(502, "what answers on port ${c.port} of container ${c.name} is not a web page") }
+            free = what == 101
+            // Others below 200 only come before the answer, such as 100 for a client that waits before it sends a file.
+            begun = free || what >= 200
+            let head = if begun && !free { one_only(d[0..cut + 2], false) } else { bytes_in(d[0..cut + 4]) }
+            said.consume(cut + 4)
+            if (try write_all(conn, head.view_of())).is_err() { return }
+        }
+        if begun { if (try write_all(conn, said.view_of())).is_err() { return } }
+    }
+}
+
+fn bytes_in(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d)
+    out
+}
+
+/// How many of these bytes still belong to the request.
+fn count(mut b: Body, d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() && !b.done {
+        if !b.chunked || b.part == 1 {
+            let n = std.num.min<u64>(b.left, d.len() - i)
+            b.left = b.left - n
+            i = i + n
+            if b.left == 0 { if b.chunked { b.part = 0 } else { b.done = true } }
+            continue
+        }
+        let c = d[i]
+        i = i + 1
+        if c != '\n' {
+            if c != '\r' { b.line.push(if c < 128 { std.text.from_utf8_lossy([c]) } else { "?" }) }
+            // Whoever sends this gets no further.
+            if b.line.len() > 4096 { b.done = true }
+            continue
+        }
+        if b.part == 0 {
+            let size = chunk_size(b.line)
+            if size == std.u64.MAX { b.done = true } else if size == 0 { b.part = 2 } else { b.part = 1; b.left = size + 2 }
+        } else if b.line.is_empty() { b.done = true }
+        b.line = ""
+    }
+    i
+}
+
+/// The size at the start of a chunk, or the largest number if there is none.
+fn chunk_size(line: str) -> u64 {
+    let size: u64 = 0
+    let n: u64 = 0
+    for c in std.bytes.of_str(line) {
+        let .Some(v) = std.enc.hex_nibble(c) else { break }
+        n = n + 1
+        if n > 12 { return std.u64.MAX }
+        size = size * 16 + v.to_u64()
+    }
+    if n == 0 { std.u64.MAX } else { size }
+}

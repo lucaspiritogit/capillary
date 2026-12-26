@@ -1,0 +1,137 @@
+/// WebSockets, for terminals in web pages: `/exec/ID/ws` and `/containers/ID/attach/ws`. This process reads and writes the frames,
+/// and a second one serves the other end of a pair of sockets like any client that has taken over its connection.
+namespace capillary
+
+/// The longest piece that a page may send at once. It only sends what somebody types or pastes.
+const WIDEST: u64 = 65536
+
+const TEXT: u8 = 1
+const BINARY: u8 = 2
+const CLOSE: u8 = 8
+const PING: u8 = 9
+const PONG: u8 = 10
+
+/// A frame from a page. `bad` is 0, or the code to close with.
+struct Frame { op: u8, last: bool, bad: u16, data: std.bytes.Bytes }
+
+/// True for the two paths that only work this way.
+pub fn is_socket(r: Req) -> bool {
+    let p = r.path.split("/")
+    let n = p.len()
+    r.method == "GET" && n > 3 && p[n - 1] == "ws" && (p[n - 3] == "exec" || (n > 4 && p[n - 2] == "attach" && p[n - 4] == "containers"))
+}
+
+/// The names of protocols that a page offers. A page cannot set other headers here, so the dashboard sends its token as one.
+fn offers(head: str) -> Vec<str> { [p.trim() for p in header(head, "sec-websocket-protocol").split(",")] }
+
+/// True if a page offers the token. The answer never names that one.
+pub fn socket_knows(head: str, token: str) -> bool {
+    if token.is_empty() { return false }
+    let hit = false
+    for p in offers(head) { if same(p, "token.${token}") { hit = true } }
+    hit
+}
+
+/// Answers the handshake. Returns the other end of a new pair of sockets in a process of its own: what is written there reaches the
+/// page, and what the page types can be read there, unless `typed` is false. The process that called this ends with the page.
+pub fn open_socket(conn: i32, r: Req, typed: bool, mut carry: std.bytes.Bytes) -> i32 needs { C } fails { Fault, std.os.Errno } {
+    if header(r.head, "upgrade") != "websocket" || !header(r.head, "connection").contains("upgrade") { fail fault(400, "this address needs a WebSocket") }
+    if header(r.head, "sec-websocket-version") != "13" { fail fault(400, "the WebSocket must have version 13") }
+    let key = value_in(r.head, "sec-websocket-key")
+    if ((try std.enc.base64_decode_vec_with(key, .Standard, .Strict)).ok() ?? []).len() != 16 { fail fault(400, "the WebSocket has no valid key") }
+    let ends = Pair { r: 0, w: 0 }
+    let _ = must(try C.socketpair(1, 1 | O_CLOEXEC, 0, mut ends), "socketpair")?
+    let sum = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let name = if offers(r.head).contains("capillary") { "Sec-WebSocket-Protocol: capillary\r\n" } else { "" }
+    write_all(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${std.enc.base64_str(sum, .Standard)}\r\n${name}\r\n")?
+    if must(try C.fork(), "fork")? == 0 {
+        for fd in [conn, ends.r] { let _ = C.close(fd) }
+        carry.clear()
+        return ends.w
+    }
+    let _ = C.close(ends.w)
+    let _ = (try C.fcntl(ends.r, 4, 2048)).ok()
+    let code = pass_frames(conn, ends.r, typed, mut carry)
+    // First of all, so that the program notices at once that the page is gone.
+    let _ = C.close(ends.r)
+    if code > 0 {
+        let _ = (try send_frame(conn, CLOSE, [(code >> 8).to_u8(), (code & 255).to_u8()])).ok()
+        drain(conn)
+    }
+    let_go()
+    C.exit_now(0)
+    -1
+}
+
+/// Copies both ways until one side ends. Returns the code to close with, or 0 if the page is gone.
+fn pass_frames(conn: i32, raw: i32, typed: bool, mut carry: std.bytes.Bytes) -> u16 needs { C } {
+    let buf: [u8; 32768] = [0; 32768]
+    // A message can come in several frames.
+    let within = false
+    // What the other side does not take yet. Nothing more is read until it has, but the page can still go.
+    let rest = std.bytes.Bytes.new()
+    loop {
+        while rest.is_empty() {
+            let .Some(f) = next_frame(mut carry) else { break }
+            if f.bad > 0 { return f.bad }
+            if f.op == CLOSE { return if f.data.len() == 1 { 1002 } else { 1000 } }
+            if f.op == PONG { continue }
+            if f.op == PING { if (try send_frame(conn, PONG, f.data.view_of())).is_err() { return 0 }; continue }
+            if (f.op == 0) != within { return 1002 }
+            within = !f.last
+            if typed { rest.push_bytes(f.data.view_of()) }
+        }
+        let full = !rest.is_empty()
+        let set = PollSet {
+            a: PollFd { fd: conn, events: if full { POLLRDHUP } else { POLLIN }, revents: 0 }, b: pollfd(raw),
+            c: PollFd { fd: if full { raw } else { -1 }, events: POLLOUT, revents: 0 },
+        }
+        let _ = (try C.poll(mut set, 3, -1)).ok()
+        if set.c.revents != 0 {
+            match (try C.write(raw, rest.view_of())) {
+                .Ok(n) => { rest.consume(n.to_u64()) },
+                .Err(e) => { if e.code != 11 && e.code != 4 { rest.clear() } },
+            }
+        }
+        if set.b.revents != 0 {
+            let n = C.read(raw, mut buf) ?? 0
+            if n <= 0 { return 1000 }
+            if (try send_frame(conn, BINARY, buf[0..n.to_u64()])).is_err() { return 0 }
+        }
+        if set.a.revents != 0 {
+            if full { return 0 }
+            let n = C.read(conn, mut buf) ?? 0
+            if n <= 0 { return 0 }
+            carry.push_bytes(buf[0..n.to_u64()])
+        }
+    }
+}
+
+/// Takes the next frame out of `carry`, or nothing if it is not all there. One that is not allowed is refused before its data is read.
+fn next_frame(mut carry: std.bytes.Bytes) -> Option<Frame> {
+    let d = carry.view_of()
+    if d.len() < 2 { return .None }
+    let f = Frame { op: d[0] & 15, last: d[0] & 128 != 0, bad: 0, data: std.bytes.Bytes.new() }
+    let short = (d[1] & 127).to_u64()
+    // No extensions, only known kinds, and a mask on everything that a page sends. Those from 8 on are short and in one piece.
+    if d[0] & 112 != 0 || !(f.op < 3 || (f.op > 7 && f.op < 11)) || d[1] & 128 == 0 || (f.op > 7 && (short > 125 || !f.last)) { f.bad = 1002; return .Some(f) }
+    let more: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    if d.len() < 2 + more { return .None }
+    let size = if more > 0 { 0 } else { short }
+    for b in d[2..2 + more] { if size > WIDEST { break }; size = size * 256 + b.to_u64() }
+    if size > WIDEST { f.bad = 1009; return .Some(f) }
+    let at = 6 + more
+    if d.len() < at + size { return .None }
+    for i in 0..size { f.data.push_byte(d[at + i] ^ d[2 + more + (i & 3)]) }
+    carry.consume(at + size)
+    .Some(f)
+}
+
+fn send_frame(conn: i32, op: u8, data: [u8]) needs { C } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(128 | op)
+    let n = data.len()
+    if n < 126 { out.push_byte(n.to_u8()) } else { out.push_bytes([126u8, (n >> 8).to_u8(), (n & 255).to_u8()]) }
+    out.push_bytes(data)
+    write_all(conn, out.view_of())?
+}

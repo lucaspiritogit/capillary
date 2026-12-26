@@ -67,13 +67,15 @@ check "--insecure-registry allows it" "1 1" "$(into Succeeded) $(t info | grep -
 bad() { echo "$1" >"$d/bad.json"; "$d/capillary" --check-config --config "$d/bad.json" 2>&1 | grep -c -- "bad.json: .*$2"; }
 check "mistakes in the settings" "1 1 1 1 1 1 1 1" "$(bad '{"bip":"1.2.3.4/8"}' 'the setting bip') $(bad '{"dns":"1.1.1.1"}' 'dns needs a list') $(bad '{"dns":["one"]}' 'dns needs IP') $(bad '{"log-driver":"syslog"}' syslog) $(
   bad '{"log-opts":{"max-size":"x"}}' "size: 'x'") $(bad '{"log-opts":{"max-file":3}}' 'max-file needs a text') $(bad '{"insecure-registries":["10.0.0.0/8"]}' 10.0.0.0/8) $(printf '{"dns":[],\n"dashboard" 1}' >"$d/bad.json"; "$d/capillary" --check-config --config "$d/bad.json" 2>&1 | grep -c 'JSON in line 2')"
+check "a wrong port"         "1 1 0"     "$(bad '{"domains":70000}' 'domains needs a port') $("$d/capillary" --check-config --domains x 2>&1 | grep -c 'domains needs a port') $("$d/capillary" --check-config --domains off >/dev/null; echo $?)"
 check "a mirror without https" "1 0"     "$(echo '{"registry-mirrors":["http://a.lan"]}' >"$d/bad.json"; "$d/capillary" --check-config --config "$d/bad.json" 2>&1 | grep -c 'insecure-registries has to name a.lan') $("$d/capillary" --check-config --config "$d/bad.json" --insecure-registry a.lan >/dev/null; echo $?)"
 echo '{"bip":"1.2.3.4/8"}' >"$d/bad.json"
 check "they stop the start"  "1 1"       "$("$d/capillary" --config "$d/bad.json" 2>&1 | grep -c bip) $("$d/capillary" --config "$d/bad.json" >/dev/null 2>&1; echo $?)"
-echo '{"registry-mirrors":["https://m.example"], "dns":["9.8.7.6"], "dns-search":["my.lan"], "dns-opts":["ndots:3"], "log-driver":"local", "log-opts":{"max-size":"2m","max-file":"3"}, "dashboard":7999}' >"$d/config.json"
+echo '{"registry-mirrors":["https://m.example"], "dns":["9.8.7.6"], "dns-search":["my.lan"], "dns-opts":["ndots:3"], "log-driver":"local", "log-opts":{"max-size":"2m","max-file":"3"}, "dashboard":7999, "domains":7998}' >"$d/config.json"
 args+=(--config "$d/config.json"); again TERM
 check "settings in info"     "local [https://m.example]" "$(t info -f '{{.LoggingDriver}} {{.RegistryConfig.Mirrors}}')"
 check "the dashboard's port" "200"       "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:7999/)"
+check "the port for names"   "127.0.0.1:7998" "$(ss -Hltn "sport = :7998" | awk '{print $4}')"
 check "name servers"         "nameserver 9.8.7.6 options ndots:3 search my.lan" "$(t run --rm "$IMG" cat /etc/resolv.conf | sort | xargs)"
 check "a container's own win" "nameserver 9.9.9.9 options ndots:3 search my.lan" "$(t run --rm --dns 9.9.9.9 "$IMG" cat /etc/resolv.conf | sort | xargs)"
 log() { t create --name e2e "$@" "$IMG" true >/dev/null; t inspect -f '{{.HostConfig.LogConfig}}' e2e; t rm e2e >/dev/null; }
