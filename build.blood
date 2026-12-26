@@ -11,9 +11,9 @@ struct Line { op: str, rest: str, text: str, docs: Vec<Doc> = [] }
 /// tabs at the start of its lines do not.
 struct Doc { name: str, text: str, expand: bool, tabs: bool }
 
-/// `plat` is the platform that the user wants, or empty. `outer` has the variables that stand before the first `FROM`.
+/// `plat` is the platform that the user wants, or empty. `like` has the limits and the extra names that each step gets. `outer` has the variables that stand before the first `FROM`.
 struct Build {
-    conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool, pull: bool,
+    conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool, pull: bool, like: Spec,
     given: Vec<(str, str)>, outer: Vec<(str, str)>, args: Vec<(str, str)>,
     stages: Vec<Stage>, img: Image, key: str, name: str, shell: Vec<str>, cmd_set: bool, open: bool, quiet: bool, logins: Vec<Login>,
     past: Vec<Past> = [], plat: str = "", apart: bool = false,
@@ -22,6 +22,8 @@ struct Build {
 /// Refuses something that BuildKit has, and says how to get it.
 pub fn refer(what: str) -> Fault { fault(501, "capillary does not support ${what} in its own builder, but BuildKit does: run the same command again with DOCKER_BUILDKIT=1 in front of it") }
 
+const OPTIONS_OF_BUILD: str = " buildargs cachefrom cpuperiod cpuquota cpusetcpus cpusetmems cpushares dockerfile extrahosts forcerm labels memory memswap networkmode nocache platform pull q rm shmsize t target ulimits version "
+
 pub fn build(conn: i32, r: Req, mut carry: std.bytes.Bytes) needs { C, std.sys.Fs } fails { Fault, std.json.Bad, std.os.Errno } {
     if !param(r, "remote").is_empty() { fail refer("builds from an address") }
     if param(r, "version") == "2" { fail fault(501, "capillary uses the classic builder: run with DOCKER_BUILDKIT=0") }
@@ -29,7 +31,7 @@ pub fn build(conn: i32, r: Req, mut carry: std.bytes.Bytes) needs { C, std.sys.F
         let f = p.split("=")
         let v = if f.len() > 1 { decode(f[1]) } else { "" }
         // Clients send most options every time, with such a value if nobody asked for them.
-        if v.is_empty() || (" 0 false null [] {} ".contains(" ${v} ") && !f[0].starts_with("cpuset")) || " buildargs dockerfile forcerm labels networkmode nocache platform pull q rm t target version ".contains(" ${f[0]} ") { continue }
+        if v.is_empty() || (" 0 false null [] {} ".contains(" ${v} ") && !f[0].starts_with("cpuset")) || OPTIONS_OF_BUILD.contains(" ${f[0]} ") { continue }
         fail refer("the build option ${f[0]}")
     }
     let _ = asked_platform(param(r, "platform"))?
@@ -104,10 +106,11 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     }
     let net = param(r, "networkmode")
     if net.is_empty() || net == "default" { net = "bridge" }
-    if net != "bridge" && net != "host" && net != "none" { fail fault(501, "capillary does not support custom networks yet") }
+    if net.starts_with("container:") { fail fault(501, "capillary does not support builds in the network of another container") }
+    net = find_net(net)?.name
     let target = param(r, "target")
     let b = Build {
-        conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), pull: flag(r, "pull"), given, outer: [], args: [], stages: [],
+        conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), pull: flag(r, "pull"), like: step_settings(r)?, given, outer: [], args: [], stages: [],
         img: blank(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: false, quiet: flag(r, "q"), logins: logins_in(r)?,
         plat: asked_platform(param(r, "platform"))?,
     }
@@ -119,6 +122,13 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     let tags: Vec<str> = []
     for p in r.query.split("&") { if p.starts_with("t=") { tags.push(decode(sub(p, 2, p.len()))) } }
     for t in tags { let _ = parse_ref(t)? }
+    let from = param(r, "cachefrom")
+    if !from.is_empty() && from != "null" {
+        for v in std.json.decode<Vec<str>>(from)? {
+            if v.contains("=") { fail refer("--cache-from ${v}") }
+            say(b, "Note: --cache-from ${v} has no effect, because only layers on this computer are used again\n")
+        }
+    }
     // All that can be known before is checked before the first step runs.
     let parts = plan_stages(b, lines, target)?
     let total: u64 = 0
@@ -673,7 +683,7 @@ fn run_step(mut b: Build, argv: Vec<str>, net: str, m: Mounts) needs { C, std.sy
     let env = b.img.env.clone()
     for a in b.args { if !has(env, "${a.0}=") { env.push("${a.0}=${a.1}") } }
     let names: Vec<str> = []
-    for salt in ["", b.id.clone()] { names.push(sub(sha("${b.key}\nRUN\n${std.json.encode<Vec<str>>(argv)}\n${std.json.encode<Vec<str>>(env)}\n${b.img.cwd}\n${b.img.user}\n${net}\n${salt}${if m.said.is_empty() { "" } else { "\n${m.said}" }}"), 7, 39)) }
+    for salt in ["", b.id.clone()] { names.push(sub(sha("${b.key}\nRUN\n${std.json.encode<Vec<str>>(argv)}\n${std.json.encode<Vec<str>>(env)}\n${b.img.cwd}\n${b.img.user}\n${net}\n${salt}${if m.said.is_empty() { "" } else { "\n${m.said}" }}${if b.like.hosts.is_empty() { "" } else { "\nhosts ${list(b.like.hosts)}" }}"), 7, 39)) }
     // With --no-cache, a step gets another name than the one that is there already, and `now` says which name is the newest.
     let now = "${ROOT}/layers/${names[0]}.now"
     let last = slurp(now) ?? ""
@@ -686,16 +696,24 @@ fn run_step(mut b: Build, argv: Vec<str>, net: str, m: Mounts) needs { C, std.sy
         // Proxy settings reach the command but do not count as a change.
         for g in b.given { if PROXIES.contains(" ${g.0} ") && !has(env, "${g.0}=") { env.push("${g.0}=${g.1}") } }
         let id = new_id()?
-        let s = Spec {
-            id: id.clone(), name: "build-${b.id}-${sub(key, 0, 6)}", image: "build", image_id: "", created: C.time(0), layers: b.img.layers.clone(), plat: b.img.plat.clone(),
-            argv: argv.clone(), env, cwd: b.img.cwd.clone(), user: b.img.user.clone(), hostname: "build", labels: "{}", tty: false, open_stdin: false,
-            attach_stdin: false, auto_remove: false, privileged: false, readonly: false, net: net.clone(), binds: m.binds.clone(), memory: 0, pids: 0, publish: [],
-        }
+        let s = b.like.clone()
+        s.id = id.clone()
+        s.name = "build-${b.id}-${sub(key, 0, 6)}"
+        s.created = C.time(0)
+        s.layers = b.img.layers.clone()
+        s.plat = b.img.plat.clone()
+        s.argv = argv.clone()
+        s.env = env
+        s.cwd = b.img.cwd.clone()
+        s.user = b.img.user.clone()
+        s.net = net.clone()
+        s.binds = m.binds.clone()
         // A folder inside another mount must be attached after it.
         s.binds.sort_by({ (a: Bind, b: Bind) -> Ordering => a.dst.cmp(b.dst) })
         let dir = cdir(s.id)
         mkdirs(dir)
         defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok(); let _ = (try C.unlink(z(exit_path(id)))).ok() }
+        if custom(net) { spit("${dir}/nets.json", std.json.encode<Vec<Endpoint>>([Endpoint { net: net.clone(), id: find_net(net)?.id, aliases: [], links: [], want: "" }]))? }
         spit("${dir}/spec.json", std.json.encode<Spec>(s))?
         let view = open_view(s, if b.quiet { QUIET } else { LINES }, true, Wish {})?
         start(s)?

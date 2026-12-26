@@ -26,7 +26,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **22. Options of network create, and address pools**
 - [ ] **23. Mount propagation (rslave, rshared) and bind-recursive**
 - [ ] **24. Upgrade the engine without stopping containers**
-- [ ] **25. Builder: extra hosts, limits, shm size and custom networks**
+- [x] **25. Builder: extra hosts, limits, shm size and custom networks**
 - [ ] **26. Logging options compress, tag, labels, env and mode=non-blocking**
 - [ ] **27. New DNS servers for running containers after a change of Wi-Fi or VPN**
 - [ ] **28. --link on the default network, and rm --link**

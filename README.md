@@ -153,7 +153,7 @@ capillary run --rm my-app
 
 There are two builders:
 
-- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. Stages that the target does not need are skipped, and mistakes such as an unknown target or a wrong tag are reported before the first step. The Docker CLI prints a deprecation note each time, which you can ignore.
+- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The options `--add-host`, `--ulimit`, `--shm-size`, `--memory`, those for processors, and `--network` with a network of yours hold for each `RUN` step. `--cache-from` takes names of images, but only layers on this computer are used again. Stages that the target does not need are skipped, and mistakes such as an unknown target or a wrong tag are reported before the first step. The Docker CLI prints a deprecation note each time, which you can ignore.
 - **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, `ONBUILD`, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
 
 ```sh
@@ -497,7 +497,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **`--platform` for `save`, `load`, `push` and `image inspect`.** The Docker CLI wants a newer version of the API for those. They work on all platforms of an image.
 - **These options of `docker run`:** `--gpus`, `--cgroup-parent`, `--userns` other than `host`, `--runtime` other than `runc`, `--storage-opt`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--oom-kill-disable`, `--link-local-ip`, `--isolation`, `--umask`, `--volume-driver` other than `local`, and `--link` on the default network. `--memory-swappiness` only works with cgroup v1, and `--blkio-weight-device` depends on the disk's scheduler.
 - **Mounts of an image** (`--mount type=image`), which came with a later version of Docker's API, and mount propagation other than `rprivate`.
-- **In Capillary's own builder:** options for limits, extra hosts, security or a cache from another image, `RUN --mount` with a secret or SSH key, `ONBUILD`, `ADD` from Git, and another `# syntax`. [BuildKit](#build-an-image) does all of these.
+- **In Capillary's own builder:** the options `--security-opt`, `--cgroup-parent` and `--squash`, a cache from another image or a registry, `RUN --mount` with a secret or SSH key, `ONBUILD`, `ADD` from Git, and another `# syntax`. [BuildKit](#build-an-image) does all of these.
 - **Limits for processors, and most others, with cgroup v1.** Only `--memory` and `--pids-limit` work there.
 - **User namespaces, running without root, and SELinux.** See [Security](#security).
 - **On macOS:** Macs with an Intel processor, and ports on IPv6 addresses.
@@ -526,7 +526,7 @@ In the calls that are there, these settings are refused by name:
 | `POST /containers/create` | The options above, `NetworkDisabled`, `KernelMemoryTCP`, lists of your own for `MaskedPaths` and `ReadonlyPaths`, `BindOptions` other than `CreateMountpoint`, `Mounts` of the types `npipe` and `cluster`, `GwPriority` and `DriverOpts` of a network |
 | `POST /containers/{id}/update` | Everything but the restart policy and the limits for memory, processors and processes |
 | `POST /commit` | A config in the body. `changes` works |
-| `POST /build` | `remote`, `extrahosts`, `cachefrom`, `memory`, `memswap`, `cpushares`, `cpusetcpus`, `cpuperiod`, `cpuquota`, `shmsize`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
+| `POST /build` | `remote`, `cachefrom` other than plain names, `networkmode=container:ID`, `squash`, `outputs`, and `version=2`, which is a BuildKit inside of the engine |
 | `POST /build/prune` | `keep-storage`, and filters other than `until` and labels |
 | `POST /volumes/create` | `Driver` other than `local`, `DriverOpts`, `ClusterVolumeSpec` |
 | `POST /networks/create` | See [Networking](#networking) |

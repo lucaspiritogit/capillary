@@ -72,7 +72,8 @@ pub fn address_on(id: str, net: str) -> (str, str) needs { C } {
 pub fn names_of(s: Spec, e: Endpoint) -> Vec<str> {
     let out: Vec<str> = []
     if !custom(e.net) { return out }
-    let all: Vec<str> = [s.name.clone(), sub(s.id, 0, 12), s.hostname.clone()]
+    // The steps of a build all have the same host name, which must not hide a container.
+    let all: Vec<str> = [s.name.clone(), sub(s.id, 0, 12), if s.image_id.is_empty() { s.name.clone() } else { s.hostname.clone() }]
     for a in e.aliases { all.push(a.clone()) }
     for v in all { if !out.contains(v) { out.push(v.clone()) } }
     out

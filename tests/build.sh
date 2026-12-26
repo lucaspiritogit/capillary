@@ -47,7 +47,7 @@ no "xz archives" 'ADD x.tar.xz /x'
 no "Git repositories" 'ADD https://github.com/moby/moby.git /x'
 no "an address without https" 'ADD http://example.com/ /x'
 no "ONBUILD" 'ONBUILD RUN true'
-no "--cache-from" 'RUN true' --cache-from x
+DOCKER_BUILDKIT=0 no "a cache in a registry" 'RUN true' --cache-from type=registry,ref=x
 sed -i '1i # syntax=example.com/other' "$d/Dockerfile"; check "refused: another syntax" "1" "$(DOCKER_BUILDKIT=0 own "$d" | grep -c 'DOCKER_BUILDKIT=1 in front')"
 file 'RUN --mount=type=what,target=/x true'; check "refused: unknown mount" "1" "$(own "$d" | grep -c "unsupported mount type 'what'")"
 file 'ADD --checksum=sha256:0000000000000000000000000000000000000000000000000000000000000000 https://raw.githubusercontent.com/moby/moby/v28.0.0/LICENSE /x'
@@ -78,6 +78,27 @@ check "early: an unknown target"         "1 0" "$(early 'RUN true' 'no build sta
 check "early: an unknown mount"          "1 0" "$(early 'RUN --mount=type=what,target=/x true' "unsupported mount type 'what'")"
 check "early: an option of BuildKit"     "1 0" "$(early 'COPY --what . /' 'does not support COPY --what')"
 check "early: a wrong tag"               "1 0" "$(file 'RUN true'; tar -C "$d" -c Dockerfile | curl -s --unix-socket /run/capillary.sock -H 'Content-Type: application/x-tar' --data-binary @- 'http://x/v1.44/build?t=Not%20one' >"$d/log"; echo "$(grep -c '^{"errorDetail"' "$d/log") $(grep -c Step "$d/log")")"
+# What the steps get
+steps() { own --no-cache "$@" "$d" | sed '1,/^Step 2/d' | grep -v '^Step\|^ --->\|^Success' | xargs; }
+file 'RUN grep there /etc/hosts | xargs; ulimit -Sn; ulimit -Hn; df -k /dev/shm | tail -1 | tr -s " " | cut -d" " -f2'
+check "hosts, limits and shared memory" "10.9.8.7 there 321 654 10240" "$(steps --add-host there:10.9.8.7 --ulimit nofile=321:654 --shm-size 10m)"
+file 'RUN echo $RANDOM$RANDOM'; count() { own "$@" "$d" | grep -c 'Using cache'; }
+own --add-host there:10.9.8.7 "$d" >/dev/null; check "only other hosts are a change" "1 0" "$(count --add-host there:10.9.8.7 --ulimit nofile=99) $(count --add-host there:10.9.8.6)"
+check "--cache-from with a name" "1 1" "$(own --cache-from what "$d" | grep -c -- '--cache-from what has no effect\|^Successfully built' | awk '{print ($1 == 2)}') $(count --cache-from what)"
+file 'RUN cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max'
+if [ "$(stat -fc %T /sys/fs/cgroup)" == cgroup2fs ]; then check "limits for the processor and memory" "50000 100000 67108864" "$(steps --cpu-quota 50000 --cpu-period 100000 -m 64m)"
+else check "refused: processor limits" "1" "$(own --cpu-quota 50000 "$d" | grep -c 'capillary only supports CPU limits on a system with cgroup v2')"; fi
+docker network create capbuild >/dev/null; docker run -d --rm --name capbuild-other --network capbuild $IMG sleep 300 >/dev/null
+file 'RUN getent hosts capbuild-other | tr -s " " | cut -d" " -f2'
+check "a network of the user" "capbuild-other 0" "$(steps --network capbuild) $(steps --network none | grep -c '^capbuild-other')"
+check "refused: a container's network" "1" "$(own --network container:capbuild-other "$d" | grep -c 'does not support builds in the network of another container')"
+mkdir "$d/nets"; printf "FROM $IMG\nRUN getent hosts capbuild-other && grep there /etc/hosts >/f\nCMD cat /f\n" >"$d/nets/Dockerfile"
+cat >"$d/nets/compose.yaml" <<P
+name: capbuildnets
+services: {app: {image: cap-build-nets, network_mode: none, build: {context: ., network: capbuild, extra_hosts: ["there:10.9.8.7"]}}}
+P
+check "Compose with network and extra_hosts" "10.9.8.7 there" "$(cd "$d/nets" && t "$CAP" compose build >"$d/log" 2>&1 || tail -5 "$d/log"; run cap-build-nets | xargs)"
+docker rm -f capbuild-other >/dev/null; docker network rm capbuild >/dev/null; docker rmi cap-build-nets >/dev/null 2>&1
 mkdir "$d/left"; echo x >"$d/left/secret.env"; echo secret.env >"$d/left/app.df.dockerignore"; printf "FROM $IMG\nCOPY . /all\n" >"$d/left/app.df"
 check "refused: app.df.dockerignore" "1" "$(DOCKER_BUILDKIT=0 own -f "$d/left/app.df" "$d/left" | grep -c 'capillary does not support app.df.dockerignore .*DOCKER_BUILDKIT=1')"
 file 'RUN echo loud >/f'

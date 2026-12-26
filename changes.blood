@@ -161,7 +161,7 @@ fn keep_changes(s: Spec) -> str needs { C, std.sys.Fs } fails { Fault } {
 /// A build that only changes the settings of an image.
 pub fn settings_only(img: Image) -> Build {
     Build {
-        conn: -1, id: "", dir: "", ctx: "", net: "none", fresh: false, pull: false, given: [], outer: [], args: [], stages: [],
+        conn: -1, id: "", dir: "", ctx: "", net: "none", fresh: false, pull: false, like: plain_step(), given: [], outer: [], args: [], stages: [],
         img: img.clone(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: true, quiet: true, logins: [],
     }
 }
