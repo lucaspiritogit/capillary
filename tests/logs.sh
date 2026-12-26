@@ -1,6 +1,7 @@
 #!/bin/bash
 # Checks logs: times, order, rotation, drivers, and the collector that writes them. Needs root, the Docker CLI and a running
-# capillary daemon. Takes about a minute. The parts run at the same time, and `killed`, which ends the collector, after them.
+# capillary daemon. Takes about a minute. The parts run at the same time, and after them
+# `killed`, which ends the collector, and `watchers`, which lets nobody watch files for a while.
 # REAL=1 also starts a private dockerd, if there is one, and expects the same from it. Name parts to run only those: tests/logs.sh same loss
 cd "$(dirname "$0")/.." || exit 1
 export DOCKER_HOST=unix:///run/capillary.sock
@@ -143,7 +144,7 @@ check "follow, from a time on" "e3 no end" "$(timeout 2 docker logs -f --since "
 check "a line without an end is shown at once" "no end" "$(t logs --tail 1 logse)"
 check "follow ends with the container" "1 2 3 no end" "$(t logs -f logse 2>/dev/null | xargs)"; t rm -f logse >/dev/null
 up --name logse $IMG sh -c 'echo first; sleep 100'; until_ 't logs logse' first >/dev/null
-(t attach --no-stdin logse >"$d/a"; echo "ended" >>"$d/a") & sleep .4; t restart -t 0 logse >/dev/null; wait
+(t attach --no-stdin logse >"$d/a"; echo "ended" >>"$d/a") & sleep $SLOW; t restart -t 0 logse >/dev/null; wait
 check "attach ends with the run" "ended" "$(cat "$d/a")"
 check "every run is in the log" "first first" "$(until_ 't logs logse | xargs' 'first first')"
 check "one run, by its start" "first"    "$(t logs --since "$(t inspect -f '{{.State.StartedAt}}' logse)" logse)"; t rm -f logse >/dev/null
@@ -182,11 +183,32 @@ many() { while [ $SECONDS -lt $end ]; do timeout -k 1 $((8*SLOW)) docker run --r
 check "containers are gone when they end" "fits" "$( (many & many; wait) 2>&1 | sort -u | xargs)"; taskset -acp "$cpus" $p >/dev/null
 }
 
+watchers() { # the engine works also when other programs have used up what the kernel gives for watching files
+# Nobody else must work meanwhile: the limit is for all of this user's programs, and the last check counts how often the daemon wakes up.
+n=/proc/sys/fs/inotify/max_user_instances; had=$(cat $n)
+check "the engine asks for enough" "yes" "$([ "$had" -ge 1024 ] && [ "$(cat ${n%instances}watches)" -ge 524288 ] && echo yes)"
+within() { local s; s=$(date +%s%N); "$@"; [ $((($(date +%s%N)-s)/1000000)) -lt $((2000*SLOW)) ] && echo soon; }
+trap 'echo "$had" >$n; exit 1' INT TERM; echo 1 >$n
+check "run without inotify"  "x soon"    "$(within run $IMG echo x | xargs)"
+up --name logsg $IMG sleep 1; check "wait without inotify" "0 soon" "$(within t wait logsg | xargs)"; t rm logsg >/dev/null
+up --name logsg $IMG sh -c 'echo a; sleep 1; echo b'; check "logs -f without inotify" "a b soon" "$(within t logs -f logsg | xargs)"; t rm logsg >/dev/null
+up --name logsg --init $IMG sleep 100
+check "stop without inotify" "logsg soon" "$(within t stop -t 10 logsg | xargs)"
+# The file with the events is full on the way, so that they go on in a new one.
+(t events --filter container=logsg --filter event=start --filter event=destroy --format '{{.Action}}' --until $(($(date +%s)+3+3*SLOW)) >"$d/e") & e=$!; sleep 1
+t start logsg >/dev/null; head -c 1100000 /dev/zero | tr '\0' ' ' >>$ROOT/events.log; echo >>$ROOT/events.log; t rm -f logsg >/dev/null; s=$SECONDS
+wait $e; check "events without inotify" "start destroy yes" "$(xargs <"$d/e") $([ $((SECONDS-s)) -le $((3+5*SLOW)) ] && echo yes)"
+echo "$had" >$n
+up --name logsg $IMG sleep 100; (t logs -f logsg; t wait logsg) & sleep $((1+SLOW))
+naps() { for p in $(pgrep -x capillary); do awk '/^voluntary/ {print $2}' "/proc/$p/status"; done; }
+was=$(naps); sleep 3; check "nobody wakes up with it" "$was" "$(naps)"; t rm -f logsg >/dev/null; wait
+}
+
 docker image inspect $IMG >/dev/null 2>&1 || timeout $((120*SLOW)) docker pull -q $IMG >/dev/null
 all=$(mktemp -d) || exit 1; trap 'rm -rf "${all:?}"' EXIT; trap 'kill $(jobs -p) 2>/dev/null; exit 1' INT TERM
-ALL="same rotate drivers streams live loss killed"; [ $# == 0 ] || ALL=$*
+ALL="same rotate drivers streams live loss killed watchers"; [ $# == 0 ] || ALL=$*
 part() { d=$all/$1.d; mkdir "$d"; pass=0; fail=0; "$1" >"$all/$1" 2>&1; echo "$pass $fail" >"$all/$1.sum"; }
-for i in $ALL; do [ $i == killed ] || part $i & done; wait
-[[ " $ALL " != *" killed "* ]] || (part killed)
+for i in $ALL; do [ $i == killed ] || [ $i == watchers ] || part $i & done; wait
+for i in killed watchers; do [[ " $ALL " != *" $i "* ]] || (part $i); done
 for i in $ALL; do cat "$all/$i"; read -r p f <"$all/$i.sum" || { echo "FAIL  $i did not finish"; p=0; f=1; }; pass=$((pass+p)); fail=$((fail+f)); done
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

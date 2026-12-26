@@ -447,7 +447,7 @@ fn write_blob(key: str, file: str, conn: i32, again: bool) -> Form needs { C, st
             "+${std.json.encode<Form>(Form { kind: if o.raw { PLAIN } else { GZIP }, digest, size: o.size, diff })}"
         } catch {
             Fault { msg, .. } => "-${msg}",
-            std.os.Errno { code } => "-write ${if file.is_empty() { "the archive" } else { file }}: errno ${code}",
+            std.os.Errno { code } => "-write ${if file.is_empty() { "the archive" } else { file }}: ${reason(code)}",
         }
         let _ = (try write_all(p.w, text)).ok()
         C.exit_now(0)

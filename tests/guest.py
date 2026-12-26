@@ -104,6 +104,7 @@ def work():
     check("stopped", vm.says("idle") and state() == "always exited", state())
     vm.off(); vm = Vm(); docker("version"); check("stays so if the guest was only off", vm.says("idle") and state() == "always exited", state())
     vm.off(); vm = Vm(2); docker("version"); check("starts with a new start of the Mac's program", until(lambda: state() == "always running", 10), state())
+    check("the engine finds its firewall rules", "could not repair" not in open(f"{folder}/console", errors="replace").read())
     vm.off()
 
 def disk():

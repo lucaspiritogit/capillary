@@ -14,7 +14,7 @@ check() { # name, wanted, got
 until_() { local v; for _ in $(seq $((50*SLOW))); do v=$(eval "$1"); [ "$v" == "$2" ] && break; sleep .1; done; echo "$v"; }
 d=$(mktemp -d); O=capnet # the namespace that is the other computer
 back() { [ -e "$d/resolv.conf" ] || [ -L "$d/resolv.conf" ] || return; cp -P "$d/resolv.conf" /etc/resolv.capt && mv -T /etc/resolv.capt /etc/resolv.conf && rm "$d/resolv.conf"; }
-tidy() { back; kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
+now=; tidy() { back; [ "$now" ] && pick "${now%/*}" -nft; kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
 trap tidy EXIT
 six=; [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" == 0 ] && six=1
 
@@ -70,7 +70,8 @@ H4=198.18.7.1; H6=2001:db8:7::1
 if [ $six ]; then v6=--ipv6; else v6=; echo "skipped: IPv6, which this computer has turned off"; fi
 docker network create $v6 capt-a >/dev/null; docker network create $v6 capt-b >/dev/null
 docker network create --internal $v6 capt-in >/dev/null; docker network create capt-4 >/dev/null
-was=$(pgrep -xc capillary)
+still() { local a=; until [ "$a" == "$($1)" ]; do a=$($1); sleep $SLOW; done; echo "$a"; } # waits until it no longer changes
+engines() { pgrep -xc capillary; }; was=$(still engines)
 who capt-1 "80 81 90 91 92" --network capt-a -p 18100:80 -p 18100:80/udp -p 127.0.0.1:18101:81 -p 127.0.0.1:18101:81/udp -p 18110-18112:90-92 -p 18110-18112:90-92/udp -p $H4:18103:80 >/dev/null &
 who capt-2 80 --network capt-b -p 18120-18121:80 >/dev/null &
 who capt-3 80 --network capt-b -p 18120-18121:80 >/dev/null &
@@ -200,6 +201,71 @@ check "a port is free at once"   "free free" "$(python3 -I -c '
 import socket
 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM): s = socket.socket(socket.AF_INET, kind); s.bind(("0.0.0.0", 18100)); print("free")' | xargs)"
 check "its rules are gone"       "0" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c -- '--dport 181[01]')"
+
+# ---- Killed while it starts, at any moment: before it has its port, which somebody else holds for a while, or after
+# Those that would end by themselves meanwhile
+t rm -f capt-7 capt-8 capt-9 >/dev/null 2>&1
+t create --name capt-k --network capt-a -p 18190:80 -p 18191-18196:81-86/udp "$IMG" sleep 99 >/dev/null
+rounds=$((SLOW > 1 ? 40 : 100)); fds() { ls "/proc/$pid/fd" | wc -l; }
+had=$(still fds)
+cat >"$d/kill.py" <<'P'
+import http.client, os, random, socket, sys, threading, time
+def call(what):
+    c = http.client.HTTPConnection("d"); c.sock = socket.socket(socket.AF_UNIX); c.sock.connect("/run/capillary.sock")
+    c.request("POST", "/containers/capt-k/" + what); r = c.getresponse(); r.read(); return r.status
+done = 0
+for i in range(int(sys.argv[1])):
+    s = socket.socket(); s.setsockopt(1, 2, 1); end = time.time() + 20
+    while True: # the last run may need a moment to let go
+        try: s.bind(("0.0.0.0", 18190)); break
+        except OSError:
+            if time.time() > end: raise
+            time.sleep(.01)
+    s.listen()
+    threading.Timer(random.random() / 5, s.close).start()
+    t = threading.Thread(target=call, args=("start",)); t.start()
+    if i % 2: time.sleep(random.random() * float(sys.argv[3]))
+    while call("kill") != 204 and t.is_alive(): pass
+    t.join(); call("kill"); done += call("wait") == 200 and not any(os.path.exists(sys.argv[2] + f) for f in ("ip", "ready", "pid"))
+print(done)
+P
+file=/var/lib/capillary/containers/$(docker inspect -f '{{.Id}}' capt-k)/ports.json
+check "killed while it starts"   "$rounds" "$(python3 -I "$d/kill.py" $rounds "${file%ports.json}" $((SLOW > 1 ? 2 : 1)))"
+check "leaves nothing"           "gone free 0 $had" "$(until_ "[ -e $file ] || echo gone" gone) $(python3 -I -c 'import socket; s = socket.socket(); s.setsockopt(1, 2, 1); s.bind(("0.0.0.0", 18190)); s.listen(); print("free")') $(iptables-save | grep -c 'dport 1819') $(until_ fds "$had")"
+s=$(date +%s%N); t start capt-k >/dev/null
+check "and the next start is quick" "true yes" "$(docker inspect -f '{{.State.Running}}' capt-k) $([ $((($(date +%s%N)-s)/1000000)) -lt $((2000*SLOW)) ] && echo yes)"
+t rm -f capt-k >/dev/null
+
+# ---- Thousands of ports
+until_ fds "$had" >/dev/null; s=$(date +%s%N)
+t run -d --name capt-many --network capt-a -p 20000-21999:20000-21999 -p 20000-21999:30000-31999/udp -v "$d:/t:ro" "$IMG" python3 -I /t/who.py 20000 21999 30000 31999 >/dev/null
+check "2000 TCP and 2000 UDP ports start in a few seconds" "yes" "$([ $((($(date +%s%N)-s)/1000000)) -lt $((5000*SLOW)) ] && echo yes)"
+listens capt-many 31999
+check "the first and the last answer" "198.18.7.2 20000 198.18.7.2 21999 198.18.7.2 30000 198.18.7.2 31999" "$(away tcp/$H4/20000 tcp/$H4/21999 udp/$H4/20000 udp/$H4/21999)"
+[ $six ] && check "also over ::1"  "21999 31999" "$(here tcp/::1/21999 udp/::1/21999 | awk '{print $2, $4}')"
+check "networks come and go meanwhile" "0 0" "$(t network create capt-q >/dev/null; echo $?) $(t network rm capt-q >/dev/null; echo $?)"
+check "one rule for each range"  "2" "$(iptables-save | grep -c -- '--dport 2[01][0-9][0-9][0-9]')"
+t rm -f capt-many >/dev/null
+check "nothing is left of them"  "0 $had free" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c -- '--dport 2[01][0-9][0-9][0-9]') $(until_ fds "$had") $(python3 -I -c 'import socket; s = socket.create_server(("0.0.0.0", 21999)); print("free")')"
+
+# ---- Another program clears the firewall
+who capt-f1 "80 81" --network capt-a -p 18200:80 -p 127.0.0.1:18201:81 >/dev/null; who capt-f2 80 --network capt-b >/dev/null; listens capt-f1 81; listens capt-f2 80
+answers() { echo "$(away tcp/$H4/18200) $(here tcp/127.0.0.1/18201 | cut -d' ' -f2) $(away tcp/$H4/18201) $(in_ capt-f1 tcp/$(addr capt-f2 capt-b)/80) $(iptables -S FORWARD | head -1)"; }
+own() { rules | sort; }
+own >"$d/full"; good="198.18.7.2 80 81 - - $(iptables -S FORWARD | head -1)"
+check "before the firewall is cleared" "$good" "$(answers)"
+for how in "iptables -F" "iptables -t nat -F" "ip6tables -F" "iptables -t raw -D PREROUTING -j CAPILLARY" "nft flush ruleset"; do
+  [ $six ] || [ "${how%% *}" != ip6tables ] || continue
+  command -v ${how%% *} >/dev/null || { echo "skipped: $how, which is not installed here"; continue; }
+  $how; s=$(date +%s%N); left=$(until_ 'own | diff "$d/full" -' ""); ms=$((($(date +%s%N)-s)/1000000))
+  check "$how"                   "$good yes" "$(answers) $([ $ms -lt $((2000*SLOW)) ] && echo yes)$left"
+  who capt-f3 80 --network capt-a -p 18202:80 >/dev/null; listens capt-f3 80
+  check "a new port after that"  "198.18.7.2 80" "$(away tcp/$H4/18202)"; t rm -f capt-f3 >/dev/null; until_ 'own | diff "$d/full" -' "" >/dev/null
+done
+sleep $((2*SLOW)); turns() { sed -n 's/^voluntary_ctxt_switches:\t//p' "/proc/$pid/status"; }
+s=$(turns); sleep 5; check "an idle engine sleeps" "$s" "$(turns)"
+t rm -f capt-f1 capt-f2 >/dev/null
+
 if [ $six ]; then
   left=$((relayed + 12*SLOW - $(date +%s))); [ $left -gt 0 ] && sleep $left
   check "a relay ends when nobody uses it" "gone 80" "$([ -d "/proc/$relay" ] || echo gone) $(here tcp/::1/18160 | cut -d' ' -f2)"
@@ -248,11 +314,51 @@ check "only one host network"    "1 1" "$(o=$(docker network create -d host capt
 docker network create --label capt=1 capt-p1 >/dev/null; docker network create capt-p2 >/dev/null
 check "network prune"            "capt-p1 capt-p2" "$(for o in label=capt "until=1h" "label!=capt=1"; do docker network prune -f --filter "$o" | grep -o 'capt-p[12]\|capt-in'; done | sort | xargs)"
 
+# ---- The process that answers for names dies
+docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1
+namer() { cat /run/capillary.dns 2>/dev/null; }
+# A name server for the outside, which knows every name.
+cat >"$d/dns.py" <<'P'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.9", 53))
+while True:
+    q, a = s.recvfrom(999); end = q.index(0, 12) + 5; four = q[end - 3] == 1
+    s.sendto(q[:2] + b"\x81\x80\0\1\0" + bytes([four]) + bytes(4) + q[12:end] + (b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4\xc0\0\2\7" if four else b""), a)
+P
+python3 -I "$d/dns.py" & fake=$!
+# Asks all the time, and says at the end what the answers were and how long there was none at most, in milliseconds.
+cat >"$d/names.py" <<'P'
+import os, socket, time
+last = time.time(); worst = 0; seen = set()
+while not os.path.exists("/t/stop"):
+    try: seen.add(" ".join(socket.gethostbyname(n) for n in ("capt-n2", "outside.example")))
+    except OSError: time.sleep(.02); continue
+    now = time.time(); worst = max(worst, now - last); last = now; time.sleep(.02)
+print(*seen, int(max(worst, time.time() - last) * 1000))
+P
+for i in 1 2; do t run -d --init --name capt-n$i --network capt-4 --dns 127.0.0.9 --dns-option timeout:1 -v "$d:/t:ro" "$IMG" sleep 999 >/dev/null; done
+timeout $((60*SLOW)) docker exec capt-n1 python3 -I /t/names.py >"$d/names" & asks=$!
+sleep $((1+SLOW)); died=0; for i in 1 2 3 4 5; do p=$(namer); kill -9 "$p" && died=$((died+1)); until_ '[ "$(namer)" ] && [ "$(namer)" != "$p" ] && echo new' new >/dev/null; sleep $((1+SLOW)); done
+touch "$d/stop"; wait $asks; read -r one two ms <"$d/names"
+check "names are back within a second" "$(addr capt-n2 capt-4) 192.0.2.7 5 yes" "$one $two $died $([ "$ms" -lt $((1000*SLOW)) ] && echo yes || cat "$d/names")"
+p=$(namer); docker rm -f capt-n1 capt-n2 >/dev/null
+check "the last container takes it along" "gone 0" "$(until_ "[ -d /proc/${p:-self} ] || echo gone" gone) $(until_ 'namer | wc -w' 0)"
+kill $fake
+
 # ---- After the engine
 stop KILL; check "a crash leaves rules" "yes" "$([ "$( (iptables-save) | grep -c CAPILLARY)" -gt 0 ] && echo yes)"
 start; check "the next start removes them" "" "$(rules | diff "$d/before" - )"
 t run -d --name capt-11 -p 18150:80 "$IMG" sleep 99 >/dev/null; docker network create $v6 capt-z >/dev/null; stop TERM
 check "a stop leaves nothing"    "" "$(rules | diff "$d/before" -)"
+# The kernel does not report what the older tool changes, so the next start looks.
+pick() { for x in iptables ip6tables; do update-alternatives --set $x "$1/$x$2"; done >/dev/null 2>&1; }
+now=$(readlink /etc/alternatives/iptables 2>/dev/null)
+if [ "${now##*/}" == iptables-nft ] && iptables-legacy -t nat -S >/dev/null 2>&1 && pick "${now%/*}" -legacy; then
+  start; t run -d --name capt-l1 --network capt-a -p 18210:80 "$IMG" sleep 99 >/dev/null; rules | sort >"$d/full"
+  iptables -F; iptables -t nat -F; t run -d --name capt-l2 --network capt-a "$IMG" sleep 99 >/dev/null
+  check "iptables-legacy: the next start repairs it" "0 " "$(grep -c CAPILLARY "$d/full" | grep -cx 0) $(rules | sort | diff "$d/full" -)"
+  stop TERM; pick "${now%/*}" -nft; now=
+else now=; echo "skipped: iptables-legacy, which does not work here"; fi
 start; check "containers ended with it" "exited" "$(docker inspect -f '{{.State.Status}}' capt-11)"
 docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-4 capt-c capt-z >/dev/null 2>&1; docker rmi capt-image >/dev/null 2>&1
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

@@ -158,8 +158,9 @@ fn pick_up(from: i32) -> Option<(str, Vec<i32>)> needs { C } {
 struct Held { what: str, fds: Vec<i32>, told: bool = false, ended: bool = false, end_told: bool = false }
 
 /// What the daemon knows about logs: where containers announce themselves, its line to the collector, and the memory in which
-/// that keeps what it is about to write. `doors` are the published ports.
-pub struct Desk { door: i32, line: i32 = -1, spare: i32 = -1, pid: i32 = 0, rest: i64 = 0, held: Vec<Held> = [], doors: Vec<Door> = [] }
+/// that keeps what it is about to write. `doors` are the published ports, and `crowd` the one descriptor that stands for all of them.
+/// `late` are the ends for which the disk had no room, and `guard` watches the firewall.
+pub struct Desk { door: i32, line: i32 = -1, spare: i32 = -1, pid: i32 = 0, rest: i64 = 0, held: Vec<Held> = [], doors: Vec<Door> = [], crowd: i32 = -1, late: Vec<Late> = [], guard: Guard = Guard {} }
 
 pub fn open_desk() -> Desk needs { C } fails { Fault } {
     let _ = (try C.unlink(z(TELL))).ok()
@@ -167,7 +168,7 @@ pub fn open_desk() -> Desk needs { C } fails { Fault } {
     let _ = must(try C.bind_unix(door, desk_address(), 110), "open ${TELL}")?
     // An unnamed file in memory. Without it, only a collector that breaks off while it writes loses something.
     let spare = C.memfd(if arch() == "arm64" { 279 } else { 319 }, z("capillary-logs"), 1) ?? -1
-    Desk { door, spare: spare.to_i32() }
+    Desk { door, spare: spare.to_i32(), guard: new_guard(), crowd: must(try C.epoll_create(O_CLOEXEC), "epoll")? }
 }
 
 fn desk_address() -> UnixAddr {
@@ -345,7 +346,7 @@ fn collect(to: i32, held: Vec<Held>, spare: i32) needs { C, std.sys.Fs } {
             }
             let open = all[i].over
             for fd in all[i].from { open = open || fd >= 0 }
-            if !open { finish_source(mut all[i], mut work) }
+            if !open { finish_source(mut all[i], false, mut work) }
         }
         // Only now, because the places in `set` belong to the old list.
         while line >= 0 {
@@ -362,7 +363,7 @@ fn collect(to: i32, held: Vec<Held>, spare: i32) needs { C, std.sys.Fs } {
                         let got = C.read(from[n], mut buf) ?? 0
                         if got > 0 { append(mut all[i], (n + 1).to_u8(), now_ns(), buf[0..got.to_u64()], mut work) }
                     }
-                    finish_source(mut all[i], mut work)
+                    finish_source(mut all[i], true, mut work)
                     let _ = write_entry(C.open(z("${all[i].dir}/log.${last_of(all[i].dir)}"), O_WRONLY | O_APPEND | O_CLOEXEC, 0) ?? -1, 0, START, false, now_ns(), "")
                 }
             }
@@ -520,10 +521,14 @@ fn write_spare(mut s: Source, mut work: std.bytes.Bytes) needs { C } {
     append(mut s, stream, time.to_i64(), d[head..d.len()], mut work)
 }
 
-/// Writes down that all output of a run is in its log.
-fn finish_source(mut s: Source, mut work: std.bytes.Bytes) needs { C, std.sys.Fs } {
+/// Writes down that all output of a run is in its log. Those who are attached wait for that, so on a full disk, this makes room, or
+/// tries again after a while. `now` is for not waiting.
+fn finish_source(mut s: Source, now: bool, mut work: std.bytes.Bytes) needs { C, std.sys.Fs } {
     put_entry(mut work, 0, END, false, now_ns(), "")
-    let _ = (try write_all(s.log, work.view_of())).ok()
+    let was = s.len
+    write_log(mut s, work.view_of())
+    if s.len == was && s.log >= 0 && drop_ballast() { write_log(mut s, work.view_of()) }
+    if s.len == was && !now && s.log >= 0 && exists(s.dir) { s.next = now_ms() + 500; return }
     let _ = trim_log(mut s)
     for fd in [s.log, s.input] { if fd >= 0 { let _ = C.close(fd) } }
     for fd in s.from { if fd >= 0 { let _ = C.close(fd) } }
@@ -971,9 +976,7 @@ pub fn follow(conn: i32, s: Spec, move view: View, keep: bool, mut carry: std.by
     let raw = v.mode == RAW
     let input: i32 = if s.open_stdin && raw { C.open(z("${dir}/stdin"), O_RDWR | O_CLOEXEC, 0) ?? -1 } else { -1 }
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
-    let _ = (try C.inotify_add(ino, z(dir), 1410)).ok()
-    if log_dir(s) != dir { let _ = (try C.inotify_add(ino, z(log_dir(s)), 1410)).ok() }
-    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
+    let watched = watch_path(ino, dir, 1410) && watch_path(ino, log_dir(s), 1410) && watch_path(ino, "${ROOT}/exits", 128)
     let buf: [u8; 65536] = [0; 65536]
     let client = conn
     // The client may finish sending before the program is there to read, so hold the pipe until it is.
@@ -994,7 +997,7 @@ pub fn follow(conn: i32, s: Spec, move view: View, keep: bool, mut carry: std.by
         if closing && input >= 0 && exists("${dir}/ready") { let _ = C.close(input); input = -1 }
         let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
         let wait: i64 = if !keep { 100 } else if v.wish.until >= 0 { std.num.clamp<i64>((v.wish.until - now_ns()) / 1000000 + 1, 0, 2147483647) } else { -1 }
-        let _ = (try C.poll(mut set, 2, wait.to_i32())).ok()
+        let _ = (try C.poll(mut set, 2, sleep_for(watched, wait))).ok()
         if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
         if set.b.revents != 0 {
             let n = C.read(client, mut buf) ?? 0

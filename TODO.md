@@ -3,16 +3,16 @@
 What Capillary still needs for daily use, for less processor time and memory, and to do what Docker and OrbStack do. From a review of the code on 26 December 2026, most valuable first. A ticked item is done and has a check in `tests/`.
 
 - [ ] **1. Dashboard Stop and Restart must respect the container's own grace period**
-- [ ] **2. No hang when the inotify limit is used up**
-- [ ] **3. Do not leak host ports when a container is killed while it starts**
-- [ ] **4. Restart the container DNS server when it dies**
-- [ ] **5. Stop, kill, rm -f and exit codes must work on a full disk**
-- [ ] **6. Protect the engine and its log collector from the OOM killer**
+- [x] **2. No hang when the inotify limit is used up**
+- [x] **3. Do not leak host ports when a container is killed while it starts**
+- [x] **4. Restart the container DNS server when it dies**
+- [x] **5. Stop, kill, rm -f and exit codes must work on a full disk**
+- [x] **6. Protect the engine and its log collector from the OOM killer**
 - [x] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
 - [x] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
 - [ ] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
-- [ ] **10. Repair the network after another program flushes the firewall**
-- [ ] **11. Large port ranges: network setup without the argument limit, and one rule per range**
+- [x] **10. Repair the network after another program flushes the firewall**
+- [x] **11. Large port ranges: network setup without the argument limit, and one rule per range**
 - [x] **12. Configuration file with registry mirrors and defaults for logs and DNS**
 - [x] **13. Opt-in group for using the engine without sudo**
 - [x] **14. systemd service, readiness message, --version and --help, and no token in the log**

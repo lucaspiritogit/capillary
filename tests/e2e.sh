@@ -509,6 +509,8 @@ check "filter by exact name" "e2e-two"   "$(names -f 'name=^/e2e-two$')"
 check "filter by label"      "e2e-two"   "$(names -f label=a=2)"
 check "filter by status"     "e2e-two"   "$(names -f status=exited)"
 check "filter by image"      "e2e-one e2e-two" "$(names -f ancestor=$IMG)"
+file 'RUN sleep 9'; DOCKER_BUILDKIT=0 b --no-cache "$d" >/dev/null & for _ in $(seq 100); do [ "$(names -f name=build-)" ] && break; nap .05; done
+check "also during a build"  "build e2e-one e2e-two" "$([ "$(names -f name=build-)" ] && echo build) $(names -f ancestor=$IMG)"; wait $!
 check "filter by missing network" "0"    "$(docker ps -q -f network=nosuchnet | wc -l; [ ${PIPESTATUS[0]} == 0 ] || echo failed)"
 docker ps -f nosuch=e2e-one >/dev/null 2>&1; check "unknown filter refused" 1 $?
 check "ps -n and -l"         "2 e2e-two" "$(docker ps -q -n 2 | wc -l) $(docker ps -l --format '{{.Names}}')"

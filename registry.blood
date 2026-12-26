@@ -251,9 +251,9 @@ fn fetch_layers(layers: Vec<Layer>, inside: Vec<str>, sources: Vec<Remote>, from
         // Each one can need memory, so a hostile image must not start hundreds.
         if jobs.len() - next >= 8 { land(jobs[next], conn, mut bad); next = next + 1 }
         let tmp = "${ROOT}/tmp/${key}.${C.getpid()}"
-        mkdirs(tmp)
+        if (try need_dir(tmp)) is .Err(e) { bad = e.msg; break }
         let pid = must(try C.fork(), "fork")?
-        if pid == 0 { C.exit_now(try { unpack(sources, l, tmp)?; 0 } catch { Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); 1 } }) }
+        if pid == 0 { C.exit_now(try { unpack(sources, l, tmp)?; 0 } catch { Fault { msg, .. } => { let _ = (try spit("${tmp}.err", msg)).ok(); failed(msg) } }) }
         jobs.push(Job { pid, key, tmp, kept: Kept { from: from.clone(), sure: true, forms: [Form { kind: l.mediaType.clone(), digest: l.digest.clone(), size: l.size, diff: inside[i].clone() }] } })
     }
     while next < jobs.len() { land(jobs[next], conn, mut bad); next = next + 1 }
@@ -273,16 +273,20 @@ pub fn put_layer(tmp: str, key: str, k: Kept) -> bool needs { C, std.sys.Fs } {
     exists(to)
 }
 
+/// The exit code for this reason. On a full disk, there is no room for the reason itself.
+pub fn failed(why: str) -> i32 { if why.contains(NO_SPACE) { 28 } else { 1 } }
+
 /// Waits for a layer and gives it its final place.
 fn land(j: Job, conn: i32, mut bad: str) needs { C, std.sys.Fs } {
     let note = "${j.tmp}.err"
-    if finish(j.pid) == 0 {
+    let code = finish(j.pid)
+    if code == 0 {
         if !put_layer(j.tmp, j.key, j.kept) { bad = "could not store a layer" }
         for l in (slurp(note) ?? "").lines() { let _ = (try chunk(conn, "{\"status\":${q("${sub(j.key, 0, 12)}: ${l}")}}\r\n")).ok() }
         progress(conn, "Pull complete", sub(j.key, 0, 12))
     } else {
         let why = slurp(note) ?? ""
-        bad = if why.is_empty() { "unpacking a layer failed" } else { why }
+        bad = if code == 28 { "unpacking layer ${sub(j.key, 0, 12)}: ${NO_SPACE}" } else if why.is_empty() { "unpacking a layer failed" } else { why }
     }
     for f in [note, "${j.tmp}.zst"] { let _ = (try C.unlink(z(f))).ok() }
     for d in [j.tmp.clone(), "${j.tmp}.old"] { let _ = (try std.sys.Fs.remove_tree(d)).ok() }
@@ -312,7 +316,7 @@ fn unpack(from: Vec<Remote>, l: Layer, dir: str) needs { C, std.sys.Fs } fails {
     if finish(pid) == 1 { C.exit_now(1) }
     match end {
         .Ok(said) => { let _ = (try write_all(note, said)).ok(); C.exit_now(0) },
-        .Err(e) => { let _ = (try write_all(note, e.msg)).ok(); C.exit_now(1) },
+        .Err(e) => { let _ = (try write_all(note, e.msg)).ok(); C.exit_now(failed(e.msg)) },
     }
 }
 
@@ -591,7 +595,7 @@ fn entry(h: tar.Header, layer: bool, into: str, keep_kind: bool) -> i32 needs { 
     }
     let fd: i32 = -1
     if h.kind is .Directory {
-        if (try C.mkdir(z(path), 493)) is .Err(e) { if keep_kind && !is_folder(path) { fail fault(400, "cannot replace ${path} with a folder: errno ${e.code}") } }
+        if (try C.mkdir(z(path), 493)) is .Err(e) { if is_full(e.code) || (keep_kind && !is_folder(path)) { fail fault(400, "cannot replace ${path} with a folder: ${reason(e.code)}") } }
     } else {
         if keep_kind && is_folder(path) { fail fault(400, "cannot replace the folder ${path} with a file") }
         let _ = (try C.unlink(z(path))).ok()

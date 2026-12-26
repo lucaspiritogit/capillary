@@ -95,7 +95,7 @@ fn add_mount(mut b: Build, mut m: Mounts, text: str, n: u64) needs { C, std.sys.
             b.apart = true
         }
         let work = "${b.dir}/view${n}.${m.binds.len()}"
-        for d in ["merged", "upper", "work"] { mkdirs("${work}/${d}") }
+        for d in ["merged", "upper", "work"] { need_dir("${work}/${d}")? }
         place = "${work}/merged"
         let _ = must(try C.chdir(z("${ROOT}/layers")), "chdir layers")?
         mnt("overlay", place, "overlay", 4, "lowerdir=${lower},upperdir=${work}/upper,workdir=${work}/work")?
@@ -124,7 +124,7 @@ fn cache_folder(mut m: Mounts, id: str, share: str, mode: u32, uid: u32, gid: u3
     for h in m.held { if h.0 == key { return h.1.clone() } }
     for i in 0..1000u64 {
         let dir = "${ROOT}/caches/${key}${if i == 0 { "" } else { "-${i}" }}"
-        mkdirs(dir)
+        need_dir(dir)?
         let lock = must(try C.open(z("${dir}/used"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "open a cache")?
         if (try C.flock(lock, if share == "locked" { 2 } else if share == "shared" { 1 } else { 6 })) is .Err(_) { let _ = C.close(lock); continue }
         // `prune` may have removed it in the meantime.

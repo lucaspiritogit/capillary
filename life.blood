@@ -154,8 +154,7 @@ pub fn run_due(files: Rlimit) -> i64 needs { C, std.sys.Fs } {
 /// the client leaves. A negative time waits forever. `ino` is an inotify descriptor, which the caller closes
 /// after it has answered, because that takes the kernel some milliseconds.
 pub fn wait_for(ino: i32, id: str, what: str, old: str, ms: i64, client: i32) -> Option<i64> needs { C, std.sys.Fs } {
-    let _ = (try C.inotify_add(ino, z("${ROOT}/exits"), 128)).ok()
-    let _ = (try C.inotify_add(ino, z("${ROOT}/containers"), 512)).ok()
+    let watched = watch_path(ino, "${ROOT}/exits", 128) && watch_path(ino, "${ROOT}/containers", 512)
     let buf: [u8; 4096] = [0; 4096]
     let end = now_ms() + ms
     let code: i64 = 0
@@ -168,7 +167,7 @@ pub fn wait_for(ino: i32, id: str, what: str, old: str, ms: i64, client: i32) ->
         let left: i64 = if ms < 0 { -1 } else { std.num.min<i64>(end - now_ms(), 2147483647) }
         if ms >= 0 && left <= 0 { return .None }
         let set = PollSet { a: pollfd(ino), b: pollfd(client), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, left.to_i32())).ok()
+        let _ = (try C.poll(mut set, 2, sleep_for(watched, left))).ok()
         if set.a.revents != 0 { let _ = (try C.read(ino, mut buf)).ok() }
         if set.b.revents != 0 && (C.read(client, mut buf) ?? 0) <= 0 { return .None }
     }
@@ -177,11 +176,14 @@ pub fn wait_for(ino: i32, id: str, what: str, old: str, ms: i64, client: i32) ->
 /// Has everyone who waits for a container look again, by writing its exit file once more.
 fn wake(id: str) needs { C, std.sys.Fs } { if slurp(exit_path(id)) is .Some(t) { let _ = (try spit(exit_path(id), t)).ok() } }
 
+/// On a full disk, an empty file may still find a place where one with contents does not. Without one, the container ends all the same.
+pub fn hold_policy(id: str) needs { C, std.sys.Fs } { let _ = (try spit("${cdir(id)}/manual", "")).ok() }
+
 /// Keeps the restart policy from starting a container. If it has already begun to, this waits for that start.
 /// Returns true if the container was waiting for its restart.
 fn hold_down(s: Spec) -> bool needs { C, std.sys.Fs } fails { Fault } {
     let was = restarting(s.id)
-    spit("${cdir(s.id)}/manual", "1")?
+    hold_policy(s.id)
     if pid_of(s.id) > 0 { return was }
     let _ = C.close(lock_container(s)?)
     // Whoever waits for the end looks again when this file is written.

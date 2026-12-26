@@ -18,7 +18,7 @@ pid=$(pgrep -xo capillary); mapfile -d '' -t args <"/proc/$pid/cmdline"; cp "/pr
 stop() { kill -"$1" "$pid"; while [ -d "/proc/$pid" ]; do sleep .02; done; } # signal
 begin() { (umask 077; exec setsid "$d/capillary" "${args[@]:1}" >>"$d/engine.log" 2>&1 </dev/null) & pid=$!; disown
   for _ in $(seq $((100*SLOW))); do t version >/dev/null 2>&1 && break; sleep .05; done; }
-again() { stop "$1"; begin; }
+again() { stop "$1"; "${@:2}"; begin; } # signal, and what to do before the next start
 docker image inspect "$IMG" >/dev/null 2>&1 || t pull -q "$IMG" >/dev/null
 t rm -f e2e e2e-net >/dev/null 2>&1
 
@@ -132,4 +132,47 @@ if [ -d /run/systemd/system ]; then
   rm "$unit"; systemctl daemon-reload; begin; t rm -f e2e e2e-net >/dev/null
 else echo "skipped: the service, because systemd does not run here"; fi
 kill $web; ip address del $ip/32 dev lo; args=("${args[@]:0:${#args[@]}-2}"); again TERM
+
+# A full disk: a small one of its own for a while, in memory and with ext4. What the engine writes then needs the room that it keeps.
+R=/var/lib/capillary; docker save "$IMG" >"$d/image.tar"
+off() { mountpoint -q $R && again TERM umount $R; }
+trap 'kill $eats 2>/dev/null; off; rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null' EXIT
+fill() { cat /dev/zero >>$R/fill; dd if=/dev/zero bs=1 count=5000 >>$R/fill; } 2>/dev/null
+fds() { ls "/proc/$pid/fd" | wc -l; }
+ends='trap "exit 3" TERM; while :; do sleep .1; done'
+full() { # kind of file system
+check "$1: there is room to spare" "4194304" "$(stat -c %s $R/ballast)"
+docker load -q <"$d/image.tar" >/dev/null; had=$(fds)
+for i in a b c d f g; do t run -d --name e2e-$i --network none --restart always "$IMG" sh -c "$ends" >/dev/null; done
+docker run --rm --network none --name e2e-e "$IMG" sh -c "$ends" & e=$!; until_ 'docker inspect -f "{{.State.Running}}" e2e-e 2>/dev/null' true >/dev/null
+docker wait e2e-a >"$d/wait" & sleep 1; fill
+check "$1: it is full" "1" "$(echo x 2>&1 >$R/more | grep -c 'No space')"
+check "$1: stop"             "e2e-a 3 3" "$(t stop -t 9 e2e-a) $(until_ "cat $d/wait" 3) $(docker inspect -f '{{.State.ExitCode}}' e2e-a)"
+check "$1: kill"             "e2e-b exited 137" "$(t kill e2e-b) $(until_ 'docker inspect -f "{{.State.Status}} {{.State.ExitCode}}" e2e-b' 'exited 137')"
+t kill -s TERM e2e-e >/dev/null; wait $e; check "$1: the end of run" "3" "$?"
+check "$1: rm -f"            "e2e-c gone" "$(t rm -f e2e-c) $([ -z "$(docker ps -aqf name=e2e-c)" ] && echo gone)"
+# Without that room, the end of a container is written down as soon as there is some. Somebody takes every byte that gets free, also
+# those of the files that the engine deletes when a container ends.
+: >$R/ballast; fill; python3 -I -c 'import os, sys
+f = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+while True:
+    for n in (4096, 1):
+        try: os.write(f, bytes(n))
+        except OSError: pass' $R/fill & eats=$!; sleep 1; s=$SECONDS
+check "$1: stop and rm -f without that room" "e2e-f e2e-g yes" "$(timeout $((60*SLOW)) docker stop -t 60 e2e-f) $(t rm -f e2e-g) $([ $((SECONDS-s)) -lt $((10*SLOW)) ] && echo yes)"
+docker wait e2e-d >"$d/wait" & t kill -s TERM e2e-d >/dev/null; sleep $((1+SLOW)); check "$1: nobody makes up an end" "" "$(cat "$d/wait")"
+kill $eats; rm $R/fill
+check "$1: an end that had to wait" "3"  "$(until_ "cat $d/wait" 3)"
+t version >/dev/null; check "$1: the room is there again" "4194304" "$(until_ "stat -c %s $R/ballast" 4194304)"
+fill; head -c 9000000 /dev/zero >"$d/much"; printf 'FROM %s\nCOPY much /\n' "$IMG" >"$d/Dockerfile"
+check "$1: pull says why"    "1"         "$(timeout $((60*SLOW)) docker pull mirror.gcr.io/library/busybox:latest 2>&1 | grep -c 'no space left on device.*system prune')"
+check "$1: build says why"   "1"         "$(t build "$d" >"$d/said" 2>&1; grep -c 'no space left on device.*system prune' "$d/said" || tail -n 2 "$d/said")"
+check "$1: nothing is left of them" "0 0" "$(ls $R/tmp | wc -l) $(find $R -name '*.tmp*' ! -name 'e2e*' | grep -vc "^$R/tmp$")"
+check "$1: system prune"     "yes 0"     "$(t system prune -f | grep -q 'Total reclaimed space' && echo yes) $(docker ps -aq | wc -l)"
+check "$1: the engine keeps nothing open" "$had" "$(until_ fds "$had")"; }
+again TERM mount -t tmpfs -o size=80m x $R; full tmpfs
+truncate -s 120M "$d/disk"; mkfs.ext4 -q -m 0 "$d/disk"
+again TERM umount $R; again TERM mount -o loop "$d/disk" $R
+if mountpoint -q $R; then full ext4; else echo "skipped: ext4, which this computer cannot mount from a file"; fi
+off
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

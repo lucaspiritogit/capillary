@@ -106,7 +106,7 @@ Each container gets its own address on a private network, internet access, and t
 - **The container sees who connects:** the kernel passes the packets on, so the client's address stays. There are two exceptions. Connections from this computer come from the network's gateway address, as in Docker. So do IPv6 clients of a container that has only an IPv4 address, because the engine has to translate for them.
 - **A port that is taken** gives an error, and the container does not start.
 - **Your firewall may not apply.** As in Docker, published ports are open to other computers even if `ufw` or `firewalld` blocks them. Use `127.0.0.1` for what should stay on this computer.
-- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed.
+- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed. If another program takes them away, for example with `nft flush ruleset` or `iptables -F`, the engine writes them again within a second. With the older `iptables-legacy`, whose changes the kernel does not report, that happens when the next container starts.
 - **Next to Docker,** both engines keep their containers apart. A container of one reaches the published ports of the other, and nothing else there.
 
 On a network that you make, containers find each other by name:
@@ -280,7 +280,8 @@ capillary run -d --log-opt max-size=10m --log-opt max-file=3 nginx:alpine
 - **Size:** a container keeps at most 100 MB, in 5 files of 20 MB. Then the oldest file is deleted. Docker's default has no limit. Set your own with `max-size` and `max-file`. As in Docker, `max-size` alone keeps one file with the driver `json-file`. The [settings](#settings) can have others for all new containers.
 - **Drivers:** `json-file`, `local` and `none`. The first two store the same thing here, in a format of Capillary's own, which `docker logs` reads. `none` shows output to whoever is attached and never writes it to disk. Other drivers and options are refused by name.
 - **Nothing is lost for `docker run` and `attach`.** If such a client reads slowly, its container waits, as in Docker. `docker logs -f` does not hold up a container. It skips ahead if it falls behind by more than the limit.
-- **On a full disk,** containers go on, and what they print is not kept.
+- **On a full disk,** containers go on, and what they print is not kept. `stop`, `kill`, `rm -f`, `wait` and `system prune` still work, because the engine keeps 4 MB for that in `/var/lib/capillary/ballast`. `pull` and `build` fail with a clear message and leave nothing behind.
+- **Limits for watching files:** the engine raises `fs.inotify.max_user_instances` to 1024 and `fs.inotify.max_user_watches` to 524288 if they are lower. Programs in containers that wait for edits count towards them. If they are used up all the same, `run`, `wait`, `stop`, `logs -f` and `events` still work, but look for news ten times a second.
 
 Logs from an older version of Capillary, which had no times, are converted when the engine starts. Their lines get the time of the last one. If one is larger than 100 MB, the newest part stays.
 
@@ -307,6 +308,7 @@ A container is confined as in Docker's default:
 - **Devices:** the kernel lets each container open only the usual devices, such as `/dev/null`, and those named with `--device` or `--device-cgroup-rule`. This also holds for device files that a program makes itself or finds in a volume, whatever other rights it has.
 
 - **Limits:** as many open files, processes and as large core files as in Docker's own service. `--ulimit`, `--pids-limit` and `--memory` set others.
+- **When memory runs out,** the kernel ends a program in a container before the engine or its log collector. `--oom-score-adj` sets how likely that is for one container.
 - **A new container starts clean:** connections of an earlier container with the same address are forgotten before it can get them.
 
 Seccomp and AppArmor can each be turned off with `unconfined`. `--privileged` turns all of this off, and gives the container every device of this computer. Docker itself runs in such a container (`docker run --privileged docker:dind`), with containers and BuildKit builds of its own.
@@ -490,10 +492,10 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 - **No memory of its own.** Everything the engine knows is a file in `/var/lib/capillary`. The daemon only waits for connections, for finished containers, and for the next restart or health check that is due.
 - **One process per request.** Each connection gets a short-lived process. A crash there cannot stop the engine.
 - **No helper per container.** The daemon adopts each container directly. Published ports need none either.
-- **The kernel forwards published ports.** The engine writes a firewall rule for each. The daemon also holds a socket for each, so that no other program can take the port. What the rules cannot pass on arrives at that socket: connections to `::1`, and IPv6 clients of a container without IPv6. For those, the daemon starts a small process that copies the data and ends ten seconds after the last one.
+- **The kernel forwards published ports.** The engine writes a firewall rule for each, or one for a whole range such as `-p 10000-12000:10000-12000/udp`. The daemon also holds a socket for each, so that no other program can take the port. What the rules cannot pass on arrives at that socket: connections to `::1`, and IPv6 clients of a container without IPv6. For those, the daemon starts a small process that copies the data and ends ten seconds after the last one.
 - **A group for each container,** at `/sys/fs/cgroup/capillary/ID`. It has the limits and the rules for devices. A program starts right inside of its group, because moving it there later would take up to 30 ms.
 - **One process for all logs.** It reads the output of every container, also from terminals, and adds the time to it. It runs only while there are containers. The daemon holds a copy of every pipe, and of what is just being written. So if this process dies, the next one goes on where it stopped, and no container notices. Only a terminal can lose the few bytes read in that very moment.
-- **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
+- **One small DNS server for all names.** It runs only while a container is on a network that you made, and listens inside each of them at `127.0.0.11`, as Docker's does. It reads every answer from the files on disk, so names follow containers at once. If it dies, the daemon starts another one. Hosts files would have been simpler, but tools that only ask DNS, such as nginx's `resolver`, ignore them, and they would have to be changed inside running containers.
 - **No waiting for the disk where nothing has to last.** Containers with `--rm` and the steps of a build are deleted after a crash of the computer anyway. So `fsync` does nothing in their files, and their end does not write out the disk. Containers with a volume or a mounted folder are left out of this, because what they write there stays. Linux before 5.10 cannot do this, so there they are slower.
 - **Images are checked.** curl does the HTTPS, and Blood verifies every SHA-256 digest while it unpacks. That happens in a process of its own, locked into the new layer's folder and limited to 1 GB of memory.
 - **Layers are not kept twice.** `push` needs the exact archive that a layer came from. The engine only keeps what the unpacked files don't tell, such as their order and the headers, compressed in `recipes`. For five common images with 525 MB of files, that took 0.7 MB.
@@ -597,7 +599,6 @@ In the calls that are there, these settings are refused by name:
 
 - **BuildKit does not see images that are only in Capillary.** It runs in a container of its own, so a `FROM my-base` that you built or loaded fails there with `pull access denied`. Capillary's own builder uses them: `DOCKER_BUILDKIT=0`, which `capillary build` sets. With Docker, both work.
 - `docker images` and `image inspect` show the size of the download, and not that of the unpacked files. `docker system df` shows real sizes.
-- If another program clears the whole firewall, published ports and the separation of networks are gone until Capillary is started again.
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
 - A container that is only on `--internal` networks cannot reach the published ports of other containers.
 - On a Mac, a container does not see the address of a client, but the one of its network's gateway.

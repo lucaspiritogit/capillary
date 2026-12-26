@@ -7,12 +7,12 @@ Package {
     ffi: Ffi {
         symbols: [
             "fork", "_exit", "execve", "waitpid", "kill", "read", "write", "close", "open", "dup2", "pipe2",
-            "poll", "accept", "accept4", "shutdown", "signalfd", "sigprocmask", "signal", "prctl", "capset", "ioctl", "fcntl",
+            "poll", "epoll_create1", "epoll_ctl", "epoll_wait", "accept", "accept4", "shutdown", "signalfd", "sigprocmask", "signal", "prctl", "capset", "ioctl", "fcntl",
             "unshare", "setns", "mount", "umount2", "pivot_root", "chroot", "chdir", "setsid", "setpgid", "setrlimit", "sethostname", "setdomainname",
             "setuid", "setgid", "setgroups", "mkdir", "mkfifo", "mknod", "lchown", "chmod", "symlink", "link", "unlink",
             "setxattr", "lsetxattr", "lgetxattr", "llistxattr", "umask", "usleep", "time", "inotify_init1", "inotify_add_watch", "posix_openpt",
             "unlockpt", "fchdir", "getpid", "getppid", "syscall", "utimensat", "statx", "socket", "setsockopt", "bind", "listen", "connect", "getsockname", "getpeername", "recvfrom", "sendto", "alarm", "flock", "rmdir",
-            "lseek", "socketpair", "sendmsg", "recvmsg", "getrlimit", "fchmod", "fchown", "ftruncate", "splice", "clock_gettime", "fsync", "syncfs", "fstatfs", "memmove", "personality",
+            "lseek", "socketpair", "sendmsg", "recvmsg", "getrlimit", "fchmod", "fchown", "ftruncate", "splice", "rename", "clock_gettime", "fsync", "syncfs", "fstatfs", "memmove", "personality",
         ]
     }
 }

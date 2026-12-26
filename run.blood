@@ -65,7 +65,7 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     must_run(s.plat)?
     if !begin(s.id, again) { return }
     let dir = cdir(s.id)
-    for d in ["upper", "work", "merged"] { mkdirs("${dir}/${d}") }
+    for d in ["upper", "work", "merged"] { need_dir("${dir}/${d}")? }
     let go = Pair { r: 0, w: 0 }
     let up = Pair { r: 0, w: 0 }
     let bad = Pair { r: 0, w: 0 }
@@ -133,6 +133,8 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     let pid = (std.num.parse_i64(read_fd(up.r).to_str() ?? "0") ?? 0).to_i32()
     let _ = C.close(up.r)
     let blocked = ""
+    // If it ends meanwhile, either this or the daemon comes last. Whoever does removes what only a running container has.
+    defer { if pid > 0 && pid_of(s.id) != pid { drop_marks(s.id) } }
     if pid > 0 {
         born = true
         spit("${ROOT}/pids/${pid}", s.id)?
@@ -143,10 +145,15 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
         let _ = (try C.unlink(z("${dir}/restarting"))).ok()
         if bridged(s) {
             blocked = try {
+                // A range can have thousands of ports, each with a socket or two.
+                let files = Rlimit { soft: 1024, hard: 1024 }
+                let _ = (try C.getrlimit(7, mut files)).ok()
+                let _ = (try C.setrlimit(7, Rlimit { soft: files.hard, hard: files.hard })).ok()
                 let doors = open_ports(s)?
-                let taken = try hand_ports(s.id, doors)
+                let taken = try hand_ports(s.id, pid, doors)
                 // From here on, only the daemon has them.
                 for d in doors { let _ = C.close(d.fd) }
+                let _ = (try C.setrlimit(7, files)).ok()
                 taken?
                 connect(s, endpoints(s), pid, true)?
                 ""
@@ -786,6 +793,9 @@ pub fn has(list: Vec<str>, prefix: str) -> bool {
     false
 }
 
+/// Removes the files that say that a container is ready, and which addresses it has.
+fn drop_marks(id: str) needs { C } { for f in ["ready", "ip"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() } }
+
 /// Collects every finished process. Called by the daemon when a child exits.
 pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
     loop {
@@ -794,6 +804,8 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         if pid <= 0 { break }
         if pid == desk.pid { collector_gone(mut desk, st.v != 0); continue }
         door_free(mut desk, pid, st.v != 0)
+        server_gone(pid, st.v != 0)
+        guard_free(mut desk.guard, pid, st.v != 0)
         let owner = slurp("${ROOT}/pids/${pid}")
         let .Some(id) = owner else { continue }
         output_ended(mut desk, id)
@@ -801,7 +813,7 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         let code = if sig == 0 { (st.v >> 8) & 255 } else { 128 + sig }
         let _ = (try C.unlink(z("${ROOT}/pids/${pid}"))).ok()
         let at = addresses(id)
-        for f in ["ready", "ip"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
+        drop_marks(id)
         let _ = (try spit("${cdir(id)}/finished", "${now_ns()}")).ok()
         let spec = load_spec(id)
         // Written down now, because the group is about to go.
@@ -811,12 +823,43 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         drop_groups(id)
         let again: Option<i64> = if spec is .Some(s) { again_after(s, code) } else { .None }
         let _ = (try C.unlink(z("${cdir(id)}/pid"))).ok()
+        // Once more, for a container that ended while it was still being started.
+        drop_marks(id)
         close_ports(mut desk, id, at, me)
         if spec is .Some(s) { announce_end(s, code) }
         // Last, because this is what others wait for.
-        let _ = (try spit(exit_path(id), "${code} ${slurp("${cdir(id)}/ident") ?? ""}")).ok()
-        if spec is .Some(s) { ended(s, again) }
+        let end = Late { id: id.clone(), text: "${code} ${slurp("${cdir(id)}/ident") ?? ""}", again, next: now_ms() + 1000 }
+        if !end.write() { desk.late.push(end) }
     }
+}
+
+/// The end of a run: its exit code and whose it was, and when the container starts again.
+pub struct Late { id: str, text: str, again: Option<i64>, next: i64 }
+
+/// Records it, and does what comes after that. False if there is no room on the disk.
+fn Late.write(l: Late) -> bool needs { C, std.sys.Fs } {
+    if (try spit(exit_path(l.id), l.text)).is_err() { return false }
+    if load_spec(l.id) is .Some(s) { ended(s, l.again) }
+    true
+}
+
+/// Tries again to record the ends that found no room, once a second. Returns after how many milliseconds to do so, or -1.
+pub fn write_late(mut desk: Desk) -> i64 needs { C, std.sys.Fs } {
+    if desk.late.is_empty() { return -1 }
+    let left: Vec<Late> = []
+    let next: i64 = 1000
+    while !desk.late.is_empty() {
+        let .Ok(l) = try desk.late.remove(0) else { break }
+        if l.next <= now_ms() {
+            // Whoever waits for one that was removed has seen that.
+            if !exists(cdir(l.id)) || l.write() { continue }
+            l.next = now_ms() + 1000
+        }
+        next = std.num.clamp<i64>(l.next - now_ms(), 0, next)
+        left.push(move l)
+    }
+    desk.late = left
+    next
 }
 
 /// Asks a container to stop, then forces it after `wait` seconds. A negative time waits forever.
@@ -824,17 +867,29 @@ pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
     let old = slurp(exit_path(s.id)) ?? ""
     let pid = pid_of(s.id)
     if pid <= 0 { return }
-    let _ = (try spit("${cdir(s.id)}/manual", "1")).ok()
+    hold_policy(s.id)
     let _ = (try C.kill(pid, sig)).ok()
     thaw(s.id)
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
     defer { let _ = C.close(ino) }
-    if wait_for(ino, s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_none() {
+    if !over(ino, s.id, pid, old, if wait < 0 { -1 } else { wait * 1000 }) {
         let _ = (try C.kill(pid, 9)).ok()
-        let _ = wait_for(ino, s.id, "next-exit", old, 10000, -1)
+        let _ = over(ino, s.id, pid, old, 10000)
     }
     // So that other programs can have them at once.
     wait_ports(s.id)
+}
+
+/// Waits for the end of a run, and returns false if it did not come in time. Usually the end is on record at once. On a full disk that
+/// can take until somebody makes room, perhaps by removing this very container, so a second is enough then.
+fn over(ino: i32, id: str, pid: i32, old: str, ms: i64) -> bool needs { C, std.sys.Fs } {
+    let end = now_ms() + ms
+    loop {
+        let gone = pid_of(id) != pid
+        let left = if ms < 0 { 1000 } else { std.num.clamp<i64>(end - now_ms(), 0, 1000) }
+        if wait_for(ino, id, "next-exit", old, left, -1).is_some() || gone { return true }
+        if ms >= 0 && now_ms() >= end { return false }
+    }
 }
 
 /// Tells a process apart from a later one that happens to reuse its number.

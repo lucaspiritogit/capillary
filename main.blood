@@ -35,11 +35,13 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let group: Option<u32> = if set.group.is_empty() { .None } else { .Some(group_number(set.group)?) }
     if set.check { let _ = print_out("The settings are fine.\n"); return }
     protect_self()
+    stay_alive()
     let port = set.dashboard.to_u16()
     // This process holds the output of every container, but the containers get the usual limit.
     let files = Rlimit { soft: 1024, hard: 1024 }
     let _ = (try C.getrlimit(7, mut files)).ok()
     let _ = (try C.setrlimit(7, Rlimit { soft: files.hard, hard: files.hard })).ok()
+    allow_watchers()
     // Folders made here become the root of containers, so the caller's umask must not decide.
     let _ = C.umask(18)
     for d in ["containers", "images", "layers", "tmp", "exits", "pids", "execs", "volumes", "volume-info", "due", "networks", "recipes", "configs", "caches", "holds"] { mkdirs("${ROOT}/${d}") }
@@ -54,6 +56,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     }
     let _ = (try C.unlink(z(SOCK))).ok()
     make_nest()
+    keep_ballast()
     recover()
     let desk = open_desk()?
     let old = C.umask(127)
@@ -123,9 +126,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let leave: i64 = -1
     while true {
         if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
-        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door)]
-        let fixed = set.len()
-        watch_doors(desk, mut set)
+        watch_doors(mut desk)
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line), pollfd(desk.crowd)]
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
         if later >= 0 && (nap < 0 || later < nap) { nap = later }
         if renew >= 0 { let rest = std.num.max<i64>(renew - now_ms(), 0); if nap < 0 || rest < nap { nap = rest } }
@@ -146,10 +148,15 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             for i in 0..n.to_u64() / 128 { if buf[i * 128] != 17 { leave = if leave < 0 { say_stop(); now_ms() + 10000 } else { now_ms() } } }
             reap(mut desk, me)
         }
-        answer_doors(mut desk, set, fixed, me)
+        if set[5].revents != 0 { hear_rules(mut desk.guard) }
+        if set[6].revents != 0 { answer_doors(mut desk, me) }
         later = pass_on(mut desk)
         let rest = door_rest(desk)
         if rest >= 0 && (later < 0 || rest < later) { later = rest }
+        let ends = write_late(mut desk)
+        if ends >= 0 && (later < 0 || ends < later) { later = ends }
+        let look = if leave < 0 { guard_nets(mut desk.guard, me) } else { -1 }
+        if look >= 0 && (later < 0 || look < later) { later = look }
         if leave >= 0 {
             let up = running()
             if up.is_empty() && (desk.held.is_empty() || now_ms() > leave) && desk.doors.is_empty() { break }
@@ -168,6 +175,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
                 close_but([conn])
                 let _ = (try C.setrlimit(7, files)).ok()
                 let _ = C.prctl(36, 0, 0, 0, 0) ?? 0
+                keep_ballast()
                 serve(conn, if local { .None } else { .Some(token() ?? "") })
                 C.exit_now(0)
             }
@@ -175,9 +183,21 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             let _ = C.close(conn)
         }
     }
+    // One that is just repairing the rules would put them back.
+    if desk.guard.pid > 0 { let _ = finish(desk.guard.pid) }
     drop_nets()
     note_port(-1)
     let _ = (try C.unlink(z(SOCK))).ok()
+}
+
+/// The engine waits for changes of files, and so do many programs in containers, all as the same user for the kernel. The usual limits
+/// are used up by a few projects that build again after each edit. Without this, the engine works too, but looks ten times a second.
+fn allow_watchers() needs { C } {
+    let want: Vec<(str, i64)> = [("max_user_instances", 1024), ("max_user_watches", 524288)]
+    for l in want {
+        let path = "/proc/sys/fs/inotify/${l.0}"
+        if (std.num.parse_i64((slurp(path) ?? "").trim()) ?? l.1) < l.1 { let _ = (try put(path, "${l.1}")).ok() }
+    }
 }
 
 /// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.
@@ -211,6 +231,13 @@ fn protect_self() needs { C } {
     // The name got lost on the way.
     let name = z("capillary")
     let _ = (try C.prctl_text(15, name)).ok()
+}
+
+/// When memory runs out, the kernel should rather pick a program in a container: without this process, all of them end with the next start.
+/// The collector of the logs keeps this too. Everyone else that this process starts gives it up in `end_with`.
+fn stay_alive() needs { C } {
+    let path = "/proc/self/oom_score_adj"
+    if (std.num.parse_i64((slurp(path) ?? "").trim()) ?? 0) > -500 { let _ = (try put(path, "-500")).ok() }
 }
 
 /// After a crash or reboot, marks containers that are no longer running as stopped, and starts those

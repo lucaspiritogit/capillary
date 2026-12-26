@@ -60,7 +60,7 @@ done >out/packages
 
 # Only the files the guest needs.
 (cd out/alpine && tar -cf - bin/busybox lib/ld-musl-* sbin/ip sbin/mke2fs etc/mke2fs.conf etc/ssl \
-    usr/share/udhcpc usr/bin/curl usr/sbin/{iptables,ip6tables}{,-restore} usr/sbin/xtables-nft-multi \
+    usr/share/udhcpc usr/bin/curl usr/sbin/{iptables,ip6tables}{,-restore,-save} usr/sbin/xtables-nft-multi \
     usr/lib/xtables/libxt_{standard,conntrack,addrtype,tcp,udp,MASQUERADE,NAT,DNAT}.so \
     usr/lib/lib{curl,brotlicommon,brotlidec,cares,crypto,idn2,unistring,nghttp2,psl,ssl,z,zstd}.so.* \
     usr/lib/lib{mnl,nftnl,xtables,cap,elf,blkid,econf,com_err,e2p,ext2fs,uuid}*.so*) | tar -xf - -C out/root
