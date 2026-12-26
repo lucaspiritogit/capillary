@@ -14,6 +14,8 @@ You need Linux, or Windows with WSL2, on x86-64. ARM64 Linux works too, see [bel
 ./install.sh        # installs the Blood compiler, builds capillary, and starts it as a service
 ```
 
+The script installs what it needs with `apt-get`, `dnf`, `pacman` or `zypper`, and Blood needs clang 16 or newer. For a computer without a compiler, build `./capillary` on another one with the same kind of processor, copy it into a clone of this repository, and run `./install.sh --binary ./capillary`. That needs glibc 2.34 or newer.
+
 The engine then also starts with the computer. Without systemd, as in some setups of WSL2, or with `./install.sh --no-service`, start it yourself with `sudo capillary` and leave it running in its terminal. See [The service](#the-service).
 
 Now use the normal Docker CLI. If you don't have it, this gets the CLI alone:
@@ -332,7 +334,8 @@ sudo systemctl disable --now capillary
 ```
 
 - **After a crash** of the engine, systemd starts it again. Containers with a restart policy come back, also after the computer has restarted.
-- **An update:** `install.sh` never stops an engine that is running. It says that you have to restart it.
+- **An update:** `git pull` and `./install.sh`. That never stops an engine that is running. It says that you have to restart it, and which containers that stops.
+- **To remove Capillary:** `./uninstall.sh` stops the engine and removes the program and the service. Your images, containers, volumes and settings stay. `./uninstall.sh --data` deletes them too, after it has said how much that is and you have typed `yes`.
 - **Behind a proxy,** write lines such as `HTTPS_PROXY=http://proxy.lan:3128` into `/etc/capillary/environment`, and restart it.
 - **Without the service,** the engine ends with its terminal, and with it all containers.
 
@@ -527,6 +530,7 @@ Point such programs to the engine with `DOCKER_HOST=unix:///run/capillary.sock`.
 | `archive.blood` | `docker save`, `load` and `import` |
 | `platform.blood` | Images for another processor, and finding an emulator |
 | `store.blood` | The files on disk |
+| `install.sh`, `uninstall.sh` | Installing on Linux and macOS, and removing on Linux |
 | `sys.blood` | System calls, and telling systemd that the engine is ready |
 | `capillary.service` | The service for systemd |
 | `vm/` | Capillary on macOS: starts the virtual machine and opens published ports. A separate Blood package |
@@ -609,6 +613,7 @@ sudo ./tests/build.sh    # Linux, with the daemon running. Both builders, compar
 sudo ./tests/logs.sh     # Linux, with the daemon running. Logs, their limits, and the process that writes them
 sudo -E ./tests/dashboard.sh # Linux, with the daemon running. The dashboard in a real browser: CHROME=/path/to/chrome names it
 sudo ./tests/restart.sh  # Linux, with the daemon running. Restarts it, which stops all containers. Settings, the group and the service too
+sudo ./tests/install.sh  # Linux, with the daemon running and ./capillary built. install.sh and uninstall.sh in four distributions
 ./tests/mac.sh           # macOS, after vm/package.sh app. Starts its own virtual machine
 sudo ./tests/images.sh   # Linux, with the daemon running. 66 popular images, about 12 GB of downloads. Goes on after a stop
 sudo ./tests/projects.sh # Linux, with the daemon running. 18 real Compose projects, about 5 GB. Goes on after a stop

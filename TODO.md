@@ -16,7 +16,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [x] **12. Configuration file with registry mirrors and defaults for logs and DNS**
 - [x] **13. Opt-in group for using the engine without sudo**
 - [x] **14. systemd service, readiness message, --version and --help, and no token in the log**
-- [ ] **15. Installer for more distributions, and an uninstaller**
+- [x] **15. Installer for more distributions, and an uninstaller**
 - [ ] **16. Pulls: byte progress, no wait for the oldest layer, stop when the client leaves, shared layers once**
 - [ ] **17. Store the unpacked size of each layer, and count right**
 - [ ] **18. Limit the build cache by itself, and support --keep-storage**
@@ -59,7 +59,7 @@ These could not be finished or checked on the Linux machine where this list was 
 - **Logging drivers syslog, journald, gelf and fluentd.** Large, and journald cannot be checked here without systemd. The options in item 26 bring most of the value. Drivers stay refused by name.
 - **Build independent stages at the same time.** Needs stages as separate processes with their own work folders, locked output and handed-over layer holds. Better done once items 7, 19, 20 and 21 have settled in the same code.
 - **Published releases with ready-made binaries, and an update check.** What gets published, signed and versioned is the owner's decision. Item 15 prepares for it with --binary.
-- **Reboot test of the systemd service on real distributions.** There is no systemd as PID 1 here. The unit's syntax and the readiness message can be tested. A real boot needs a guest image with systemd, if one is at hand, or the owner's computer.
+- **The systemd service and the installer on other distributions.** On Ubuntu 24.04 in QEMU, the service passed a restart, a crash and a reboot. `tests/install.sh` uses a stand-in for `dnf`, `pacman` and `zypper`, because their servers could not be reached. `REAL=1` lets them install the packages, which should be tried once.
 
 ## Not planned
 
