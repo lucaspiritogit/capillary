@@ -771,6 +771,8 @@ pub fn reap(mut desk: Desk, me: i32) needs { C, std.sys.Fs } {
         for f in ["ready", "ip"] { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
         let _ = (try spit("${cdir(id)}/finished", "${now_ns()}")).ok()
         let spec = load_spec(id)
+        // Written down now, because the group is about to go.
+        if ran_out(id) { let _ = (try spit("${cdir(id)}/oom", "1")).ok() }
         // The next start or the end of the container removes the group if processes in it take longer to end.
         if spec is .Some(s) { if !s.pid.is_empty() { end_group(id) } }
         drop_groups(id)

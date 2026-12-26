@@ -28,7 +28,7 @@ pub fn restarting(id: str) -> bool needs { std.sys.Fs } { exists("${cdir(id)}/re
 /// `restarting` stays until the new process is on record, or `docker wait` could take the container for stopped.
 pub fn begin(id: str, again: bool) -> bool needs { C, std.sys.Fs } {
     if again && !restarting(id) { return false }
-    let old: Vec<str> = ["ready", "failed", "keep", "ip"]
+    let old: Vec<str> = ["ready", "failed", "keep", "ip", "oom"]
     if !again { for f in ["restarting", "manual", "restarts", "delay"] { old.push(f.clone()) } }
     for f in old { let _ = (try C.unlink(z("${cdir(id)}/${f}"))).ok() }
     true
