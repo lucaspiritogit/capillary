@@ -37,7 +37,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **33. Dashboard: disk use and clean-up**
 - [ ] **34. Dashboard: a shell in a container**
 - [ ] **35. Less work while idle or busy: dashboard refresh, DNS answers, firewall writes, health checks**
-- [ ] **36. Reach containers by name in the browser: NAME.capillary.localhost**
+- [x] **36. Reach containers by name in the browser: NAME.capillary.localhost**
 - [ ] **37. Images as mounts, --platform for save, load, history and inspect, and API version 1.48**
 - [ ] **38. macvlan networks**
 - [ ] **39. Volumes on block devices and network shares (driver_opts type, o, device)**

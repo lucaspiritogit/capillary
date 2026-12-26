@@ -1259,9 +1259,15 @@ function sheet(dl,list,id){
     dl.append(el('dt','',n),dd)}
   return f}
 const fact=(e,v)=>{put(e,v||'–');const b=e.nextSibling;if(b)b.hidden=!v};
-const facts=sheet($('facts'),['Image','ID','Project','Command','Created','Started','Finished','Exit code','Restart policy','Ports','Working directory','User'],()=>shown);
+const facts=sheet($('facts'),['Image','ID','Project','Command','Created','Started','Finished','Exit code','Restart policy','Ports','By name','Working directory','User'],()=>shown);
 // A list whose rows are [name, value]. It is made again only when `k`, which stands for all of it, has changed.
 function table(dl,k,make){if(dl.k==k)return;dl.k=k;const l=make();dl.replaceChildren(...l.flatMap(([a,b])=>[el('dt','',a),el('dd','',b)]));if(!l.length)dl.append(el('dd','dim','None'))}
+// Where a container is reached by its name with --domains, as domains.blood decides it, or ''. Compose names a service and its project.
+function domain(s,i){
+  const at=stats.domains,nets=i.NetworkSettings.Networks;if(!at||!Object.keys(nets).some(n=>nets[n].IPAddress&&!networks.find(x=>x.Name==n)?.Internal))return'';
+  const tcp=Object.keys(i.Config.ExposedPorts||{}).filter(p=>p.endsWith('/tcp')),port=+i.Config.Labels?.['capillary.port']||(tcp.length==1?parseInt(tcp[0]):80);
+  const name=project(s)&&label(s,'container-number')=='1'&&label(s,'oneoff')!='True'?label(s,'service')+'.'+project(s):name_of(s);
+  return MUTE.has(port)?'':'http://'+name.toLowerCase()+'.capillary.localhost'+(at==80?'':':'+at)+'/'}
 const link=(text,to)=>{const a=el('a','',text);a.href=to;return a};
 const RESTARTS={no:'Does not restart',always:'Always restarts','unless-stopped':'Restarts unless someone stopped it','on-failure':'Restarts after a failure'};
 const span_of=ns=>ns<1e9?Math.round(ns/1e6)+' ms':ns<6e10?+(ns/1e9).toFixed(1)+' s':+(ns/6e10).toFixed(1)+' min';
@@ -1314,6 +1320,8 @@ function paint_panel(){
     // A stopped container has no ports. Say which ones it asks for when it starts.
     const want=n=='host'||n=='none'?[]:Object.entries(i.HostConfig.PortBindings).flatMap(([k,l])=>l.map(b=>(b.HostPort||'any')+' → '+k.replace('/tcp','')));
     if(live||!want.length)ports(facts.Ports,s.Ports,true);else{facts.Ports.dataset.k='-';facts.Ports.textContent=want.join(', ')+' while it runs'}
+    const url=live?domain(s,i):'',at=facts['By name'];for(const e of[at.parentNode,at.parentNode.previousSibling])e.hidden=!url;
+    if(at.dataset.k!=url){at.dataset.k=url;const a=link(url,url);a.target='_blank';a.rel='noreferrer';at.replaceChildren(...(url?[a]:[]))}
     put($('rv'),reveal?'Hide values':'Show values');$('rv').hidden=!g.Env.length;
     pairs($('env'),g.Env.map(e=>{const at=e.indexOf('=');return at<0?[e,'']:[e.slice(0,at),e.slice(at+1)]}),!reveal);
     pairs($('labels'),Object.entries(g.Labels||{}));paint_nets(i);paint_mounts(i);paint_health(i)}

@@ -55,7 +55,7 @@ pub fn stats(conn: i32) needs { C, std.sys.Fs } fails { std.os.Errno } {
     // CPU time is in hundredths of a second.
     for s in all_specs() { if pid_of(s.id) > 0 { let u = use_of(s.id); out.push("${q(s.id)}:{\"mem\":${u.mem},\"cpu\":${u.cpu / 10000}}") } }
     let up = (slurp("/proc/uptime") ?? "0").split(" ")[0].replace(".", "")
-    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine_memory()},\"list\":{${std.text.join(out, ",")}}}")?
+    send(conn, 200, "application/json", "{\"now\":${up}0,\"engine\":${engine_memory()},\"domains\":${domain_port()},\"list\":{${std.text.join(out, ",")}}}")?
 }
 
 /// The memory of the engine itself.

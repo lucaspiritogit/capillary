@@ -155,6 +155,8 @@ await go('containers/' + await id('capd-one')); await until("info&&!$('ph').hidd
 check('networks with addresses', 'bridge ' + is('{{.NetworkSettings.IPAddress}}', 'capd-one'), await run("$('nets').querySelector('a').textContent+' '+$('nets').querySelector('code').textContent"))
 check('mounts', '/data Volume capd-data #volumes/capd-data', await run("$('mounts').firstChild.textContent+' '+$('mounts').lastChild.textContent+' '+$('mounts').querySelector('a').getAttribute('href')"))
 check('ports link to their page', `http://127.0.0.1:${WEB + 1}/ 1`, await run("$('facts').querySelector('a').href+' '+$('facts').querySelectorAll('a').length"))
+check('a link by name with --domains only', '1 http://capd-one.capillary.localhost:8000/ 1', await run(`(()=>{
+  const at=()=>$('facts').querySelectorAll('a').length,had=stats.domains,out=[];for(const d of[0,8000,0]){stats.domains=d;paint();out.push(d?[...$('facts').querySelectorAll('a')].at(-1).href:at())}stats.domains=had;paint();return out.join(' ')})()`))
 check('health results', true, await run("/Healthy/.test($('health').textContent)&&/echo fine/.test($('health').textContent)&&/Passed after [1-9]\\d* ms/.test($('health').textContent)"))
 await go('containers/' + await id(`${P}-web-1`)); await until("info?.Name.endsWith('web-1')&&$('facts').textContent.includes('web')")
 check('project, restart policy and other names', true, await run(`(t=>/${P}, service web/.test(t)&&/Restarts unless someone stopped it/.test(t))($('facts').textContent)&&/Also reached as web/.test($('nets').textContent)`))

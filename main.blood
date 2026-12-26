@@ -85,6 +85,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
         std.sys.Stdio.eprintln("The dashboard is off because port ${port} is taken. Pick another with --dashboard PORT.")
     }
 
+    let names = open_domains()
+
     // Restarts and health checks are files that say when. A new one wakes this process too.
     let plans = must(try C.inotify_init(O_CLOEXEC), "inotify")?
     let _ = must(try C.inotify_add(plans, z("${ROOT}/due"), 128), "watch plans")?
@@ -95,11 +97,14 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let buf: [u8; 4096] = [0; 4096]
     // The processes that talk to the dashboard. Every local user can reach its port, so there is a limit to them.
     let guests: Vec<i32> = []
+    // The same for those that show pages of containers. A browser holds up to six connections for each, and more for WebSockets.
+    let visitors: Vec<i32> = []
     // Once it stops: until when containers may take their time.
     let leave: i64 = -1
     while true {
         if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
-        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door)]
+        if visitors.len() >= 256 { visitors = visitors.filter({ p => (try C.kill(p, 0)).is_ok() }) }
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(if visitors.len() < 256 { names } else { -1 })]
         let fixed = set.len()
         watch_doors(desk, mut set)
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
@@ -143,9 +148,35 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             if !local && kid > 0 { guests.push(kid) }
             let _ = C.close(conn)
         }
+        if set[5].revents != 0 {
+            let conn = C.accept4(names, 0, 0, O_CLOEXEC) ?? -1
+            if conn < 0 { continue }
+            let kid = C.fork() ?? -1
+            if kid == 0 {
+                end_with(me)
+                close_but([conn])
+                reset_signals()
+                let _ = C.signal(13, 1)
+                visit(conn)
+                C.exit_now(0)
+            }
+            if kid > 0 { visitors.push(kid) }
+            let _ = C.close(conn)
+        }
     }
     drop_nets()
     let _ = (try C.unlink(z(SOCK))).ok()
+}
+
+/// Listens for `--domains`, or returns -1.
+fn open_domains() -> i32 needs { C, std.os.Libc, std.sys.Stdio } {
+    let port = domain_port()
+    if port == 0 { return -1 }
+    let fd = try { std.os.into_raw(std.os.tcp_listen(2130706433, port, 64)?) } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { std.sys.Stdio.eprintln("Containers have no names in the browser because port ${port} is taken. Pick another with --domains PORT."); return -1 }
+    let _ = (try C.fcntl(fd, 2, 1)).ok()
+    std.sys.Stdio.eprintln("Containers by name: http://NAME.capillary.localhost${if port == 80 { "" } else { ":${port}" }}/")
+    fd
 }
 
 /// Asks all containers to end, as Docker does. None of them counts as stopped by hand, so their restart policies apply at the next start.
@@ -181,7 +212,7 @@ fn protect_self() needs { C } {
 }
 
 /// Checks the options, and returns the port of the dashboard. `--dashboard PORT` picks it and `--dashboard off` turns
-/// it off, which is 0. `insecure_registries` reads the other option again when somebody needs it.
+/// it off, which is 0. `insecure_registries` and `domain_port` read the other options again when somebody needs them.
 fn start_options() -> u16 needs { C } fails { Fault } {
     let args = (slurp("/proc/self/cmdline") ?? "").split("\0")
     let port: u64 = 7117
@@ -191,9 +222,11 @@ fn start_options() -> u16 needs { C } fails { Fault } {
         if args[i] == "--dashboard" {
             port = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
             if (port == 0 && v != "off") || port > 65535 { fail fault(400, "--dashboard needs a port number or off") }
+        } else if args[i] == "--domains" {
+            if v != "off" && (std.num.parse_u16(v) ?? 0) == 0 { fail fault(400, "--domains needs a port number or off") }
         } else if args[i] == "--insecure-registry" {
             if v.is_empty() || v.starts_with("-") || v.contains("/") || v.contains("@") { fail fault(400, "--insecure-registry needs the name of a registry, such as registry.lan:5000, and not ${if v.is_empty() { "nothing" } else { v }}") }
-        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps") }
+        } else { fail fault(400, "usage: capillary [--dashboard PORT|off] [--domains PORT|off] [--insecure-registry HOST[:PORT]]..., or capillary COMMAND, such as ps") }
         i = i + 2
     }
     port.to_u16()
