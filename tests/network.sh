@@ -222,6 +222,15 @@ echo nameserver 198.18.0.3 >"$d/lan/link"; swap ln -s "$d/lan/link"
 check "a link to another place"  "198.18.0.3" "$(two 198.18.0.3)"
 echo nameserver 198.18.0.4 >"$d/lan/new"; mv "$d/lan/new" "$d/lan/link"
 check "a change behind the link" "198.18.0.4" "$(two 198.18.0.4)"
+echo nameserver 198.18.0.5 >"$d/lan/resolv.conf"; swap ln -s "$d/lan/resolv.conf"; two 198.18.0.5 >/dev/null
+rm "$d/lan/resolv.conf"; sleep 2; echo nameserver 198.18.0.6 >"$d/lan/resolv.conf"
+check "away for a while"         "198.18.0.6" "$(two 198.18.0.6)"
+# A container can make the file as large as it likes. The engine must not read all of that.
+t run -d --init --name capt-huge "$IMG" sh -c 'truncate -s 100G /etc/resolv.conf; sleep 1000' >/dev/null; until_ "docker exec capt-huge stat -c %s /etc/resolv.conf" 107374182400 >/dev/null
+echo nameserver 198.18.0.7 >"$d/lan/resolv.conf"; most=0
+for _ in $(seq 30); do n=$(ps -C capillary -o rss= | sort -n | tail -1); [ "$n" -gt $most ] && most=$n; sleep .1; done
+check "a huge file in a container" "198.18.0.7 small" "$(two 198.18.0.7) $([ $most -lt 100000 ] && echo small || echo "$most kB")"
+docker rm -f capt-huge >/dev/null
 check "own choices stay"         "9.9.9.9 5.5.5.5" "$(mine capt-own) $(mine capt-edited)"
 ticks() { awk '/^voluntary/ {print $2}' "/proc/$pid/status"; } # how often the engine went back to sleep
 # What came before can take a moment to end. Something that comes back every second would show up each time.

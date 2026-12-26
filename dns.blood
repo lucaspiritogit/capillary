@@ -462,9 +462,13 @@ pub const GIVEN: str = "resolv.last"
 
 /// Has `ino` tell when the name servers of this computer change. The file can be a link, so that is about both ends of it. One that was
 /// replaced has to be watched anew.
-pub fn watch_resolvers(ino: i32) needs { C } {
-    // Files in it that were written, made or moved there.
-    let _ = (try C.inotify_add(ino, z("/etc"), 392)).ok()
+pub fn watch_resolvers(ino: i32) needs { C, std.sys.Fs } {
+    let folders: Vec<str> = ["/etc", "/run/systemd/resolve"]
+    // A file behind the link can be away for a while, so its folder has to tell when it is back.
+    let to = std.sys.Fs.read_link("/etc/resolv.conf") ?? ""
+    if to.contains("/") { folders.push("${if to.starts_with("/") { "" } else { "/etc/" }}${sub(to, 0, to.rfind("/") ?? 0)}/") }
+    // Files in them that were written, made or moved there.
+    for f in folders { let _ = (try C.inotify_add(ino, z(f), 392)).ok() }
     // Written, replaced or removed.
     for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] { let _ = (try C.inotify_add(ino, z(f), 3084)).ok() }
 }
@@ -481,8 +485,8 @@ pub fn take_news(ino: i32, plans: i32) -> (bool, bool) needs { C } {
         let what = number_at(buf, at, 4)
         // This number says that some events were lost.
         if what == plans.to_u64() || what == 0xffffffff { due = true }
-        // Without a name, it is about a file and not about a folder.
-        if size == 0 || buf[at + 16..at + 16 + size].starts_with(b"resolv.conf\x00") { names = true }
+        // Without a name, it is about a file and not about a folder. systemd also has a stub-resolv.conf.
+        if size == 0 || std.bytes.find(buf, at + 16, at + 16 + size, "resolv.conf\0") < at + 16 + size { names = true }
         at = at + 16 + size
     }
     (due, names)
@@ -495,6 +499,22 @@ pub fn renew_resolvers() needs { C, std.sys.Fs } {
         if !s.dns.is_empty() { continue }
         let old = slurp("${cdir(id)}/${GIVEN}") ?? ""
         let new = resolv_conf(s)
-        if !old.is_empty() && new != old && slurp("${cdir(id)}/resolv.conf") == .Some(old) { write_names(id, "resolv.conf", new) }
+        if !old.is_empty() && new != old && still_has("${cdir(id)}/resolv.conf", old) { write_names(id, "resolv.conf", new) }
+    }
+}
+
+/// Whether this is what a file holds. A container can make it as large as it likes, so nothing is read after the first difference.
+fn still_has(path: str, text: str) -> bool needs { C } {
+    let want = std.bytes.of_str(text)
+    let fd = C.open(z(path), O_RDONLY | O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return false }
+    defer { let _ = C.close(fd) }
+    let buf: [u8; 4096] = [0; 4096]
+    let at: u64 = 0
+    loop {
+        let n = (C.read(fd, mut buf) ?? 0).to_u64()
+        if n == 0 { return at == want.len() }
+        if at + n > want.len() || !buf[0..n].eq(want[at..at + n]) { return false }
+        at = at + n
     }
 }
