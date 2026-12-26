@@ -89,6 +89,8 @@ again TERM; check "only root by default" "600 0:0 no" "$(stat -c '%a %u:%g' /run
 groupadd cap-test-group; gid=$(getent group cap-test-group | cut -d: -f3)
 args+=(--group cap-test-group); again TERM
 check "--group"              "660 0:$gid yes no" "$(stat -c '%a %u:%g' /run/capillary.sock) $(as 65534 "$gid") $(as 65534)"
+args=("${args[@]:0:${#args[@]}-2}" --group root); again TERM
+check "--group root"         "660 0:0"   "$(stat -c '%a %u:%g' /run/capillary.sock)"
 args=("${args[@]:0:${#args[@]}-2}"); again TERM; groupdel cap-test-group
 
 # What the engine says about itself, and to systemd
