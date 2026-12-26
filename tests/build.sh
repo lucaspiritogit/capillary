@@ -37,7 +37,7 @@ LIST='cd / && find . -xdev \( -path ./proc -o -path ./sys -o -path ./dev -o -pat
 
 plain() { # what the own builder refuses, what it keeps, and that nothing of BuildKit appears without a build that needs it
 local before; before=$(traces)
-echo x >"$d/f"; tar -cJf "$d/x.tar.xz" -C "$d" f; ln -s /etc "$d/out"; ln -s /etc/passwd "$d/pw"
+echo x >"$d/f"; tar -cJf "$d/x.tar.xz" -C "$d" f; tar -cf "$d/f.tar" -C "$d" f; ln -s /etc "$d/out"; ln -s /etc/passwd "$d/pw"
 no() { file "$2"; check "refused: $1" "1 1" "$(own "${@:3}" "$d" | awk '/capillary does not support/ {a++} /DOCKER_BUILDKIT=1 in front/ {b++} END {print a+0, b+0}')"; }
 no "a secret" 'RUN --mount=type=secret,id=x true'
 no "SSH" 'RUN --mount=type=ssh true'
@@ -46,7 +46,9 @@ no "a filled cache" 'RUN --mount=type=cache,target=/x,from=busybox true'
 no "xz archives" 'ADD x.tar.xz /x'
 no "Git repositories" 'ADD https://github.com/moby/moby.git /x'
 no "an address without https" 'ADD http://example.com/ /x'
-no "ONBUILD" 'ONBUILD RUN true'
+no "a heredoc behind ONBUILD" 'ONBUILD RUN <<X\ntrue\nX'
+no "an archive with --chmod" 'ADD --chmod=700 f.tar /x'
+no "exceptions in --exclude" 'COPY --exclude=!f . /x'
 DOCKER_BUILDKIT=0 no "a cache in a registry" 'RUN true' --cache-from type=registry,ref=x
 sed -i '1i # syntax=example.com/other' "$d/Dockerfile"; check "refused: another syntax" "1" "$(DOCKER_BUILDKIT=0 own "$d" | grep -c 'DOCKER_BUILDKIT=1 in front')"
 file 'RUN --mount=type=what,target=/x true'; check "refused: unknown mount" "1" "$(own "$d" | grep -c "unsupported mount type 'what'")"
@@ -103,6 +105,16 @@ mkdir "$d/left"; echo x >"$d/left/secret.env"; echo secret.env >"$d/left/app.df.
 check "refused: app.df.dockerignore" "1" "$(DOCKER_BUILDKIT=0 own -f "$d/left/app.df" "$d/left" | grep -c 'capillary does not support app.df.dockerignore .*DOCKER_BUILDKIT=1')"
 file 'RUN echo loud >/f'
 check "options without a meaning here" "2 loud" "$(own --progress=plain --provenance=false --sbom false -t cap-build-again "$d" | grep -c '^capillary: left out --progress=plain --provenance=false --sbom false,\|^Successfully built') $(run cap-build-again cat /f; docker rmi cap-build-again >/dev/null)"
+# Lines that wait in an image for the builds from it
+file 'WORKDIR /w\nONBUILD COPY f .\nONBUILD RUN echo "$0" >/shell\nSHELL ["/bin/ash", "-c"]\nENTRYPOINT ["cat"]'; own -t cap-build-base "$d" >/dev/null
+check "ONBUILD waits in the image" '["COPY f .","RUN echo \"$0\" \u003e/shell"] ["/bin/ash","-c"]' "$(docker image inspect -f '{{json .Config.OnBuild}} {{json .Config.Shell}}' cap-build-base | sed 's/>/\\u003e/')"
+echo 'FROM cap-build-base' >"$d/child.df"
+child() { own --no-cache -t cap-build-child -f "$d/child.df" "$d" >"$d/log"; echo "$(run cap-build-child /w/f /shell | xargs) $(docker image inspect -f '{{len .Config.OnBuild}}' cap-build-child)"; }
+check "and runs in a build from it" "x /bin/ash 0 1" "$(child) $(grep -c '^# Executing 2 build triggers' "$d/log")"
+docker save cap-build-base -o "$d/base.tar"; docker rmi cap-build-child cap-build-base >/dev/null; docker load -q -i "$d/base.tar" >/dev/null
+check "also after save and load" "x /bin/ash 0" "$(child)"; docker rmi cap-build-child cap-build-base >/dev/null
+file 'ONBUILD FROM x'; check "refused: ONBUILD FROM" "1" "$(own "$d" | grep -c "FROM as an ONBUILD trigger isn't allowed")"
+file 'COPY --chmod=u+q f /x'; check "refused: an unknown mode" "1" "$(own "$d" | grep -c 'invalid mode for --chmod: u+q')"
 printf '\xef\xbb\xbf# a comment\nFROM %s\nRUN echo marked >/f\n' "$IMG" >"$d/Dockerfile"
 check "a file with a byte order mark" "marked" "$(own -t cap-build-again "$d" >/dev/null; run cap-build-again cat /f; docker rmi cap-build-again >/dev/null)"
 file 'ARG X\nENV Y=${X:?we need it}'; check "a variable that must be there" "1" "$(own "$d" | grep -c 'X: we need it')"
@@ -130,9 +142,9 @@ one() { local c=$1 w=$2
   "$w" -t "cap-build-$c-$w" -f "$d/$c.$w" "$d/ctx" >"$d/$c.$w.log" || { tail -5 "$d/$c.$w.log" >"$d/$c.$w.txt"; return; }
   run "cap-build-$c-$w" sh -c "$LIST" >"$d/$c.$w.txt" 2>&1; docker rmi "cap-build-$c-$w" >/dev/null; }
 mkdir "$d/ctx"; (cd "$d/ctx" && context)
-for c in heredoc copy add mounts stage vars; do one $c own & done; wait
-for c in heredoc copy add mounts stage vars; do one $c kit & done; wait
-for c in heredoc copy add mounts stage vars; do check "same result as BuildKit: $c" "yes" "$([ "$(wc -l <"$d/$c.own.txt")" -gt 50 ] && diff "$d/$c.kit.txt" "$d/$c.own.txt" >"$d/diff" && echo yes || head -12 "$d/diff" "$d/$c.own.txt")"; done
+for c in heredoc copy add mounts stage vars forms escape; do one $c own & done; wait
+for c in heredoc copy add mounts stage vars forms escape; do one $c kit & done; wait
+for c in heredoc copy add mounts stage vars forms escape; do check "same result as BuildKit: $c" "yes" "$([ "$(wc -l <"$d/$c.own.txt")" -gt 50 ] && diff "$d/$c.kit.txt" "$d/$c.own.txt" >"$d/diff" && echo yes || head -12 "$d/diff" "$d/$c.own.txt")"; done
 }
 
 kit_() { # what a project of today needs, through buildx and Compose

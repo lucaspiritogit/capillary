@@ -183,5 +183,5 @@ pub fn config_of(i: Image, insides: Vec<str>) -> str needs { C } {
 }
 
 pub fn new_config(i: Image, insides: Vec<str>, author: str, past: Vec<Past>) -> str {
-    "{\"created\":${q(i.created)},\"author\":${q(author)},${plat_json(i.plat)},\"config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":${list(insides)}},\"history\":${std.json.encode<Vec<Past>>(past)}}"
+    "{\"created\":${q(i.created)},\"author\":${q(author)},${plat_json(i.plat)},\"config\":{\"Env\":${list(i.env)},\"Cmd\":${list(i.cmd)},\"Entrypoint\":${list(i.entrypoint)},\"WorkingDir\":${q(i.cwd)},\"User\":${q(i.user)},\"ExposedPorts\":${paths(ports_in(i))},\"Volumes\":${paths(i.volumes)},\"Labels\":${i.labels}${health_config(i.health, i.stop_signal)}${build_config(i)}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":${list(insides)}},\"history\":${std.json.encode<Vec<Past>>(past)}}"
 }

@@ -2,7 +2,7 @@
 /// after everything that went into it, so an unchanged step is simply found on disk again.
 namespace capillary
 
-struct Stage { name: str, img: Image, key: str, past: Vec<Past>, args: Vec<(str, str)>, shell: Vec<str> }
+struct Stage { name: str, img: Image, key: str, past: Vec<Past>, args: Vec<(str, str)>, built: bool = true }
 
 /// One finished line of a Dockerfile, and the texts that follow it.
 struct Line { op: str, rest: str, text: str, docs: Vec<Doc> = [] }
@@ -11,12 +11,13 @@ struct Line { op: str, rest: str, text: str, docs: Vec<Doc> = [] }
 /// tabs at the start of its lines do not.
 struct Doc { name: str, text: str, expand: bool, tabs: bool }
 
-/// `plat` is the platform that the user wants, or empty. `like` has the limits and the extra names that each step gets. `outer` has the variables that stand before the first `FROM`.
+/// `plat` is the platform that the user wants, or empty. `outer` has the variables that stand before the first `FROM`. `like` has the
+/// limits and the extra names that each step gets, and `esc` is the character that takes the meaning of the next one away.
 struct Build {
     conn: i32, id: str, dir: str, ctx: str, net: str, fresh: bool, pull: bool, like: Spec,
     given: Vec<(str, str)>, outer: Vec<(str, str)>, args: Vec<(str, str)>,
     stages: Vec<Stage>, img: Image, key: str, name: str, shell: Vec<str>, cmd_set: bool, open: bool, quiet: bool, logins: Vec<Login>,
-    past: Vec<Past> = [], plat: str = "", apart: bool = false,
+    past: Vec<Past> = [], plat: str = "", apart: bool = false, esc: u8 = 92,
 }
 
 /// Refuses something that BuildKit has, and says how to get it.
@@ -91,7 +92,9 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     if base.is_empty() || !real.starts_with("${base}/") { fail fault(400, "cannot find ${file} in the build context") }
     // Only BuildKit's client reads it, so files that it names would be in the context, and get into the image.
     if kind_of("${ctx}/${file}.dockerignore", false).is_some() { fail refer("${file}.dockerignore") }
-    let lines = parse_file(slurp(real) ?? "")?
+    let text = unmarked(slurp(real) ?? "")
+    let esc = check_head(text)?
+    let lines = parse_file(text, esc)?
     if lines.is_empty() { fail fault(400, "${file} is empty") }
 
     let given: Vec<(str, str)> = []
@@ -112,7 +115,7 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     let b = Build {
         conn, id: id.clone(), dir: dir.clone(), ctx, net, fresh: flag(r, "nocache"), pull: flag(r, "pull"), like: step_settings(r)?, given, outer: [], args: [], stages: [],
         img: blank(), key: "", name: "", shell: ["/bin/sh", "-c"], cmd_set: false, open: false, quiet: flag(r, "q"), logins: logins_in(r)?,
-        plat: asked_platform(param(r, "platform"))?,
+        plat: asked_platform(param(r, "platform"))?, esc,
     }
     // As in Docker, these are known without being named, but inside of a stage only after an ARG.
     for w in [("TARGET", plat_of(b.plat)), ("BUILD", arch())] {
@@ -136,13 +139,13 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     let n: u64 = 0
     for p in parts {
         // The place in the list is kept, because a stage can also be named by its number.
-        if !p.wanted { close_stage(mut b); b.stages.push(Stage { name: p.name.clone(), img: blank(), key: "", past: [], args: [], shell: [] }); continue }
+        if !p.wanted { close_stage(mut b); b.stages.push(Stage { name: p.name.clone(), img: blank(), key: "", past: [], args: [], built: false }); continue }
         for l in lines[p.from..p.to] {
             n = n + 1
             say(b, "Step ${n}/${total} : ${l.text}\n")
             let had = b.img.layers.len()
             step(mut b, l, n)?
-            if l.op != "FROM" && l.op != "ARG" { b.past.push(Past { created: rfc3339(C.time(0)), created_by: l.text.clone(), empty_layer: b.img.layers.len() == had }) }
+            note_line(mut b, l, had)
         }
     }
 
@@ -195,7 +198,7 @@ fn plan_stages(b: Build, lines: Vec<Line>, target: str) -> Vec<Section> needs { 
             if l.op != "ARG" { fail fault(400, "the Dockerfile must start with FROM") }
             for w in words(t, l.rest, true)? { arg(mut t, w) }
         } else {
-            for v in sources_of(l) { if v.contains("$") { parts[parts.len() - 1].unsure = true } else { parts[parts.len() - 1].needs.push(single(t, v)?) } }
+            for v in sources_of(if l.op == "ONBUILD" { line_of(l.rest)? } else { l }) { if v.contains("$") { parts[parts.len() - 1].unsure = true } else { parts[parts.len() - 1].needs.push(single(t, v)?) } }
         }
         parts[parts.len() - 1].to = i + 1
     }
@@ -240,7 +243,12 @@ const KNOWN: str = " FROM ARG ENV LABEL WORKDIR USER SHELL CMD ENTRYPOINT EXPOSE
 /// Refuses what a line asks for and the own builder does not have, before anything runs.
 fn vet(b: Build, l: Line) fails { Fault } {
     let (opts, _) = options(l.rest)
-    if l.op == "ONBUILD" { fail refer("ONBUILD") }
+    if l.op == "ONBUILD" {
+        let t = line_of(l.rest)?
+        if " ONBUILD FROM MAINTAINER ".contains(" ${t.op} ") { fail fault(400, "${if t.op == "ONBUILD" { "Chaining ONBUILD via `ONBUILD ONBUILD`" } else { "${t.op} as an ONBUILD trigger" }} isn't allowed") }
+        if !KNOWN.contains(" ${t.op} ") { fail fault(400, "unknown instruction: ${t.op}") }
+        return vet(b, t)?
+    }
     if l.op == "SHELL" && json_form(l.rest).is_none() { fail fault(400, "SHELL needs the [\"program\", \"argument\"] form") }
     if l.op == "HEALTHCHECK" { let _ = health_line(b, l.rest)? }
     for o in opts {
@@ -261,11 +269,11 @@ fn blank() -> Image {
 /// The byte order mark, which is the character U+FEFF.
 const BOM: str = "\u{feff}"
 
+/// Some editors put that in front of the text.
+fn unmarked(text: str) -> str { if text.starts_with(BOM) { sub(text, BOM.len(), text.len()) } else { text.clone() } }
+
 /// Joins continued lines, drops comments, and takes the texts behind `<<EOF` out.
-fn parse_file(whole: str) -> Vec<Line> fails { Fault } {
-    // Some editors put a mark in front of the text.
-    let text = if whole.starts_with(BOM) { sub(whole, BOM.len(), whole.len()) } else { whole.clone() }
-    check_head(text)?
+fn parse_file(text: str, esc: u8) -> Vec<Line> fails { Fault } {
     let out: Vec<Line> = []
     let cur = ""
     let all = text.lines()
@@ -275,11 +283,12 @@ fn parse_file(whole: str) -> Vec<Line> fails { Fault } {
         i = i + 1
         let t = raw.trim()
         if t.starts_with("#") || (t.is_empty() && !cur.is_empty()) { continue }
-        if t.ends_with("\\") { cur.push(if cur.is_empty() { sub(t, 0, t.len() - 1) } else { sub(raw, 0, last_backslash(raw)) }); continue }
+        if !t.is_empty() && t.byte(t.len() - 1) == esc { cur.push(if cur.is_empty() { sub(t, 0, t.len() - 1) } else { sub(raw, 0, last_byte(raw, esc)) }); continue }
         cur.push(if cur.is_empty() { t.clone() } else { raw.clone() })
         if cur.trim().is_empty() { cur = ""; continue }
         let l = line_of(cur.trim())?
         cur = ""
+        if l.op == "ONBUILD" && !docs_in(l.rest).is_empty() { fail refer("a heredoc behind ONBUILD") }
         if l.rest.contains("<<") && (l.op == "RUN" || l.op == "COPY" || l.op == "ADD") {
             let (_, tail) = options(l.rest)
             if json_form(tail).is_none() { l.docs = docs_in(tail) }
@@ -300,17 +309,22 @@ fn parse_file(whole: str) -> Vec<Line> fails { Fault } {
     out
 }
 
-/// Refuses what the comments at the start can ask for: another syntax than Docker's own, or another character than the backslash.
-fn check_head(text: str) fails { Fault } {
+/// Reads what the comments at the start can ask for. Returns the character that takes the meaning of others away, and refuses another
+/// syntax than Docker's own.
+fn check_head(text: str) -> u8 fails { Fault } {
+    let esc: u8 = 92
     for raw in text.lines() {
         let t = raw.trim()
         let eq = t.find("=") ?? 0
-        if !t.starts_with("#") || eq == 0 { return }
+        if !t.starts_with("#") || eq == 0 { return esc }
         let key = lower(sub(t, 1, eq).trim())
         let v = sub(t, eq + 1, t.len()).trim()
+        // A usual comment ends them.
+        for c in std.bytes.of_str(key) { if !std.text.is_ascii_alnum(c) { return esc } }
         if key == "syntax" && !v.contains("docker/dockerfile") { fail refer("the syntax ${v}") }
-        if key == "escape" && v != "\\" { fail refer("escape=${v}") }
+        if key == "escape" { if v != "\\" && v != "`" { fail fault(400, "invalid escape token '${v}' does not match ` or \\") }; esc = v.byte(0) }
     }
+    esc
 }
 
 fn no_tabs(s: str) -> str {
@@ -346,10 +360,10 @@ fn docs_in(s: str) -> Vec<Doc> {
     out
 }
 
-/// Where the final backslash of a continued line is.
-fn last_backslash(s: str) -> u64 {
+/// Where the character is that continues a line on the next one.
+fn last_byte(s: str, c: u8) -> u64 {
     let i = s.len()
-    while i > 0 { i = i - 1; if s.byte(i) == 92 { return i } }
+    while i > 0 { i = i - 1; if s.byte(i) == c { return i } }
     s.len()
 }
 
@@ -391,8 +405,8 @@ fn filled(b: Build, s: str, split: bool, quotes: bool) -> Vec<str> fails { Fault
         let c = d[i]
         if quote == 39 {
             if c == 39 { quote = 0 } else { cur.push_byte(c) }
-        } else if c == 92 && i + 1 < d.len() {
-            if quote == 34 && d[i + 1] != 34 && d[i + 1] != 92 && d[i + 1] != 36 { cur.push_byte(92) }
+        } else if c == b.esc && i + 1 < d.len() {
+            if quote == 34 && d[i + 1] != 34 && d[i + 1] != b.esc && d[i + 1] != 36 { cur.push_byte(b.esc) }
             i = i + 1
             cur.push_byte(d[i])
             any = true
@@ -407,7 +421,7 @@ fn filled(b: Build, s: str, split: bool, quotes: bool) -> Vec<str> fails { Fault
             let got = value(b, sub(s, from, to))
             i = to - 1
             if braces {
-                let end = closing(d, to, quotes)
+                let end = closing(d, to, quotes, b.esc)
                 if end == d.len() { fail fault(400, "missing } in: ${s}") }
                 if to == from { fail fault(400, "bad substitution in: ${s}") }
                 got = instead(b, sub(s, from, to), got, sub(s, to, end), quotes)?
@@ -427,13 +441,13 @@ fn filled(b: Build, s: str, split: bool, quotes: bool) -> Vec<str> fails { Fault
 }
 
 /// Where the brace of a variable ends. What stands in it can have quotes and variables of its own.
-fn closing(d: [u8], from: u64, quotes: bool) -> u64 {
+fn closing(d: [u8], from: u64, quotes: bool, esc: u8) -> u64 {
     let deep: u64 = 0
     let quote: u8 = 0
     let i = from
     while i < d.len() {
         let c = d[i]
-        if c == 92 && quote != 39 { i = i + 1 } else if quote == 39 { if c == 39 { quote = 0 }
+        if c == esc && quote != 39 { i = i + 1 } else if quote == 39 { if c == 39 { quote = 0 }
         } else if quotes && (c == 34 || (c == 39 && quote == 0)) { quote = if quote == c { 0 } else { c }
         } else if c == 36 && i + 1 < d.len() && d[i + 1] == 123 { deep = deep + 1; i = i + 1
         } else if c == 125 { if deep == 0 { return i }; deep = deep - 1 }
@@ -516,7 +530,8 @@ fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     let form = json_form(l.rest)
     let argv: Vec<str> = b.shell.clone()
     if form is .Some(v) { argv = v.clone() } else { argv.push(l.rest.clone()) }
-    if l.op == "FROM" { from(mut b, l.rest)?
+    if l.op == "FROM" { from(mut b, l.rest, n)?
+    } else if l.op == "ONBUILD" { b.img.onbuild.push(l.rest.clone())
     } else if l.op == "ARG" { for w in words(b, l.rest, true)? { arg(mut b, w) }
     } else if l.op == "ENV" { for p in pairs(b, l.rest)? { put_env(mut b.img.env, p.0, p.1) }
     } else if l.op == "LABEL" { for p in pairs(b, l.rest)? { b.img.labels = with_label(b.img.labels, p.0, p.1) }
@@ -524,7 +539,8 @@ fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     } else if l.op == "USER" { b.img.user = single(b, l.rest)?
     } else if l.op == "SHELL" {
         let .Some(v) = form else { fail fault(400, "SHELL needs the [\"program\", \"argument\"] form") }
-        b.shell = v
+        b.shell = v.clone()
+        b.img.shell = v
     } else if l.op == "CMD" { b.img.cmd = argv; b.cmd_set = true
     } else if l.op == "ENTRYPOINT" {
         b.img.entrypoint = argv
@@ -609,7 +625,7 @@ fn stage(b: Build, name: str) -> Option<Stage> {
 
 /// Ends the stage that is being built.
 fn close_stage(mut b: Build) {
-    if b.open { b.stages.push(Stage { name: b.name.clone(), img: b.img.clone(), key: b.key.clone(), past: b.past.clone(), args: b.args.clone(), shell: b.shell.clone() }) }
+    if b.open { b.stages.push(Stage { name: b.name.clone(), img: b.img.clone(), key: b.key.clone(), past: b.past.clone(), args: b.args.clone() }) }
     b.open = false
 }
 
@@ -626,29 +642,50 @@ fn start_of(b: Build, rest: str) -> (str, str, str) fails { Fault } {
     (w[0].clone(), if w.len() == 3 { lower(w[2]) } else { "" }, want)
 }
 
-fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
+fn from(mut b: Build, rest: str, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     close_stage(mut b)
     let (image, name, want) = start_of(b, rest)?
     b.name = name
     b.args = []
     b.shell = ["/bin/sh", "-c"]
     b.cmd_set = false
-    // As in BuildKit, a stage that goes on from another one still knows its variables and its shell.
-    if stage(b, lower(image)) is .Some(s) { b.args = s.args.clone(); b.shell = s.shell.clone() }
+    // As in BuildKit, a stage that goes on from another one still knows its variables.
+    if stage(b, lower(image)) is .Some(s) { b.args = s.args.clone() }
     if image == "scratch" { b.img = blank(); b.img.plat = noted(plat_of(want)); b.key = "scratch${b.img.plat}"; b.past = [] } else {
         let (img, key) = source(b, image, want)?
-        if waits(img.id) { fail refer("ONBUILD, which the image ${image} has,") }
         b.past = past_in(b, image, img)
+        if stage(b, lower(image)).is_none() {
+            // Older engines did not note these when they pulled an image.
+            if img.onbuild.is_empty() { img.onbuild = for_builds(img.id, "OnBuild") }
+            if img.shell.is_empty() { img.shell = for_builds(img.id, "Shell") }
+        }
         b.img = img
         b.key = key
+        if !b.img.shell.is_empty() { b.shell = b.img.shell.clone() }
     }
     b.open = true
+    let waiting = b.img.onbuild.clone()
+    b.img.onbuild = []
+    if waiting.is_empty() { return }
+    say(b, "# Executing ${waiting.len()} build trigger${if waiting.len() == 1 { "" } else { "s" }}\n")
+    let lines = [line_of(t)? for t in waiting]
+    for l in lines { vet(b, l)? }
+    for i in 0..lines.len() {
+        // Its number, by which files of this build are named, is none that a line has.
+        let had = b.img.layers.len()
+        step(mut b, lines[i], n + (i + 1) * 1000000)?
+        note_line(mut b, lines[i], had)
+    }
 }
 
-/// True if an image has instructions for the build that starts from it.
-fn waits(id: str) -> bool needs { C } {
-    let list = try { match std.json.Cursor.new(slurp(config_path(id)) ?? "{}").opt_field("config")? { .Some(c) => strings(c, "OnBuild")?, .None => [] } } catch { std.json.Bad { .. } => [] }
-    !list.is_empty()
+/// Adds a line to the history of the image. `had` is how many layers there were before it.
+fn note_line(mut b: Build, l: Line, had: u64) needs { C } {
+    if l.op != "FROM" && l.op != "ARG" { b.past.push(Past { created: rfc3339(C.time(0)), created_by: l.text.clone(), empty_layer: b.img.layers.len() == had }) }
+}
+
+/// A list in the config of a pulled image.
+fn for_builds(id: str, key: str) -> Vec<str> needs { C } {
+    try { match std.json.Cursor.new(slurp(config_path(id)) ?? "{}").opt_field("config")? { .Some(c) => strings(c, key)?, .None => [] } } catch { std.json.Bad { .. } => [] }
 }
 
 /// How an earlier stage or an image was made.
@@ -659,7 +696,8 @@ fn past_in(b: Build, name: str, img: Image) -> Vec<Past> needs { C } {
 
 /// An earlier stage, or an image, which is downloaded if needed.
 fn source(b: Build, name: str, plat: str) -> (Image, str) needs { C, std.sys.Fs } fails { Fault } {
-    if stage(b, lower(name)) is .Some(s) { return (s.img.clone(), s.key.clone()) }
+    // What stands in the file has been looked at before, but not what an image brings with it.
+    if stage(b, lower(name)) is .Some(s) { if !s.built { fail fault(400, "the image needs the stage ${name}, which this build has left out: name it in a COPY --from of your own, or build it with DOCKER_BUILDKIT=1") }; return (s.img.clone(), s.key.clone()) }
     if !b.pull { if image_for(name, plat) is .Some(i) { if all_there(i.layers)? { return (i.clone(), i.id.clone()) } } }
     say(b, "Pulling ${name}\n")
     let i = pull(name, plat, b.conn, b.logins)?
@@ -733,8 +771,9 @@ fn run_step(mut b: Build, argv: Vec<str>, net: str, m: Mounts) needs { C, std.sy
 }
 
 /// What COPY or ADD should do. `dst` is a folder if it goes `into` it. `parents` keeps the folders of each source, `open` unpacks
-/// archives, except below `own`, and `skip` has patterns of what stays out. With `dry`, nothing is copied, and only the fingerprint is taken.
-struct Haul { list: Vec<str>, dst: str = "/", into: bool = true, owner: str = "", mode: u32 = 0, parents: bool = false, open: bool = false, skip: Vec<str> = [], dry: bool = false, own: str = "" }
+/// archives, except below `own`, and `skip` has patterns of what stays out. `how` changes the mode that a file has, such as `go+rX`. With
+/// `dry`, nothing is copied, and only the fingerprint is taken.
+struct Haul { list: Vec<str>, dst: str = "/", into: bool = true, owner: str = "", mode: u32 = 0, parents: bool = false, open: bool = false, skip: Vec<str> = [], dry: bool = false, own: str = "", how: str = "" }
 
 /// COPY and ADD.
 fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
@@ -745,13 +784,11 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
     let open_all = false
     for o in opts {
         if o.0 == "from" { from = single(b, o.1)? } else if o.0 == "chown" { h.owner = single(b, o.1)? } else if o.0 == "chmod" {
-            for c in std.bytes.of_str(single(b, o.1)?) {
-                if c < 48 || c > 55 || h.mode > 511 { fail refer("--chmod with anything but a number such as 755") }
-                h.mode = h.mode * 8 + (c - 48).to_u32()
-            }
+            let text = single(b, o.1)?
+            if moded(text, 0, false) is .Some(m) { if is_number(text) { h.mode = m } else { h.how = text } } else { fail fault(400, "invalid mode for --chmod: ${text}") }
         } else if o.0 == "exclude" {
             let p = single(b, o.1)?
-            if p.starts_with("!") || p.contains("[") || p.contains("\\") { fail refer("the pattern --exclude=${p}") }
+            if p.starts_with("!") { fail refer("the pattern --exclude=${p}") }
             h.skip.push(std.path.normalize("/${p}").replace("/./", "/"))
         } else if o.0 == "parents" { h.parents = o.1 != "false"
         } else if o.0 == "checksum" { sum = single(b, o.1)?
@@ -804,7 +841,7 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
     if !from.is_empty() { let (i, _) = source(b, from, b.plat)?; layers = .Some(i.layers) }
     let hash = in_child(b.img.layers, layers, b.ctx, work, h)?
     // The older engines made new folders for root only, so what they stored for an owner or a mode is not the same.
-    let more = if h.owner.is_empty() && h.mode == 0 { "" } else { "\n${h.owner} ${h.mode}" }
+    let more = if h.owner.is_empty() && h.mode == 0 && h.how.is_empty() { "" } else { "\n${h.owner} ${h.mode}${h.how}" }
     let key = sub(sha("${b.key}\nCOPY\n${h.dst}\n${h.into}\n${hash}${more}"), 7, 39)
     if all_there([key.clone()])? { say(b, " ---> Using cache\n") } else { keep(mut b, key, "${work}/upper")? }
     b.key = key.clone()
@@ -825,7 +862,48 @@ fn file_sum(path: str) -> str needs { C } fails { Fault } {
 }
 
 /// `keep` leaves every file with the owner it has. `skip` has patterns of what stays out, and with `dry` nothing is written.
-struct Copier { hash: std.crypto.Sha256, uid: u32, gid: u32, mode: u32, keep: bool = false, skip: Vec<str> = [], dry: bool = false }
+struct Copier { hash: std.crypto.Sha256, uid: u32, gid: u32, mode: u32, keep: bool = false, skip: Vec<str> = [], dry: bool = false, how: str = "" }
+
+/// The mode that a copy gets.
+fn Copier.perm(c: Copier, old: u32, dir: bool) -> u32 { if c.mode != 0 { c.mode } else if c.how.is_empty() { old } else { moded(c.how, old, dir) ?? old } }
+
+fn is_number(s: str) -> bool { std.bytes.of_str(s).all({ c => c >= 48 && c < 56 }) }
+
+/// The mode after a change such as `755`, `u=rwX,go=rX` or `+x`, or nothing if that makes no sense. As in BuildKit, there is no umask
+/// that would take something away.
+fn moded(how: str, old: u32, dir: bool) -> Option<u32> {
+    if how.is_empty() { return .None }
+    let d = std.bytes.of_str(how)
+    if is_number(how) {
+        let n: u32 = 0
+        for c in d { n = n * 8 + (c - 48).to_u32(); if n > 4095 { return .None } }
+        return .Some(n)
+    }
+    let m = old
+    for part in how.split(",") {
+        let p = std.bytes.of_str(part)
+        let i: u64 = 0
+        // Whose bits: the user's, the group's and those of others, with the three above them.
+        let who: u32 = 0
+        while i < p.len() && "ugoa".contains(sub(part, i, i + 1)) { who = who | (if p[i] == 117 { 2496 } else if p[i] == 103 { 1080 } else if p[i] == 111 { 519 } else { 4095 }); i = i + 1 }
+        if who == 0 { who = 4095 }
+        if i == p.len() { return .None }
+        while i < p.len() {
+            let op = p[i]
+            if op != 43 && op != 45 && op != 61 { return .None }
+            i = i + 1
+            let bits: u32 = 0
+            while i < p.len() && p[i] != 43 && p[i] != 45 && p[i] != 61 {
+                let c = p[i]
+                bits = bits | (if c == 114 { 292 } else if c == 119 { 146 } else if c == 120 { 73 } else if c == 88 { if dir || m & 73 != 0 { 73 } else { 0 }
+                    } else if c == 115 { 3072 } else if c == 116 { 512 } else if c == 117 { (m >> 6 & 7) * 73 } else if c == 103 { (m >> 3 & 7) * 73 } else if c == 111 { (m & 7) * 73 } else { return .None })
+                i = i + 1
+            }
+            if op == 45 { m = m & ~(bits & who) } else { m = (if op == 61 { m & ~who } else { m }) | (bits & who) }
+        }
+    }
+    .Some(m)
+}
 
 /// Does the copying in a process whose file system is the image itself, so links in either
 /// place cannot lead to the host's files. Returns a fingerprint of everything copied.
@@ -869,7 +947,7 @@ fn copy_all(layers: Vec<str>, from: Option<Vec<str>>, ctx: str, work: str, h: Ha
     if h.open { limit_memory()? }
 
     // As in BuildKit, files of another stage keep their owner.
-    let c = Copier { hash: std.crypto.Sha256.new(), uid: 0, gid: 0, mode: h.mode, keep: from.is_some() && h.owner.is_empty(), skip: h.skip.clone(), dry: h.dry }
+    let c = Copier { hash: std.crypto.Sha256.new(), uid: 0, gid: 0, mode: h.mode, keep: from.is_some() && h.owner.is_empty(), skip: h.skip.clone(), dry: h.dry, how: h.how.clone() }
     if !h.owner.is_empty() {
         let parts = h.owner.split(":")
         let .Some(u) = named("/etc/passwd", parts[0]) else { fail fault(400, "unable to find user ${parts[0]}") }
@@ -885,11 +963,11 @@ fn copy_all(layers: Vec<str>, from: Option<Vec<str>>, ctx: str, work: str, h: Ha
     for s in h.list {
         let cut = if h.parents { s.find("/./") ?? 0 } else { 0 }
         let base = std.path.normalize("/${sub(s, 0, cut)}")
-        if h.parents && (base.contains("*") || base.contains("?")) { fail refer("COPY --parents with a pattern in front of /./") }
+        if h.parents && is_pattern(base) { fail refer("COPY --parents with a pattern in front of /./") }
         let clean = std.path.normalize("/${s}")
-        if h.parents && s.contains("**") { fail refer("COPY --parents with **") }
-        let hits = glob("", sub(clean, 1, clean.len()))
-        if hits.is_empty() { if s.contains("[") { fail refer("COPY with a pattern such as [a-z]") }; fail fault(400, "${s}: no such file or directory in the build context") }
+        let hits = glob("", sub(clean, 1, clean.len()), h.parents)
+        // As in BuildKit, a pattern may match nothing: `COPY package.json yarn.lock* ./` works without the second file.
+        if hits.is_empty() && !is_pattern(s) { fail fault(400, "${s}: no such file or directory in the build context") }
         for hit in hits { found.push((hit.clone(), if base == "/" { 0 } else { base.len() })) }
     }
     if found.len() > 1 && !h.into { fail fault(400, "with more than one source, the destination must end with /") }
@@ -913,11 +991,11 @@ fn copy_all(layers: Vec<str>, from: Option<Vec<str>>, ctx: str, work: str, h: Ha
                 make_place(c, h.dst)?
                 tree_copy(mut c, if f.is_empty() { "." } else { f.clone() }, h.dst)?
             } else if h.open && !f.starts_with("${h.own}/") && is_archive(f)? {
-                if !h.owner.is_empty() || h.mode != 0 { fail refer("ADD --chown or --chmod with an archive") }
+                if h.mode != 0 || !h.how.is_empty() { fail refer("ADD --chmod with an archive") }
                 make_place(c, h.dst)?
                 let fd = must(try C.open(z(f), O_RDONLY | O_CLOEXEC, 0), "read ${f}")?
                 c.hash.update("X${h.dst}\n${file_sum(f)?}\n")
-                let _ = unpack_from(fd, Layer { mediaType: "", digest: "", size: 0 }, h.dst, false, -1)?
+                let _ = unpack_from(fd, Layer { mediaType: "", digest: "", size: 0 }, h.dst, false, -1, if h.owner.is_empty() { [] } else { [c.uid, c.gid] })?
                 let _ = C.close(fd)
             } else {
                 let dir = if kind_of(h.dst, true) is .Some(t) { t is .Dir } else { false }
@@ -933,7 +1011,8 @@ fn copy_all(layers: Vec<str>, from: Option<Vec<str>>, ctx: str, work: str, h: Ha
     hex(out)
 }
 
-/// Makes the destination and the folders above it. As in Docker, new ones belong to the user of `--chown` and get the mode of `--chmod`.
+/// Makes the destination and the folders above it. As in Docker, new ones belong to the user of `--chown` and get the mode of
+/// `--chmod`, if that is a number.
 fn make_place(c: Copier, path: str) needs { C } fails { Fault } {
     let at: u64 = 1
     while at <= path.len() && !c.dry {
@@ -1024,33 +1103,29 @@ fn kind_of(path: str, through: bool) -> Option<std.sys.FileKind> needs { std.sys
     .None
 }
 
-/// Expands `*` and `?` one folder at a time.
-fn glob(base: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+fn is_pattern(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") }
+
+/// Expands patterns one folder at a time. With `deep`, `**` stands for any number of folders.
+fn glob(base: str, pattern: str, deep: bool) -> Vec<str> needs { std.sys.Fs } {
     if pattern.is_empty() { return [base.clone()] }
     let cut = pattern.find("/") ?? pattern.len()
     let part = sub(pattern, 0, cut)
     let rest = if cut < pattern.len() { sub(pattern, cut + 1, pattern.len()) } else { "" }
     let out: Vec<str> = []
-    if !part.contains("*") && !part.contains("?") {
+    if !is_pattern(part) {
         let path = if base.is_empty() { part } else { "${base}/${part}" }
         if kind_of(path, false).is_none() { return [] }
-        return glob(path, rest)
+        return glob(path, rest, deep)
     }
+    let any = deep && part == "**"
+    // At the end, it means all that is there.
+    if any && !rest.is_empty() { out = glob(base, rest, deep) }
     let names: Vec<str> = []
     let entries = (try std.sys.Fs.list(if base.is_empty() { "." } else { base.clone() })).ok() ?? []
-    for e in entries { if like(e.name, 0, part, 0) { names.push(e.name.clone()) } }
+    for e in entries { if if any { rest.is_empty() || e.kind is .Dir } else { shaped(e.name, 0, part, 0) } { names.push(e.name.clone()) } }
     names.sort()
-    for n in names { for h in glob(if base.is_empty() { n.clone() } else { "${base}/${n}" }, rest) { out.push(h.clone()) } }
+    for n in names { for h in glob(if base.is_empty() { n.clone() } else { "${base}/${n}" }, if any && !rest.is_empty() { pattern } else { rest }, deep) { out.push(h.clone()) } }
     out
-}
-
-fn like(s: str, i: u64, p: str, j: u64) -> bool {
-    if j == p.len() { return i == s.len() }
-    if p.byte(j) == 42 {
-        for k in i..s.len() + 1 { if like(s, k, p, j + 1) { return true } }
-        return false
-    }
-    i < s.len() && (p.byte(j) == 63 || p.byte(j) == s.byte(i)) && like(s, i + 1, p, j + 1)
 }
 
 fn tree_copy(mut c: Copier, from: str, to: str) needs { C, std.sys.Fs } fails { Fault } { part_copy(mut c, from, to, "")? }
@@ -1071,7 +1146,7 @@ fn part_copy(mut c: Copier, from: str, to: str, at: str) needs { C, std.sys.Fs }
 /// Makes a folder like another one, without what is in it.
 fn folder_copy(mut c: Copier, a: str, b: str) needs { C, std.sys.Fs } fails { Fault } {
     let st = try { std.sys.Fs.lstat(a)? } catch { std.sys.IoError { .. } => fail fault(400, "cannot read ${a}") }
-    let perm = if c.mode != 0 { c.mode } else { st.mode.to_u32() & 4095 }
+    let perm = c.perm(st.mode.to_u32() & 4095, true)
     if c.keep { let o = owner_of(a)?; c.uid = o.0; c.gid = o.1 }
     c.hash.update("D${b}\n${perm} ${c.uid} ${c.gid}\n")
     if c.dry { return }
@@ -1104,7 +1179,7 @@ fn file_copy(mut c: Copier, from: str, to: str, through: bool) needs { C, std.sy
         if c.dry { return }
         let _ = must(try C.symlink(z(target), z(to)), "link ${to}")?
     } else if st.kind is .File {
-        let perm = if c.mode != 0 { c.mode } else { st.mode.to_u32() & 4095 }
+        let perm = c.perm(st.mode.to_u32() & 4095, false)
         c.hash.update("F${to}\n${perm} ${c.uid} ${c.gid} ${st.len}\n")
         let a = must(try C.open(z(from), O_RDONLY | O_CLOEXEC, 0), "read ${from}")?
         let b = if c.dry { -1 } else { must(try C.open(z(to), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384), "create ${to}")? }
@@ -1122,7 +1197,7 @@ fn file_copy(mut c: Copier, from: str, to: str, through: bool) needs { C, std.sy
     } else { fail fault(400, "${from} is a special file and cannot be copied") }
     if !(st.kind is .Symlink) {
         let _ = must(try C.lchown(z(to), c.uid, c.gid), "chown ${to}")?
-        let _ = must(try C.chmod(z(to), if c.mode != 0 { c.mode } else { st.mode.to_u32() & 4095 }), "chmod ${to}")?
+        let _ = must(try C.chmod(z(to), c.perm(st.mode.to_u32() & 4095, false)), "chmod ${to}")?
         // Links in the source can only lead to files that are there too.
         copy_attrs(mut c, if through { std.sys.Fs.resolve(from) ?? from } else { from }, to)?
     } else { let _ = must(try C.lchown(z(to), c.uid, c.gid), "chown ${to}")? }
