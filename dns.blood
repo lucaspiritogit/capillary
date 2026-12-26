@@ -74,8 +74,15 @@ fn serve_all(door: i32) needs { C, std.sys.Fs } {
     let _ = (try spit(NAMER, "${C.getpid()}")).ok()
     let home = C.open(z("/proc/self/ns/net"), O_RDONLY | O_CLOEXEC, 0) ?? -1
     let all: Vec<Served> = []
-    // Usually nobody is there yet. If an earlier server was killed, this one takes over.
-    for id in running() { if asks(id) { if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c) } } }
+    // Usually nobody is there yet. If an earlier server was killed, this one takes over, as soon as those who worked for it have let go
+    // of the port.
+    for id in running() {
+        for _ in 0..10u32 {
+            if !asks(id) { break }
+            if (try serve_one(id, pid_of(id), home)) is .Ok(c) { all.push(move c); break }
+            let _ = C.usleep(10000)
+        }
+    }
     let me = C.getpid()
     let buf: [u8; 4096] = [0; 4096]
     loop {
