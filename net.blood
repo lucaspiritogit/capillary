@@ -10,7 +10,8 @@ const NEWNET: i32 = 0x40000000
 /// Exists while this run of the daemon has the bridges set up.
 pub const NET_READY: str = "/run/capillary.net"
 /// Exists while there may be bridges and rules, also those of an engine that crashed. Says what else was changed: `4` and `6` if
-/// forwarding was turned on, and `six` if there are rules for IPv6.
+/// forwarding was turned on, and `six` if there are rules for IPv6. `legacy` says that `iptables` is the older one, whose changes the
+/// kernel tells nobody.
 const CHANGED: str = "/run/capillary.rules"
 /// A file here for each address that a container has or had says that the kernel may still know connections of that container. It goes
 /// when they are forgotten, after the end of the container. That takes about 10 ms, so a start only does it if nobody has yet.
@@ -40,6 +41,8 @@ nat A POSTROUTING -j CAPILLARY
 nat A PREROUTING ! -s fe80::/10 -m addrtype --dst-type LOCAL -j CAPILLARY-PORTS
 nat A OUTPUT ! -s fe80::/10 ! -d ::1/128 -m addrtype --dst-type LOCAL -j CAPILLARY-PORTS
 "
+
+fn hooks(six: bool) -> str needs { C } { if six { HOOKS6 } else if on_mac() { "${HOOKS}${HOOKS_MAC}" } else { HOOKS } }
 
 fn bridge_of(n: Net) -> str { if n.name == "bridge" { "capillary0" } else { "capn-${sub(n.id, 0, 10)}" } }
 
@@ -82,7 +85,9 @@ pub fn write_ports() needs { C, std.sys.Fs } fails { Fault } {
     if has_six() { restore("*nat\n${all_port_rules(true)}COMMIT\n", true)? }
 }
 
-fn has_six() -> bool needs { C } { "\n${slurp(CHANGED) ?? ""}".contains("\nsix\n") }
+fn has_changed(what: str) -> bool needs { C } { "\n${slurp(CHANGED) ?? ""}".contains("\n${what}\n") }
+
+fn has_six() -> bool needs { C } { has_changed("six") }
 
 fn restore(rules: str, six: bool) needs { C } fails { Fault } {
     tool([if six { "ip6tables-restore" } else { "iptables-restore" }, "-w", "--noflush"], rules, 0, [])?
@@ -155,6 +160,7 @@ for t in ip iptables-restore ${if six { "ip6tables-restore" } else { "" }}; do c
 six() { [ ! -d /proc/sys/net/ipv6/conf/$$1 ] || { echo 0 >/proc/sys/net/ipv6/conf/$$1/accept_ra; echo 0 >/proc/sys/net/ipv6/conf/$$1/accept_dad; echo $$2 >/proc/sys/net/ipv6/conf/$$1/disable_ipv6; }; }
 hooks() { while read -r t a r; do $$1 -w -t $$t -C $$r 2>/dev/null || $$1 -w -t $$t -$$a $$r; done; }
 : >>${CHANGED}
+grep -qx legacy ${CHANGED} || case $$(iptables -V) in *nf_tables*) ;; *) echo legacy >>${CHANGED};; esac
 ip -batch - <<'E'
 ${links}E
 iptables-restore -w --noflush <<'E'
@@ -165,7 +171,7 @@ if [ \"$$(cat /proc/sys/net/ipv4/ip_forward)\" = 0 ]; then
     echo 1 >/proc/sys/net/ipv4/ip_forward
 fi
 hooks iptables <<'E'
-${HOOKS}${if on_mac() { HOOKS_MAC } else { "" }}E
+${hooks(false)}E
 ${settings}"
     // As a router, this computer would no longer take its own way out from the network. With the value 2 it still does.
     if six { script.push("grep -qx six ${CHANGED} || echo six >>${CHANGED}
@@ -180,12 +186,111 @@ if [ \"$$(cat /proc/sys/net/ipv6/conf/all/forwarding)\" = 0 ]; then
     echo 1 >/proc/sys/net/ipv6/conf/all/forwarding
 fi
 hooks ip6tables <<'E'
-${HOOKS6}E
+${hooks(true)}E
 ") }
     tool(["sh", "-c", script], "", 0, [])?
     for id in running() { allow_local(id) }
     mkdirs(USED)
     spit(NET_READY, "1")?
+}
+
+// ---- After somebody else changed the firewall
+
+/// Makes the kernel match the networks on disk again if another program has taken away some of the rules, as `nft flush ruleset` and many
+/// firewall scripts do. Nothing is taken away for that, not even for a moment. Runs under the network lock.
+fn repair_nets() needs { C, std.sys.Fs } fails { Fault } {
+    let nets = [n.clone() for n in all_nets() if !n.subnet.is_empty()]
+    if rules_there(nets, false) && (!has_six() || rules_there(nets, true)) { return }
+    // Without this, whoever can reach this computer could pass through it until the rules are back.
+    for v in [("4", "iptables"), ("6", "ip6tables")] { if has_changed(v.0) { tool([v.1, "-w", "-P", "FORWARD", "DROP"], "", 0, [])? } }
+    setup_nets()?
+}
+
+/// True if none of the engine's rules is missing. There can be more for a moment, of a container that has just ended.
+fn rules_there(nets: Vec<Net>, six: bool) -> bool needs { C, std.sys.Fs } {
+    let there = (try hear_tool([if six { "ip6tables-save" } else { "iptables-save" }], "", 0, [])).ok() ?? ""
+    let own: u64 = 0
+    let leads: u64 = 0
+    for l in there.lines() { if l.starts_with("-A CAPILLARY") { own = own + 1 } else if l.starts_with("-A ") && l.contains("-j CAPILLARY") { leads = leads + 1 } }
+    let want: u64 = 0
+    for l in all_rules(nets, six).lines() { if l.starts_with("-A ") { want = want + 1 } }
+    own >= want && leads >= hooks(six).lines().len()
+}
+
+/// The daemon's watch over the rules. The kernel reports changes at `line`. `due` is when to look, or -1, `rest` a time before which
+/// not to, and `pid` the process that does.
+pub struct Guard { line: i32 = -1, due: i64 = -1, rest: i64 = 0, pid: i32 = 0 }
+
+pub fn new_guard() -> Guard needs { C } {
+    // A netlink socket for netfilter, which does not wait.
+    let line = C.socket(16, 3 | O_CLOEXEC | 2048, 12) ?? -1
+    // The address has the family, two empty bytes, a number that the kernel picks, and one bit for each group. This is that of nftables.
+    let at: [u8; 12] = [16, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0]
+    if (try C.bind(line, at)).is_err() { let _ = C.close(line); return Guard {} }
+    Guard { line }
+}
+
+/// Reads what the kernel has reported. The check comes a little later, because whoever changes the firewall is often not done yet.
+pub fn hear_rules(mut g: Guard) needs { C } {
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        let lost = false
+        match (try C.read(g.line, mut buf)) {
+            .Ok(n) => {
+                let at: u64 = 0
+                while at + 20 <= n.to_u64() {
+                    let size = number_at(buf, at, 4)
+                    if size < 20 || at + size > n.to_u64() { break }
+                    lost = lost || takes_away(buf[at..at + size])
+                    at = at + (size + 3) / 4 * 4
+                }
+            },
+            // 105 is for more than there was room for.
+            .Err(e) => { if e.code != 105 { return }; lost = true },
+        }
+        if lost && g.due < 0 { g.due = now_ms() + 300 }
+    }
+}
+
+/// True for a message that a table is gone, or a chain or rule in a place that matters here. Other programs change theirs all the time.
+fn takes_away(d: [u8]) -> bool {
+    let what = number_at(d, 4, 2)
+    if what == 0xa02 { return true }
+    if what != 0xa05 && what != 0xa08 { return false }
+    let (from, to) = attribute(d, 20, d.len(), if what == 0xa05 { 3 } else { 2 })
+    // It ends with a zero.
+    let chain = if to > from { std.text.from_utf8_lossy(d[from..to - 1]) } else { "" }
+    chain.starts_with("CAPILLARY") || " FORWARD PREROUTING POSTROUTING OUTPUT ".contains(" ${chain} ")
+}
+
+/// Has a process of its own check the rules when that is due, at most once a second. Returns after how many milliseconds to call this
+/// again, or -1.
+pub fn guard_nets(mut g: Guard, me: i32) -> i64 needs { C, std.sys.Fs } {
+    if g.due < 0 || g.pid != 0 { return -1 }
+    let wait = std.num.max<i64>(g.due, g.rest) - now_ms()
+    if wait > 0 { return wait }
+    g.due = -1
+    // Without networks, there are no rules yet.
+    if !exists(NET_READY) { return -1 }
+    g.rest = now_ms() + 1000
+    let kid = C.fork() ?? -1
+    if kid == 0 {
+        end_with(me)
+        close_rest(-1, -1, -1)
+        reset_signals()
+        let why = try { let _ = lock_nets()?; if exists(NET_READY) { repair_nets()? }; "" } catch { Fault { msg, .. } => msg }
+        if !why.is_empty() { let _ = (try write_all(2, "capillary: could not repair the firewall rules: ${why}\n")).ok() }
+        C.exit_now(if why.is_empty() { 0 } else { 1 })
+    }
+    if kid > 0 { g.pid = kid }
+    -1
+}
+
+/// Called when any child of the daemon has ended. One that failed would only fail again at once.
+pub fn guard_free(mut g: Guard, pid: i32, broke: bool) needs { C } {
+    if pid != g.pid { return }
+    g.pid = 0
+    if broke { g.rest = now_ms() + 30000; g.due = now_ms() }
 }
 
 /// Lets connections from this computer to its own 127.0.0.1 be led to a container with published ports. Only its networks get this.
@@ -206,7 +311,7 @@ pub fn drop_nets() needs { C, std.sys.Fs } {
 }
 exec 2>/dev/null
 drop iptables 4 '*mangle\n:CAPILLARY -\n-X CAPILLARY\nCOMMIT\n*filter\n:CAPILLARY -\n:CAPILLARY-LATE -\n-X CAPILLARY\n-X CAPILLARY-LATE\nCOMMIT\n*nat\n:CAPILLARY -\n:CAPILLARY-PORTS -\n:CAPILLARY-LOCAL -\n-X CAPILLARY\n-X CAPILLARY-PORTS\n-X CAPILLARY-LOCAL\nCOMMIT\n*raw\n:CAPILLARY -\n-X CAPILLARY\nCOMMIT\n' /proc/sys/net/ipv4/ip_forward <<'E'
-${HOOKS}${if on_mac() { HOOKS_MAC } else { "" }}E
+${hooks(false)}E
 grep -qx six ${CHANGED} && drop ip6tables 6 '*mangle\n:CAPILLARY -\n-X CAPILLARY\nCOMMIT\n*filter\n:CAPILLARY -\n:CAPILLARY-LATE -\n-X CAPILLARY\n-X CAPILLARY-LATE\nCOMMIT\n*nat\n:CAPILLARY -\n:CAPILLARY-PORTS -\n-X CAPILLARY\n-X CAPILLARY-PORTS\nCOMMIT\n' /proc/sys/net/ipv6/conf/all/forwarding <<'E'
 ${HOOKS6}E
 sed -n 's/^ra //p' ${CHANGED} | while read -r f; do [ \"$$(cat $$f)\" != 2 ] || echo 1 >$$f; done
@@ -219,8 +324,11 @@ pub fn bridged(s: Spec) -> bool { own_net(s) && s.net != "none" }
 
 pub fn own_net(s: Spec) -> bool { s.net != "host" && !s.net.starts_with("container:") }
 
-/// Runs a tool, in the network of process `inside` if that is not 0. Before that, writes kernel settings there, given as path and value.
-fn tool(argv: Vec<str>, input: str, inside: i32, settings: Vec<(str, str)>) needs { C } fails { Fault } {
+fn tool(argv: Vec<str>, input: str, inside: i32, settings: Vec<(str, str)>) needs { C } fails { Fault } { let _ = hear_tool(argv, input, inside, settings)? }
+
+/// Runs a tool, in the network of process `inside` if that is not 0, and returns what it says. Before that, writes kernel settings there,
+/// given as path and value.
+fn hear_tool(argv: Vec<str>, input: str, inside: i32, settings: Vec<(str, str)>) -> str needs { C } fails { Fault } {
     let give = Pair { r: 0, w: 0 }
     let take = Pair { r: 0, w: 0 }
     let _ = must(try C.pipe2(mut give, O_CLOEXEC), "pipe")?
@@ -248,6 +356,7 @@ fn tool(argv: Vec<str>, input: str, inside: i32, settings: Vec<(str, str)>) need
     let said = (read_fd(take.r).to_str() ?? "").trim().clone()
     let _ = C.close(take.r)
     if finish(pid) != 0 { fail fault(500, "could not set up the container network: ${said}. --network host and --network none work without it.") }
+    said
 }
 
 /// Connects a container to networks, right before it starts or, if it is not `new`, while it runs.
@@ -256,14 +365,16 @@ pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32, new: bool) needs { C, std.s
     defer { let _ = C.close(lock) }
     // After its end, nobody would take its rules away again.
     if pid_of(s.id) != pid { fail fault(409, "container ${s.name} was stopped while it started") }
-    if !exists(NET_READY) { setup_nets()? }
+    if !exists(NET_READY) { setup_nets()? } else if has_changed("legacy") { repair_nets()? }
     for e in to { attach(s, e, pid)? }
     for e in to { if custom(e.net) { serve_names(pid)?; break } }
     let ports = ports_of(s.id)
     if ports.len() > 0 {
         allow_local(s.id)
         if new {
-            for six in [false, true] { let rules = port_rules(s.id, six); if !rules.is_empty() { restore("*nat\n${rules}COMMIT\n", six)? } }
+            let done = try { for six in [false, true] { let rules = port_rules(s.id, six); if !rules.is_empty() { restore("*nat\n${rules}COMMIT\n", six)? } } }
+            // Somebody has just taken the chains away. This also writes the rules for this container.
+            if done.is_err() { repair_nets()? }
         } else { write_ports()? }
     }
     let used: Vec<str> = []

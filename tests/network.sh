@@ -13,7 +13,7 @@ check() { # name, wanted, got
   if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1"; echo "  wanted: $2"; echo "  got:    $3"; fi; }
 until_() { local v; for _ in $(seq $((50*SLOW))); do v=$(eval "$1"); [ "$v" == "$2" ] && break; sleep .1; done; echo "$v"; }
 d=$(mktemp -d); O=capnet # the namespace that is the other computer
-tidy() { kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
+now=; tidy() { [ "$now" ] && pick "${now%/*}" -nft; kill $(jobs -p) 2>/dev/null; ip link del capo0 2>/dev/null; ip netns del $O 2>/dev/null; rm -rf "${d:?}"; }
 trap tidy EXIT
 six=; [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" == 0 ] && six=1
 
@@ -233,6 +233,24 @@ s=$(date +%s%N); t start capt-k >/dev/null
 check "and the next start is quick" "true yes" "$(docker inspect -f '{{.State.Running}}' capt-k) $([ $((($(date +%s%N)-s)/1000000)) -lt $((2000*SLOW)) ] && echo yes)"
 t rm -f capt-k >/dev/null
 
+# ---- Another program clears the firewall
+who capt-f1 "80 81" --network capt-a -p 18200:80 -p 127.0.0.1:18201:81 >/dev/null; who capt-f2 80 --network capt-b >/dev/null; listens capt-f1 81; listens capt-f2 80
+answers() { echo "$(away tcp/$H4/18200) $(here tcp/127.0.0.1/18201 | cut -d' ' -f2) $(away tcp/$H4/18201) $(in_ capt-f1 tcp/$(addr capt-f2 capt-b)/80) $(iptables -S FORWARD | head -1)"; }
+own() { rules | sort; }
+own >"$d/full"; good="198.18.7.2 80 81 - - $(iptables -S FORWARD | head -1)"
+check "before the firewall is cleared" "$good" "$(answers)"
+for how in "iptables -F" "iptables -t nat -F" "ip6tables -F" "iptables -t raw -D PREROUTING -j CAPILLARY" "nft flush ruleset"; do
+  [ $six ] || [ "${how%% *}" != ip6tables ] || continue
+  command -v ${how%% *} >/dev/null || { echo "skipped: $how, which is not installed here"; continue; }
+  $how; s=$(date +%s%N); left=$(until_ 'own | diff "$d/full" -' ""); ms=$((($(date +%s%N)-s)/1000000))
+  check "$how"                   "$good yes" "$(answers) $([ $ms -lt $((2000*SLOW)) ] && echo yes)$left"
+  who capt-f3 80 --network capt-a -p 18202:80 >/dev/null; listens capt-f3 80
+  check "a new port after that"  "198.18.7.2 80" "$(away tcp/$H4/18202)"; t rm -f capt-f3 >/dev/null; until_ 'own | diff "$d/full" -' "" >/dev/null
+done
+sleep $((2*SLOW)); turns() { sed -n 's/^voluntary_ctxt_switches:\t//p' "/proc/$pid/status"; }
+s=$(turns); sleep 5; check "an idle engine sleeps" "$s" "$(turns)"
+t rm -f capt-f1 capt-f2 >/dev/null
+
 if [ $six ]; then
   left=$((relayed + 12*SLOW - $(date +%s))); [ $left -gt 0 ] && sleep $left
   check "a relay ends when nobody uses it" "gone 80" "$([ -d "/proc/$relay" ] || echo gone) $(here tcp/::1/18160 | cut -d' ' -f2)"
@@ -284,6 +302,15 @@ stop KILL; check "a crash leaves rules" "yes" "$([ "$( (iptables-save) | grep -c
 start; check "the next start removes them" "" "$(rules | diff "$d/before" - )"
 t run -d --name capt-11 -p 18150:80 "$IMG" sleep 99 >/dev/null; docker network create $v6 capt-z >/dev/null; stop TERM
 check "a stop leaves nothing"    "" "$(rules | diff "$d/before" -)"
+# The kernel does not report what the older tool changes, so the next start looks.
+pick() { for x in iptables ip6tables; do update-alternatives --set $x "$1/$x$2"; done >/dev/null 2>&1; }
+now=$(readlink /etc/alternatives/iptables 2>/dev/null)
+if [ "${now##*/}" == iptables-nft ] && iptables-legacy -t nat -S >/dev/null 2>&1 && pick "${now%/*}" -legacy; then
+  start; t run -d --name capt-l1 --network capt-a -p 18210:80 "$IMG" sleep 99 >/dev/null; rules | sort >"$d/full"
+  iptables -F; iptables -t nat -F; t run -d --name capt-l2 --network capt-a "$IMG" sleep 99 >/dev/null
+  check "iptables-legacy: the next start repairs it" "0 " "$(grep -c CAPILLARY "$d/full" | grep -cx 0) $(rules | sort | diff "$d/full" -)"
+  stop TERM; pick "${now%/*}" -nft; now=
+else now=; echo "skipped: iptables-legacy, which does not work here"; fi
 start; check "containers ended with it" "exited" "$(docker inspect -f '{{.State.Status}}' capt-11)"
 docker rm -f $(docker ps -aq -f name=capt-) >/dev/null 2>&1; docker network rm capt-a capt-4 capt-c capt-z >/dev/null 2>&1; docker rmi capt-image >/dev/null 2>&1
 echo "$pass passed, $fail failed"; [ $fail == 0 ]

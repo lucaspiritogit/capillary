@@ -102,7 +102,7 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
     let leave: i64 = -1
     while true {
         if guests.len() >= 64 { guests = guests.filter({ p => (try C.kill(p, 0)).is_ok() }) }
-        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door)]
+        let set: Vec<PollFd> = [pollfd(door), pollfd(bell), pollfd(if guests.len() < 64 { page } else { -1 }), pollfd(plans), pollfd(desk.door), pollfd(desk.guard.line)]
         let fixed = set.len()
         watch_doors(desk, mut set)
         let nap: i64 = if next < 0 { -1 } else { std.num.clamp<i64>(next - now_ms(), 0, 2147483647) }
@@ -118,12 +118,15 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             for i in 0..n.to_u64() / 128 { if buf[i * 128] != 17 { leave = if leave < 0 { say_stop(); now_ms() + 10000 } else { now_ms() } } }
             reap(mut desk, me)
         }
+        if set[5].revents != 0 { hear_rules(mut desk.guard) }
         answer_doors(mut desk, set, fixed, me)
         later = pass_on(mut desk)
         let rest = door_rest(desk)
         if rest >= 0 && (later < 0 || rest < later) { later = rest }
         let ends = write_late(mut desk)
         if ends >= 0 && (later < 0 || ends < later) { later = ends }
+        let look = if leave < 0 { guard_nets(mut desk.guard, me) } else { -1 }
+        if look >= 0 && (later < 0 || look < later) { later = look }
         if leave >= 0 {
             let up = running()
             if up.is_empty() && (desk.held.is_empty() || now_ms() > leave) && desk.doors.is_empty() { break }
@@ -150,6 +153,8 @@ fn daemon() -> () needs { C, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Fa
             let _ = C.close(conn)
         }
     }
+    // One that is just repairing the rules would put them back.
+    if desk.guard.pid > 0 { let _ = finish(desk.guard.pid) }
     drop_nets()
     let _ = (try C.unlink(z(SOCK))).ok()
 }

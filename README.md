@@ -103,7 +103,7 @@ Each container gets its own address on a private network, internet access, and t
 - **The container sees who connects:** the kernel passes the packets on, so the client's address stays. There are two exceptions. Connections from this computer come from the network's gateway address, as in Docker. So do IPv6 clients of a container that has only an IPv4 address, because the engine has to translate for them.
 - **A port that is taken** gives an error, and the container does not start.
 - **Your firewall may not apply.** As in Docker, published ports are open to other computers even if `ufw` or `firewalld` blocks them. Use `127.0.0.1` for what should stay on this computer.
-- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed.
+- **The engine's own firewall rules** are in chains called `CAPILLARY`. They go away when the engine stops, and are cleaned up at the next start if it was killed. If another program takes them away, for example with `nft flush ruleset` or `iptables -F`, the engine writes them again within a second. With the older `iptables-legacy`, whose changes the kernel does not report, that happens when the next container starts.
 - **Next to Docker,** both engines keep their containers apart. A container of one reaches the published ports of the other, and nothing else there.
 
 On a network that you make, containers find each other by name:
@@ -534,7 +534,6 @@ In the calls that are there, these settings are refused by name:
 
 - **BuildKit does not see images that are only in Capillary.** It runs in a container of its own, so a `FROM my-base` that you built or loaded fails there with `pull access denied`. Capillary's own builder uses them: `DOCKER_BUILDKIT=0`, which `capillary build` sets. With Docker, both work.
 - `docker images` and `image inspect` show the size of the download, and not that of the unpacked files. `docker system df` shows real sizes.
-- If another program clears the whole firewall, published ports and the separation of networks are gone until Capillary is started again.
 - Rebuilding an image does not notice that a file downloaded by a `RUN` step has changed. Use `--no-cache`.
 - A container that is only on `--internal` networks cannot reach the published ports of other containers.
 - On a Mac, a container does not see the address of a client, but the one of its network's gateway.
