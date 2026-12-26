@@ -50,6 +50,7 @@ pub fn open_socket(conn: i32, r: Req, typed: bool, mut carry: std.bytes.Bytes) -
         return ends.w
     }
     let _ = C.close(ends.w)
+    let _ = (try C.fcntl(ends.r, 4, 2048)).ok()
     let code = pass_frames(conn, ends.r, typed, mut carry)
     // First of all, so that the program notices at once that the page is gone.
     let _ = C.close(ends.r)
@@ -67,8 +68,10 @@ fn pass_frames(conn: i32, raw: i32, typed: bool, mut carry: std.bytes.Bytes) -> 
     let buf: [u8; 32768] = [0; 32768]
     // A message can come in several frames.
     let within = false
+    // What the other side does not take yet. Nothing more is read until it has, but the page can still go.
+    let rest = std.bytes.Bytes.new()
     loop {
-        loop {
+        while rest.is_empty() {
             let .Some(f) = next_frame(mut carry) else { break }
             if f.bad > 0 { return f.bad }
             if f.op == CLOSE { return if f.data.len() == 1 { 1002 } else { 1000 } }
@@ -76,16 +79,27 @@ fn pass_frames(conn: i32, raw: i32, typed: bool, mut carry: std.bytes.Bytes) -> 
             if f.op == PING { if (try send_frame(conn, PONG, f.data.view_of())).is_err() { return 0 }; continue }
             if (f.op == 0) != within { return 1002 }
             within = !f.last
-            if typed && (try write_all(raw, f.data.view_of())).is_err() { return 1000 }
+            if typed { rest.push_bytes(f.data.view_of()) }
         }
-        let set = PollSet { a: pollfd(conn), b: pollfd(raw), c: pollfd(-1) }
-        let _ = (try C.poll(mut set, 2, -1)).ok()
+        let full = !rest.is_empty()
+        let set = PollSet {
+            a: PollFd { fd: conn, events: if full { POLLRDHUP } else { POLLIN }, revents: 0 }, b: pollfd(raw),
+            c: PollFd { fd: if full { raw } else { -1 }, events: POLLOUT, revents: 0 },
+        }
+        let _ = (try C.poll(mut set, 3, -1)).ok()
+        if set.c.revents != 0 {
+            match (try C.write(raw, rest.view_of())) {
+                .Ok(n) => { rest.consume(n.to_u64()) },
+                .Err(e) => { if e.code != 11 && e.code != 4 { rest.clear() } },
+            }
+        }
         if set.b.revents != 0 {
             let n = C.read(raw, mut buf) ?? 0
             if n <= 0 { return 1000 }
             if (try send_frame(conn, BINARY, buf[0..n.to_u64()])).is_err() { return 0 }
         }
         if set.a.revents != 0 {
+            if full { return 0 }
             let n = C.read(conn, mut buf) ?? 0
             if n <= 0 { return 0 }
             carry.push_bytes(buf[0..n.to_u64()])

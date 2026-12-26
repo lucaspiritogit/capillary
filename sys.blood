@@ -36,6 +36,8 @@ pub fn must<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Fault } 
 pub const POLLIN: i16 = 1
 pub const POLLOUT: i16 = 4
 pub const POLLGONE: i16 = 24
+/// The other side of a connection says no more.
+pub const POLLRDHUP: i16 = 0x2000
 pub const O_RDONLY: i32 = 0
 pub const O_WRONLY: i32 = 1
 pub const O_RDWR: i32 = 2

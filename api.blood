@@ -874,18 +874,33 @@ fn run_exec(conn: i32, e: Exec, target: i32, path: str, hang_up: bool, mut carry
     let input = if e.tty { pty } else { i.w }
     let a = if e.tty { pty } else { o.r }
     let b = x.r
-    if carry.len() > 0 { let _ = (try write_all(input, carry.view_of())).ok() }
+    // What the program does not take yet waits in `carry`. It may only take more once somebody has read its output, so this must not wait for it.
+    let _ = (try C.fcntl(input, 4, 2048)).ok()
     if !e.stdin && !e.tty { let _ = C.close(input); input = -1 }
+    let ending = false
     let client = conn
     // Once the client has left, the program still runs to its end, and what it writes is dropped.
     let gone = false
     let buf: [u8; 65536] = [0; 65536]
     loop {
         if a < 0 && b < 0 { break }
-        let set = PollSet { a: pollfd(a), b: pollfd(b), c: pollfd(client) }
-        let _ = (try C.poll(mut set, 3, -1)).ok()
+        if input < 0 { carry.clear() }
+        let full = !carry.is_empty()
+        if ending && !full && input >= 0 { let _ = C.close(input); input = -1 }
+        let set = PollSet {
+            a: pollfd(a), b: pollfd(b), d: PollFd { fd: if full { input } else { -1 }, events: POLLOUT, revents: 0 },
+            c: PollFd { fd: if full && !hang_up { -1 } else { client }, events: if full { 0 } else { POLLIN }, revents: 0 },
+        }
+        let _ = (try C.poll(mut set, 4, -1)).ok()
+        if set.d.revents != 0 {
+            match (try C.write(input, carry.view_of())) {
+                .Ok(n) => { carry.consume(n.to_u64()) },
+                .Err(f) => { if f.code != 11 && f.code != 4 { carry.clear(); if !e.tty { ending = true } } },
+            }
+        }
         if set.a.revents != 0 {
-            let n = C.read(a, mut buf) ?? 0
+            // A terminal can turn out to have nothing yet.
+            let n = match (try C.read(a, mut buf)) { .Ok(n) => n, .Err(f) => { if f.code == 11 { continue }; 0 } }
             if n <= 0 { a = -1 } else if !gone && (try write_all(conn, frame(e.tty, 1, buf[0..n.to_u64()]).view_of())).is_err() { gone = true }
         }
         if set.b.revents != 0 {
@@ -894,10 +909,10 @@ fn run_exec(conn: i32, e: Exec, target: i32, path: str, hang_up: bool, mut carry
         }
         if set.c.revents != 0 || (gone && client >= 0) {
             let n = if gone { 0 } else { C.read(client, mut buf) ?? 0 }
-            if n > 0 { if input >= 0 { let _ = (try write_all(input, buf[0..n.to_u64()])).ok() } } else {
+            if n > 0 { carry.push_bytes(buf[0..n.to_u64()]) } else {
                 client = -1
                 if hang_up && e.tty { let _ = C.close(pty); break }
-                if input >= 0 && !e.tty { let _ = C.close(input); input = -1 }
+                ending = !e.tty
             }
         }
     }
