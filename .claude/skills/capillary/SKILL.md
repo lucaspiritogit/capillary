@@ -7,7 +7,7 @@ description: Run, build, inspect and clean up containers with Capillary, a small
 
 Capillary runs ordinary Docker images. You drive it with `cap-docker`, which is the normal Docker CLI pointed at Capillary's socket. The arguments are the same as for `docker`. On Linux, plain `docker` talks to a different engine, if one is installed at all.
 
-On macOS, the engine runs in a small Linux virtual machine of its own. Plain `docker` talks to a different engine there too. Published ports open on 127.0.0.1 unless you write `-p 0.0.0.0:PORT:PORT`, not on IPv6 addresses, and only folders below `/Users` can be mounted.
+On macOS, the engine runs in a small Linux virtual machine of its own. Plain `docker` talks to a different engine there too. Published ports open on 127.0.0.1 unless you write `-p 0.0.0.0:PORT:PORT`, not on IPv6 addresses, and only folders in `/Users`, `/tmp` and `/var/folders` can be mounted. Containers reach servers of the Mac that listen on all addresses as `host.docker.internal`.
 
 ## Check that it is ready
 
@@ -156,7 +156,7 @@ An image for another processor needs an emulator, or Rosetta on a Mac. If there 
 
 ## Other programs that use Docker
 
-Testcontainers, `devcontainer` and similar tools work with `DOCKER_HOST=unix:///run/capillary.sock`, on Linux as root. For `devcontainer`, add `DOCKER_BUILDKIT=0` and `--buildkit never`. A container that mounts `/var/run/docker.sock` gets Capillary's socket if this computer has no Docker. That gives it full control over the computer, so ask the user first.
+Testcontainers, `devcontainer` and similar tools work with `DOCKER_HOST=unix:///run/capillary.sock`, on Linux as root, and with `DOCKER_HOST=unix://$HOME/.capillary/capillary.sock` on a Mac. For `devcontainer`, add `DOCKER_BUILDKIT=0` and `--buildkit never`. A container that mounts `/var/run/docker.sock` gets Capillary's socket if this computer has no Docker. That gives it full control over the computer, so ask the user first.
 
 ## Clean up
 

@@ -39,7 +39,7 @@ pub struct Port { ip: str, host: u16, port: u16, proto: str = "tcp", last: u16 =
 /// `shareable`. `cgroupns` can be `host`. `unmasked` shows all of /proc. `notes` are annotations, which only `inspect` shows.
 /// `expose` are the ports that the image and the user name, such as `80/tcp`.
 /// `born` is `created` in nanoseconds, which only tells the newest containers apart. Older ones do not have it.
-/// `plat` is the platform of its image, and empty for this computer's own.
+/// `plat` is the platform of its image, and empty for this computer's own. `size` has the rows and columns that its terminal starts with.
 /// `seccomp` is a profile, and `apparmor` the name of one. Both can be `unconfined`, or empty for the default.
 /// `log` is the logging driver, and `log_opts` its options as given. A `log_size` or `log_files` of 0 is the default.
 /// `tries` limits the policy `on-failure`, and a negative `stop_timeout` is no limit. Without one it is 10 seconds.
