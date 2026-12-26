@@ -7,8 +7,8 @@
 namespace vm
 
 /// The guest's own address, where the engine is. Published ports are on 127.0.0.1, as for programs inside of the guest. Nobody
-/// else has an address like this: they are only for examples.
-const GUEST: u32 = 0xc000_0202
+/// else has an address like this: they were never given out, so no network of a container has them either.
+const GUEST: u32 = 0xf000_0202
 /// The guest's hardware address on this card. The network card has the same one.
 pub const CARD: str = "02:00:00:00:00:02"
 const HEAD: u64 = 34
@@ -121,7 +121,7 @@ fn Wire.send(mut w: Wire, id: u32, to: u32, proto: u8, size: u64) -> bool needs 
     w.out.put_u32_be(18, 0x4000) // It is never cut into pieces.
     w.out.put_u16_be(22, 0x4000 + proto.to_u16())
     w.out.put_u16_be(24, 0)
-    w.out.put_u32_be(26, 0xc000_0210 + id / 64000)
+    w.out.put_u32_be(26, 0xf000_0210 + id / 64000)
     w.out.put_u32_be(30, to)
     let s = sum(w.out.view_range(14, HEAD), 0)
     seal(mut w.out, 24, s)

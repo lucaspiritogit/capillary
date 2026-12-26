@@ -122,6 +122,7 @@ fn choose(want: str) -> str needs { C, std.sys.Fs } fails { Fault } {
     for n in all_nets() { if !n.subnet.is_empty() { used.push(n.subnet.clone()) } }
     if !want.is_empty() {
         for u in used { if overlaps(u, want)? { fail fault(403, "subnet ${want} overlaps with ${u}, which another network uses") } }
+        if on_mac() && overlaps(MAC_CARD, want)? { fail fault(403, "subnet ${want} overlaps with ${MAC_CARD}, which Capillary itself needs on a Mac") }
         return want.clone()
     }
     for f in [(10u32, 214u32), (192u32, 168u32)] {

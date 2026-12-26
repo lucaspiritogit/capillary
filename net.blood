@@ -29,6 +29,7 @@ raw A PREROUTING -j CAPILLARY
 "
 /// In the Mac's VM, `eth1` leads to nobody but the program on the Mac that opens published ports. It connects to them on 127.0.0.1, as
 /// if it were in here.
+const MAC_CARD: str = "240.0.2.0/24"
 const HOOKS_MAC: str = "nat A PREROUTING -i eth1 -d 127.0.0.0/8 -j CAPILLARY-LOCAL
 "
 /// The same for IPv6. Addresses that only count on one link, and `::1`, cannot be translated.
@@ -119,7 +120,7 @@ fn all_rules(nets: Vec<Net>, six: bool) -> str needs { C, std.sys.Fs } {
             // would get the answer from an address that it did not ask.
             nat.push("-A CAPILLARY -s ${subnet} ! -o ${b} -j MASQUERADE\n-A CAPILLARY -s ${subnet} -o ${b} -m conntrack --ctstate DNAT -j MASQUERADE\n")
             if !six { nat.push("-A CAPILLARY -s 127.0.0.0/8 -o ${b} -j MASQUERADE\n") }
-            if !six && on_mac() { nat.push("-A CAPILLARY -s 192.0.2.0/24 -o ${b} -j MASQUERADE\n") }
+            if !six && on_mac() { nat.push("-A CAPILLARY -s ${MAC_CARD} -o ${b} -j MASQUERADE\n") }
         }
         // `route_localnet`, in `allow_local`, would let containers reach what only listens on this computer's own 127.0.0.1.
         if !six { raw.push("-A CAPILLARY -i ${b} -d 127.0.0.0/8 -j DROP\n-A CAPILLARY -i ${b} -s 127.0.0.0/8 -j DROP\n") }

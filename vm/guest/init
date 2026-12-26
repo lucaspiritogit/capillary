@@ -67,12 +67,11 @@ for t in iptables ip6tables; do
 done
 # The second card only leads to the Mac's own program, which opens connections to the engine at this address, and to published
 # ports as if it were a program in here. No other machine is there to be asked who has an address.
-echo 1 >/proc/sys/net/ipv4/conf/eth1/route_localnet
-ip addr add 192.0.2.2/24 dev eth1
-ip link set eth1 mtu 65535 arp off up
+{ echo 1 >/proc/sys/net/ipv4/conf/eth1/route_localnet && ip addr add 240.0.2.2/24 dev eth1 && ip link set eth1 mtu 65535 arp off up; } ||
+    off "could not set up eth1"
 # Otherwise a packet that comes in another order than it was sent counts as unknown, and the kernel ends its connection.
 echo 1 >/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal
-iptables -t nat -A PREROUTING -i eth1 -d 192.0.2.2 -j ACCEPT || echo "capillary guest: could not set up eth1"
+iptables -t nat -A PREROUTING -i eth1 -d 240.0.2.2 -j ACCEPT || off "could not lead eth1 to the engine"
 ip link set eth0 up
 udhcpc -b -S -p /run/udhcpc.pid -i eth0 >/dev/null
 

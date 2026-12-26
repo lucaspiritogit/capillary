@@ -162,6 +162,8 @@ check "internal network"    "one no"     "$(run --network inside "$IMG" sh -c 'g
 until_ok curl -sf -m 5 "http://127.0.0.1:$((PORT + 2))/"; check "port on a network" 0 $?
 t rm -f one >/dev/null; check "network prune" "apart inside" "$(t network prune -f | sed 1d | sort | xargs)"
 
+check "the address of the Mac's own card is refused" "1" "$(t network create --subnet 240.0.0.0/8 no 2>&1 | grep -c 'Capillary itself needs')"
+
 # Compose, with the plugin that is on this Mac
 if plugin=$(command -v docker-compose); then
   mkdir "$DOCKER_CONFIG/cli-plugins"; ln -s "$plugin" "$DOCKER_CONFIG/cli-plugins/docker-compose"

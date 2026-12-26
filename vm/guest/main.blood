@@ -114,7 +114,7 @@ fn engine_door() -> i32 needs { C } fails { std.os.Errno } {
     let fd = C.socket(2, 1, 0)?
     let _ = C.sockopt(fd, 1, 25, std.bytes.of_str("eth1\0"), 5)? // SO_BINDTODEVICE
     let _ = C.sockopt(fd, 6, 1, [1, 0, 0, 0], 4)? // TCP_NODELAY, also for every connection.
-    let _ = C.bind_inet(fd, Inet { family: 2, port: [0, 1], ip: [192, 0, 2, 2], pad: 0 }, 16)?
+    let _ = C.bind_inet(fd, Inet { family: 2, port: [0, 1], ip: [240, 0, 2, 2], pad: 0 }, 16)?
     let _ = C.listen(fd, 512)?
     fd
 }

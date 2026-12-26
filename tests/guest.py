@@ -37,7 +37,7 @@ class Vm:
         vm.lock = threading.Lock(); vm.ask("qmp_capabilities")
         # There is nobody to ask for addresses on that card. The guest takes every frame to have its own hardware address.
         if part == "work":
-            for c in ("link set cap%d mtu 65521 address 02:00:00:00:00:02 arp off up", "addr add 192.0.2.16/24 dev cap%d"): subprocess.run(["ip", *(c % cid).split()], check=True)
+            for c in ("link set cap%d mtu 65521 address 02:00:00:00:00:02 arp off up", "addr add 240.0.2.16/24 dev cap%d"): subprocess.run(["ip", *(c % cid).split()], check=True)
         vm.news = []
         until(vm.connect, 60)
         vm.up = time.time() - vm.born
@@ -74,7 +74,7 @@ def serve():
             b.shutdown(1)
         except OSError: pass
     def one(c):
-        v = socket.create_connection(("192.0.2.2", 1), 5); v.settimeout(None)
+        v = socket.create_connection(("240.0.2.2", 1), 5); v.settimeout(None)
         t = threading.Thread(target=pump, args=(v, c)); t.start(); pump(c, v); t.join(); v.close(); c.close()
     while True: threading.Thread(target=one, args=(l.accept()[0],), daemon=True).start()
 
@@ -93,7 +93,7 @@ def work():
     check("says what runs and its ports", until(lambda: vm.news[-1][0] == "busy" and sorted(vm.news[-1][1:3]) == ["5353 udp 0.0.0.0 stays", "8080 tcp 127.0.0.1 stays"], 10), vm.news[-1:])
     vm.line.sendall(b"%d\n" % (time.time_ns() + 7200 * 10**9)); time.sleep(1)
     now = docker("exec", "stays", "date", "+%s"); check("follows the Mac's clock", now.isdigit() and abs(int(now) - 7200 - time.time()) < 5, now)
-    seen = docker("run", "--rm", IMG, "sh", "-c", "wget -qO- -T 5 http://192.0.2.2:1/_ping || echo no"); check("containers do not reach the engine", seen.endswith("no"), seen)
+    seen = docker("run", "--rm", IMG, "sh", "-c", "wget -qO- -T 5 http://240.0.2.2:1/_ping || echo no"); check("containers do not reach the engine", seen.endswith("no"), seen)
     page = docker("run", "--rm", IMG, "wget", "-qO-", "-T", "10", "http://dl-cdn.alpinelinux.org/alpine/")
     check("the network works", "latest-stable" in page, page[-60:-20].strip())
     docker("rm", "-f", "stays"); check("says that it ended", vm.says("idle"), vm.news[-1:])
