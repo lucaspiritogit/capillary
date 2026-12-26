@@ -10,6 +10,7 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t cgroup2 cgroup /sys/fs/cgroup
 mount -t devpts devpts /dev/pts
+mount -t tmpfs shm /dev/shm
 mount -t tmpfs run /run
 : >/run/on-mac # Tells the engine to refuse folders that are not the Mac's.
 dmesg -n 1
@@ -30,6 +31,8 @@ echo 100 >/proc/sys/vm/dirty_writeback_centisecs
 
 # Redis and others ask for much more memory than they use, and want to get it.
 echo 1 >/proc/sys/vm/overcommit_memory
+# Elasticsearch and SonarQube want more than the usual 65530.
+echo 1048576 >/proc/sys/vm/max_map_count
 
 # The Mac adds a second disk for ordered syncs, which vm/kernel/20-disk-flush.patch explains.
 if [ -e /dev/vdb ] && ! dmesg | grep -q 'doorbell for flushes'; then
