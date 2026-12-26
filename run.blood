@@ -260,8 +260,7 @@ pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C, std.sys.Fs } fails { Fault 
             b.src = i.src
             if !exists(b.src) { fail fault(400, "failed to mount local volume: ${b.src}: no such file or directory") }
         }
-        if !b.sub.is_empty() { held.push(hold_inside(b)?); continue }
-        let tree = must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?
+        let tree = if !b.sub.is_empty() { hold_inside(b)? } else { must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")? }
         // Since the container was made, somebody can have put a link there that leads to a folder of the VM. The Mac's are on virtiofs.
         if on_mac() && volume_of(b).is_empty() && b.src != SOCK && !is_on(tree.to_i32(), FUSE) { fail fault(400, "cannot mount ${b.src}: it is not a folder of the Mac any more") }
         held.push(tree)
