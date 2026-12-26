@@ -710,6 +710,8 @@ fn exec_call(conn: i32, r: Req, id: str, what: str, mut carry: std.bytes.Bytes) 
         return false
     }
     if what == "resize" {
+        // Clients send this right after the start, and may be faster.
+        for _ in 0..1000u32 { if exists("${path}.pid") || exists("${path}.exit") { break }; let _ = C.usleep(1000) }
         resize((std.num.parse_i64(slurp("${path}.pid") ?? "0") ?? 0).to_i32(), r)
         send(conn, 200, "application/json", "")?
         return false
