@@ -2,7 +2,7 @@
 # Builds capillary and installs it to /usr/local/bin. Run as your normal user, on Linux, in WSL2 or on macOS.
 set -eu
 cd "$(dirname "$0")"
-BLOOD=0.0.22
+BLOOD=0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 
 mac=
