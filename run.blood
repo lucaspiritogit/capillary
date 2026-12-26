@@ -49,6 +49,9 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     // Unlocked by hand, because the processes started here hold copies of the file.
     defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
     if pid_of(s.id) > 0 { return }
+    // Containers that share a volume in memory start one after another, so that each finds it in those before.
+    let turn = if s.binds.any({ b => info_of(volume_of(b)).src == "tmpfs" }) { lock_volumes()? } else { -1 }
+    defer { let _ = C.flock(turn, 8) ?? 0; let _ = C.close(turn) }
     // The daemon may still be writing down how the last run ended.
     for _ in 0..1000u32 { if settled(s.id) { break }; let _ = C.usleep(1000) }
     // If a container that this one shares something with is about to restart too, `run_due` starts this one after it. The lock is
@@ -245,11 +248,18 @@ fn first_process(s: Spec, filter: Option<Filter>, go: i32, out: i32, err: i32, a
     become(x, filter, s.init)?
 }
 
-/// Takes hold of host folders before leaving the host's file system.
-pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
+/// Takes hold of host folders before leaving the host's file system. This process must have its own mount namespace.
+pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C, std.sys.Fs } fails { Fault } {
     let held: Vec<i64> = []
-    for b in binds {
-        if b.src == "tmpfs" { held.push(-1); continue }
+    for one in binds {
+        if one.src == "tmpfs" { held.push(-1); continue }
+        let b = one.clone()
+        let i = info_of(volume_of(b))
+        if i.src == "tmpfs" { held.push(memory_volume(b, i.how)?); continue }
+        if !i.src.is_empty() {
+            b.src = i.src
+            if !exists(b.src) { fail fault(400, "failed to mount local volume: ${b.src}: no such file or directory") }
+        }
         if !b.sub.is_empty() { held.push(hold_inside(b)?); continue }
         let tree = must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")?
         // Since the container was made, somebody can have put a link there that leads to a folder of the VM. The Mac's are on virtiofs.
@@ -257,6 +267,24 @@ pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C } fails { Fault } {
         held.push(tree)
     }
     held
+}
+
+/// Takes hold of a volume in memory. All running containers that use it share its files, which are gone after the last one.
+fn memory_volume(b: Bind, how: str) -> i64 needs { C, std.sys.Fs } fails { Fault } {
+    let tree: i64 = -1
+    for id in running() {
+        let .Some(s) = load_spec(id) else { continue }
+        for o in s.binds { if tree < 0 && o.src == b.src && exists("${cdir(id)}/ready") { tree = (try tree_in(pid_of(id), o.dst)).ok() ?? -1 } }
+    }
+    if tree < 0 {
+        // Unlike for a tmpfs of one container, programs in it may run, as in Docker.
+        let (flags, data) = tmpfs(if how.contains("noexec") { how } else { "exec,${how}" })?
+        mnt("tmpfs", b.src, "tmpfs", flags, data)?
+        return must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 524289), "open ${b.src}")?
+    }
+    // The other one may only have it for reading.
+    let _ = must(try C.mount_setattr(SYS_MOUNT_SETATTR, tree, z(""), 0x1000, MountAttr { set: 0, clear: 1 }, 32), "share ${b.src}")?
+    tree
 }
 
 /// The same for a folder or file inside of a volume. A container can have put a link there, which must not lead out of it.
@@ -409,18 +437,21 @@ fn own_ipc(s: Spec) -> bool { s.ipc != "host" && donor(s.ipc).is_empty() }
 fn shared_memory(s: Spec) -> i64 needs { C } fails { Fault } {
     if own_ipc(s) { return -1 }
     let other = donor(s.ipc)
-    let home = must(try C.open(z("/proc/self/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?
-    defer { let _ = C.close(home) }
-    if !other.is_empty() {
-        let there = must(try C.open(z("/proc/${pid_of(other)}/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open the other container")?
-        defer { let _ = C.close(there) }
-        let _ = must(try C.setns(there, 0x00020000), "enter the other container")?
-    }
-    let tree = try C.open_tree(SYS_OPEN_TREE, -100, z("/dev/shm"), 524289)
-    if !other.is_empty() { if (try C.setns(home, 0x00020000)).is_err() { C.exit_now(1) } }
-    let held = must(tree, "open /dev/shm")?
+    let held = if other.is_empty() { must(try C.open_tree(SYS_OPEN_TREE, -100, z("/dev/shm"), 524289), "open /dev/shm")? } else { tree_in(pid_of(other), "/dev/shm")? }
     let _ = (try C.mount_setattr(SYS_MOUNT_SETATTR, held, z(""), 0x1000, MountAttr { set: 14, clear: 0 }, 32)).ok()
     held
+}
+
+/// Takes hold of a mount of another container.
+fn tree_in(pid: i32, path: str) -> i64 needs { C } fails { Fault } {
+    let home = must(try C.open(z("/proc/self/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open namespace")?
+    defer { let _ = C.close(home) }
+    let there = must(try C.open(z("/proc/${pid}/ns/mnt"), O_RDONLY | O_CLOEXEC, 0), "open the other container")?
+    defer { let _ = C.close(there) }
+    let _ = must(try C.setns(there, 0x00020000), "enter the other container")?
+    let tree = try C.open_tree(SYS_OPEN_TREE, -100, z(path), 524289)
+    if (try C.setns(home, 0x00020000)).is_err() { C.exit_now(1) }
+    must(tree, "open ${path}")?
 }
 
 fn has_mount(s: Spec, path: str) -> bool {
