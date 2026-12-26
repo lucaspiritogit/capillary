@@ -173,7 +173,7 @@ def ask(s, method, path, body=b"", chunks=None, extra=""):
     while n and len(out) < int(n[1]): out += s.recv(65536)
     return int(got.split()[1]), out
 s = dial()
-code, out = ask(s, "POST", "/v1.44/containers/create?name=capbuild_buildx_build", json.dumps({"Image": sys.argv[2], "Cmd": ["sleep", "100"], "HostConfig": {"NetworkMode": "none"}}).encode())
+code, out = ask(s, "POST", "/v1.44/containers/create?name=capbuild_buildx_build", json.dumps({"Image": sys.argv[2], "Cmd": ["sleep", "1000"], "HostConfig": {"NetworkMode": "none"}}).encode())
 print("create", code)
 b = io.BytesIO(); a = tarfile.open(fileobj=b, mode="w"); i = tarfile.TarInfo("f"); i.size = 3; a.addfile(i, io.BytesIO(b"abc")); a.close()
 raw = b.getvalue()
