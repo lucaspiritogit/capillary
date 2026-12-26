@@ -153,7 +153,7 @@ capillary run --rm my-app
 
 There are two builders:
 
-- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. The Docker CLI prints a deprecation note each time, which you can ignore.
+- **Capillary's own** is the default of `capillary build`. It needs no download and no memory between builds. It supports several stages, `ARG`, heredocs, `.dockerignore`, `COPY` and `ADD` with `--from`, `--chown`, `--chmod`, `--exclude` and `--parents`, `ADD` with archives and `https` addresses, and `RUN --mount` of the types `cache`, `bind` and `tmpfs`. Stages that the target does not need are skipped, and mistakes such as an unknown target or a wrong tag are reported before the first step. The Docker CLI prints a deprecation note each time, which you can ignore.
 - **BuildKit,** Docker's builder, does everything else, such as secrets, SSH keys, `ONBUILD`, a cache from another image, or an image for several platforms. You need the buildx plugin. If the own builder cannot do something, its error says so, and you run the same command again like this:
 
 ```sh

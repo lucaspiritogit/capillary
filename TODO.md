@@ -22,7 +22,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **18. Limit the build cache by itself, and support --keep-storage**
 - [ ] **19. A cached COPY must not write its files again**
 - [ ] **20. One disk flush per pull or build instead of one per layer**
-- [ ] **21. Builder: check the whole file first, and skip stages that the target does not need**
+- [x] **21. Builder: check the whole file first, and skip stages that the target does not need**
 - [ ] **22. Options of network create, and address pools**
 - [ ] **23. Mount propagation (rslave, rshared) and bind-recursive**
 - [ ] **24. Upgrade the engine without stopping containers**

@@ -116,18 +116,25 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
         let f = w.1.split("/")
         for v in [("PLATFORM", "linux/${w.1}"), ("OS", "linux"), ("ARCH", f[0].clone()), ("VARIANT", if f.len() > 1 { f[1].clone() } else { "" })] { b.outer.push(("${w.0}${v.0}", v.1.clone())) }
     }
+    let tags: Vec<str> = []
+    for p in r.query.split("&") { if p.starts_with("t=") { tags.push(decode(sub(p, 2, p.len()))) } }
+    for t in tags { let _ = parse_ref(t)? }
+    // All that can be known before is checked before the first step runs.
+    let parts = plan_stages(b, lines, target)?
+    let total: u64 = 0
+    for p in parts { if p.wanted { for i in p.from..p.to { vet(b, lines[i])? }; total = total + p.to - p.from } }
     let n: u64 = 0
-    let done = false
-    for l in lines {
-        n = n + 1
-        if l.op == "FROM" && b.open && !target.is_empty() && (b.name == target || "${b.stages.len()}" == target) { done = true; break }
-        say(b, "Step ${n}/${lines.len()} : ${l.text}\n")
-        let had = b.img.layers.len()
-        step(mut b, l, n)?
-        if l.op != "FROM" && l.op != "ARG" { b.past.push(Past { created: rfc3339(C.time(0)), created_by: l.text.clone(), empty_layer: b.img.layers.len() == had }) }
+    for p in parts {
+        // The place in the list is kept, because a stage can also be named by its number.
+        if !p.wanted { close_stage(mut b); b.stages.push(Stage { name: p.name.clone(), img: blank(), key: "", past: [], args: [], shell: [] }); continue }
+        for l in lines[p.from..p.to] {
+            n = n + 1
+            say(b, "Step ${n}/${total} : ${l.text}\n")
+            let had = b.img.layers.len()
+            step(mut b, l, n)?
+            if l.op != "FROM" && l.op != "ARG" { b.past.push(Past { created: rfc3339(C.time(0)), created_by: l.text.clone(), empty_layer: b.img.layers.len() == had }) }
+        }
     }
-    if !b.open { fail fault(400, "the Dockerfile has no FROM") }
-    if !target.is_empty() && !done && b.name != target && "${b.stages.len()}" != target { fail fault(400, "there is no build stage called ${target}") }
 
     let labels = param(r, "labels")
     if !labels.is_empty() && labels != "{}" && labels != "null" {
@@ -147,18 +154,93 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     // An image that did not change keeps its ID and date, so Compose keeps its containers.
     b.img.created = match load_image(b.img.id) { .Some(i) => i.created, .None => rfc3339(C.time(0)) }
     if !exists(config_path(b.img.id)) { note_past(b.img.id, b.img.created, "", "", b.past)? }
-    let tags: Vec<str> = []
-    for p in r.query.split("&") { if p.starts_with("t=") { tags.push(decode(sub(p, 2, p.len()))) } }
     if b.quiet { let _ = (try chunk(conn, "{\"stream\":${q("${b.img.id}\n")}}\r\n")).ok() }
     else { let _ = (try chunk(conn, "{\"aux\":{\"ID\":${q(b.img.id)}}}\r\n")).ok() }
     say(b, "Successfully built ${sub(b.img.id, 7, 19)}\n")
     if tags.is_empty() { keep_image(b.img)? }
     for t in tags {
-        let _ = parse_ref(t)?
         b.img.name = canonical(t)
         keep_image(b.img)?
         emit_image("tag", b.img.id, b.img.name)
         say(b, "Successfully tagged ${b.img.name}\n")
+    }
+}
+
+/// The lines of one stage, and the names or numbers of the images and stages that it needs. It is `unsure` if one of them depends on
+/// a variable of the stage.
+struct Section { name: str, from: u64, to: u64, needs: Vec<str>, unsure: bool = false, wanted: bool = false }
+
+/// Splits a Dockerfile into stages, up to the target, and finds those that it needs. As in BuildKit, the others are not built. The
+/// first part is what stands before the first stage.
+fn plan_stages(b: Build, lines: Vec<Line>, target: str) -> Vec<Section> needs { std.sys.Fs } fails { Fault } {
+    let t = b.clone()
+    let parts: Vec<Section> = [Section { name: "", from: 0, to: 0, needs: [], wanted: true }]
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if !KNOWN.contains(" ${l.op} ") { fail fault(400, "unknown instruction: ${l.op}") }
+        if l.op == "FROM" {
+            let (image, name, _) = start_of(t, l.rest)?
+            parts.push(Section { name, from: i, to: i, needs: [image] })
+        } else if parts.len() == 1 {
+            if l.op != "ARG" { fail fault(400, "the Dockerfile must start with FROM") }
+            for w in words(t, l.rest, true)? { arg(mut t, w) }
+        } else {
+            for v in sources_of(l) { if v.contains("$") { parts[parts.len() - 1].unsure = true } else { parts[parts.len() - 1].needs.push(single(t, v)?) } }
+        }
+        parts[parts.len() - 1].to = i + 1
+    }
+    if parts.len() == 1 { fail fault(400, "the Dockerfile has no FROM") }
+    let end = parts.len() - 1
+    if !target.is_empty() {
+        let .Some(k) = part_of(parts, target, parts.len()) else { fail fault(400, "there is no build stage called ${target}") }
+        end = k
+    }
+    parts[end].wanted = true
+    // A stage can only need those before it.
+    let i = end
+    while i > 0 {
+        if parts[i].wanted {
+            for v in parts[i].needs.clone() { if part_of(parts, v, i) is .Some(k) { parts[k].wanted = true } }
+            if parts[i].unsure { for k in 1..i { parts[k].wanted = true } }
+        }
+        i = i - 1
+    }
+    parts.slice(0, end + 1)
+}
+
+/// Finds the stage with a name or number before a place in the list.
+fn part_of(parts: Vec<Section>, name: str, before: u64) -> Option<u64> {
+    for k in 1..before { if parts[k].name == lower(name) || "${k - 1}" == name { return .Some(k) } }
+    .None
+}
+
+/// What a line copies or mounts from.
+fn sources_of(l: Line) -> Vec<str> {
+    let out: Vec<str> = []
+    let (opts, _) = options(l.rest)
+    for o in opts {
+        if o.0 == "from" && l.op == "COPY" { out.push(o.1.clone()) }
+        if o.0 == "mount" && l.op == "RUN" { for f in o.1.split(",") { if lower(f).starts_with("from=") { out.push(sub(f, 5, f.len())) } } }
+    }
+    out
+}
+
+const KNOWN: str = " FROM ARG ENV LABEL WORKDIR USER SHELL CMD ENTRYPOINT EXPOSE RUN COPY ADD VOLUME STOPSIGNAL HEALTHCHECK MAINTAINER ONBUILD "
+
+/// Refuses what a line asks for and the own builder does not have, before anything runs.
+fn vet(b: Build, l: Line) fails { Fault } {
+    let (opts, _) = options(l.rest)
+    if l.op == "ONBUILD" { fail refer("ONBUILD") }
+    if l.op == "SHELL" && json_form(l.rest).is_none() { fail fault(400, "SHELL needs the [\"program\", \"argument\"] form") }
+    if l.op == "HEALTHCHECK" { let _ = health_line(b, l.rest)? }
+    for o in opts {
+        if l.op == "RUN" {
+            if o.0 == "mount" { let _ = mount_parts(o.1)? } else if o.0 != "network" || (o.1 != "none" && o.1 != "default") {
+                fail refer("RUN --${o.0}${if o.0 == "network" || o.0 == "security" { "=${o.1}" } else { "" }}")
+            }
+        }
+        let own = if l.op == "COPY" { " from parents " } else { " checksum unpack " }
+        if (l.op == "COPY" || l.op == "ADD") && !" chown chmod exclude link ".contains(" ${o.0} ") && !own.contains(" ${o.0} ") { fail refer("${l.op} --${o.0}") }
     }
 }
 
@@ -421,7 +503,6 @@ fn pairs(b: Build, s: str) -> Vec<(str, str)> fails { Fault } {
 }
 
 fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
-    if !b.open && l.op != "FROM" && l.op != "ARG" { fail fault(400, "the Dockerfile must start with FROM") }
     let form = json_form(l.rest)
     let argv: Vec<str> = b.shell.clone()
     if form is .Some(v) { argv = v.clone() } else { argv.push(l.rest.clone()) }
@@ -451,8 +532,7 @@ fn step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault } {
     } else if l.op == "HEALTHCHECK" { b.img.health = .Some(health_line(b, l.rest)?)
     } else if l.op == "MAINTAINER" {
         say(b, " ---> Note: capillary ignores ${l.op}\n")
-    } else if l.op == "ONBUILD" { fail refer("ONBUILD")
-    } else { fail fault(400, "unknown instruction: ${l.op}") }
+    }
 }
 
 /// RUN with its options and heredocs.
@@ -464,9 +544,7 @@ fn run_line(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Fault
     defer m.release()
     let net = b.net.clone()
     for o in opts {
-        if o.0 == "mount" { add_mount(mut b, mut m, o.1, n)?
-        } else if o.0 == "network" && (o.1 == "none" || o.1 == "default") { if o.1 == "none" { net = "none" }
-        } else { fail refer("RUN --${o.0}${if o.0 == "network" || o.0 == "security" { "=${o.1}" } else { "" }}") }
+        if o.0 == "mount" { add_mount(mut b, mut m, o.1, n)? } else if o.1 == "none" { net = "none" }
     }
     if json_form(tail) is .Some(v) { argv = v.clone() } else if l.docs.len() == 1 && !tail.contains(" ") && !tail.contains("\t") {
         // The text is the whole command: a program if it says which one should read it, or else for the shell.
@@ -519,9 +597,14 @@ fn stage(b: Build, name: str) -> Option<Stage> {
     .None
 }
 
-fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
+/// Ends the stage that is being built.
+fn close_stage(mut b: Build) {
     if b.open { b.stages.push(Stage { name: b.name.clone(), img: b.img.clone(), key: b.key.clone(), past: b.past.clone(), args: b.args.clone(), shell: b.shell.clone() }) }
     b.open = false
+}
+
+/// The image, the name of the stage, and the platform in a `FROM`.
+fn start_of(b: Build, rest: str) -> (str, str, str) fails { Fault } {
     let (opts, tail) = options(rest)
     let want = b.plat.clone()
     for o in opts {
@@ -530,16 +613,22 @@ fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
     }
     let w = words(b, tail, true)?
     if w.len() != 1 && !(w.len() == 3 && lower(w[1]) == "as") { fail fault(400, "FROM needs an image name") }
-    b.name = if w.len() == 3 { lower(w[2]) } else { "" }
+    (w[0].clone(), if w.len() == 3 { lower(w[2]) } else { "" }, want)
+}
+
+fn from(mut b: Build, rest: str) needs { C, std.sys.Fs } fails { Fault } {
+    close_stage(mut b)
+    let (image, name, want) = start_of(b, rest)?
+    b.name = name
     b.args = []
     b.shell = ["/bin/sh", "-c"]
     b.cmd_set = false
     // As in BuildKit, a stage that goes on from another one still knows its variables and its shell.
-    if stage(b, lower(w[0])) is .Some(s) { b.args = s.args.clone(); b.shell = s.shell.clone() }
-    if w[0] == "scratch" { b.img = blank(); b.img.plat = noted(plat_of(want)); b.key = "scratch${b.img.plat}"; b.past = [] } else {
-        let (img, key) = source(b, w[0], want)?
-        if waits(img.id) { fail refer("ONBUILD, which the image ${w[0]} has,") }
-        b.past = past_in(b, w[0], img)
+    if stage(b, lower(image)) is .Some(s) { b.args = s.args.clone(); b.shell = s.shell.clone() }
+    if image == "scratch" { b.img = blank(); b.img.plat = noted(plat_of(want)); b.key = "scratch${b.img.plat}"; b.past = [] } else {
+        let (img, key) = source(b, image, want)?
+        if waits(img.id) { fail refer("ONBUILD, which the image ${image} has,") }
+        b.past = past_in(b, image, img)
         b.img = img
         b.key = key
     }
@@ -637,7 +726,7 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
     let h = Haul { list: [], open: l.op == "ADD" }
     let open_all = false
     for o in opts {
-        if o.0 == "from" && l.op == "COPY" { from = single(b, o.1)? } else if o.0 == "chown" { h.owner = single(b, o.1)? } else if o.0 == "chmod" {
+        if o.0 == "from" { from = single(b, o.1)? } else if o.0 == "chown" { h.owner = single(b, o.1)? } else if o.0 == "chmod" {
             for c in std.bytes.of_str(single(b, o.1)?) {
                 if c < 48 || c > 55 || h.mode > 511 { fail refer("--chmod with anything but a number such as 755") }
                 h.mode = h.mode * 8 + (c - 48).to_u32()
@@ -646,10 +735,9 @@ fn copy_step(mut b: Build, l: Line, n: u64) needs { C, std.sys.Fs } fails { Faul
             let p = single(b, o.1)?
             if p.starts_with("!") || p.contains("[") || p.contains("\\") { fail refer("the pattern --exclude=${p}") }
             h.skip.push(std.path.normalize("/${p}").replace("/./", "/"))
-        } else if o.0 == "parents" && l.op == "COPY" { h.parents = o.1 != "false"
-        } else if o.0 == "checksum" && l.op == "ADD" { sum = single(b, o.1)?
-        } else if o.0 == "unpack" && l.op == "ADD" { h.open = o.1 != "false"; open_all = h.open
-        } else if o.0 != "link" { fail refer("${l.op} --${o.0}") }
+        } else if o.0 == "parents" { h.parents = o.1 != "false"
+        } else if o.0 == "checksum" { sum = single(b, o.1)?
+        } else if o.0 == "unpack" { h.open = o.1 != "false"; open_all = h.open }
     }
     let words = match json_form(tail) {
         .Some(v) => { let out: Vec<str> = []; for w in v { out.push(single(b, w)?) }; out },

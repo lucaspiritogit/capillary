@@ -66,6 +66,18 @@ docker rmi cap-build-again >/dev/null; three=$(again x)
 check "but never an older one"       "yes"       "$([ -n "$three" ] && [ "$three" != "$one" ] && echo yes)"
 docker rmi cap-build-again cap-build-again:old >/dev/null; docker image prune -f --filter label=capbuild=again >/dev/null; "$CAP" builder prune -af >/dev/null 2>&1
 check "nothing of that stays"        "yes"       "$([ "$(notes)" -le "$notes" ] && echo yes)"
+# Only what is needed is built, and mistakes are found before that.
+stages() { printf "FROM $IMG AS dev\nRUN false\nFROM $IMG\nRUN echo $1 >/f\nFROM $IMG AS prod\n$2COPY --from=$3 /f /f\n$4" >"$d/Dockerfile"; own "${@:5}" -t cap-build-stages "$d" >"$d/log"; run cap-build-stages cat /f; docker rmi cap-build-stages >/dev/null; }
+check "a stage that nothing needs"       "a 4" "$(stages a "" 1 "") $(grep -c '^Step ./4 ' "$d/log")"
+check "stages after the target"          "b"   "$(stages b "" 1 "FROM prod AS test\nRUN false\n" --target PROD)"
+sed 's/RUN false/RUN true/; s/^COPY.*/ARG S=1\nCOPY --from=$S \/f \/f/' "$d/Dockerfile" >"$d/sure.df"
+check "a stage that a variable names"    "b"   "$(own -t cap-build-stages --target prod -f "$d/sure.df" "$d" >/dev/null; run cap-build-stages cat /f; docker rmi cap-build-stages >/dev/null)"
+early() { file "RUN true\n$1"; own "${@:3}" "$d" >"$d/log"; echo "$(grep -c "$2" "$d/log") $(grep -c '^Step' "$d/log")"; }
+check "early: an unknown instruction"    "1 0" "$(early 'RUNN true' 'unknown instruction: RUNN')"
+check "early: an unknown target"         "1 0" "$(early 'RUN true' 'no build stage called what' --target what)"
+check "early: an unknown mount"          "1 0" "$(early 'RUN --mount=type=what,target=/x true' "unsupported mount type 'what'")"
+check "early: an option of BuildKit"     "1 0" "$(early 'COPY --what . /' 'does not support COPY --what')"
+check "early: a wrong tag"               "1 0" "$(file 'RUN true'; tar -C "$d" -c Dockerfile | curl -s --unix-socket /run/capillary.sock -H 'Content-Type: application/x-tar' --data-binary @- 'http://x/v1.44/build?t=Not%20one' >"$d/log"; echo "$(grep -c '^{"errorDetail"' "$d/log") $(grep -c Step "$d/log")")"
 mkdir "$d/left"; echo x >"$d/left/secret.env"; echo secret.env >"$d/left/app.df.dockerignore"; printf "FROM $IMG\nCOPY . /all\n" >"$d/left/app.df"
 check "refused: app.df.dockerignore" "1" "$(DOCKER_BUILDKIT=0 own -f "$d/left/app.df" "$d/left" | grep -c 'capillary does not support app.df.dockerignore .*DOCKER_BUILDKIT=1')"
 file 'RUN echo loud >/f'
