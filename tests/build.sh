@@ -26,7 +26,7 @@ traces() { echo "$(docker ps -aq -f name=buildx_buildkit_ | wc -l) $(docker imag
 
 context() { # files for the builds in tests/build
   mkdir -p src/sub/deep src/logs pk/etc empty; echo a >src/a.txt; echo b >src/b.md; echo c >src/sub/c.txt; echo d >src/sub/deep/d.md; echo l >src/logs/l.log; echo r >root.txt; echo s >root.md
-  chmod 750 src/sub; chmod 700 src/sub/deep; ln -s a.txt src/link; echo conf >pk/etc/conf; echo x >pk/run.sh; chmod 755 pk/run.sh; ln -s run.sh pk/ln
+  chmod 750 src/sub; chmod 700 src/sub/deep; ln -s a.txt src/link; echo conf >pk/etc/conf; echo x >pk/run.sh; echo n >'arr[0].txt'; chmod 755 pk/run.sh; ln -s run.sh pk/ln
   tar -C pk --owner=7 --group=8 --mtime=@1000000000 -cf t.tar .; gzip -nkf t.tar; mv t.tar.gz t.tgz; zstd -qf t.tar -o t.tar.zst 2>/dev/null || cp t.tar t.tar.zst; cp t.tgz noext
   echo plain | gzip -n >data.gz; printf 'not a tar' >fake.tar
 }

@@ -17,6 +17,13 @@ WORKDIR /${W}/${NOTHING:-dir}
 COPY <<T /copied
 ${NOTHING:-$W} ${V}
 T
-FROM b
+FROM b AS c
 ARG V=four
 RUN echo "$V $W" >/third
+FROM c
+ENV X=env
+ARG X=arg
+RUN echo "$X" >/fourth
+ENV Y=$X X=again
+ARG V
+RUN echo "$X $Y $V" >>/fourth
