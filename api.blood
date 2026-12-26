@@ -563,7 +563,7 @@ fn container_call(conn: i32, r: Req, s: Spec, what: str, mut carry: std.bytes.By
     } else if r.method == "GET" && what == "logs" {
         send_log(conn, r, s, mut carry)?
     } else if r.method == "GET" && what == "stats" {
-        watch(conn, s, param(r, "stream") != "0" && param(r, "stream") != "false", flag(r, "one-shot"))?
+        watch(conn, s, flag_or(r, "stream", true), flag(r, "one-shot"))?
     } else if r.method == "POST" && what == "start" {
         if paused(s.id) { fail fault(409, "container ${s.name} is paused: unpause it instead") }
         if pid_of(s.id) > 0 { send(conn, 304, json, "")? } else { start(s)?; send(conn, 204, json, "")? }

@@ -136,9 +136,12 @@ pub fn param(r: Req, name: str) -> str {
     ""
 }
 
-pub fn flag(r: Req, name: str) -> bool {
-    let v = param(r, name)
-    v == "1" || v == "true" || v == "True"
+pub fn flag(r: Req, name: str) -> bool { flag_or(r, name, false) }
+
+/// Yes or no in all the spellings that Docker's own server takes, or `usual` if the client left it out.
+pub fn flag_or(r: Req, name: str, usual: bool) -> bool {
+    let v = lower(param(r, name).trim())
+    if v.is_empty() { usual } else { !" 0 no false none ".contains(" ${v} ") }
 }
 
 pub fn decode(s: str) -> str {

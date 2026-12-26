@@ -195,7 +195,7 @@ pub fn commit(conn: i32, r: Req) needs { C, std.sys.Fs } fails { Fault, std.json
     let lock = lock_container(s)?
     defer { let _ = C.flock(lock, 8) ?? 0; let _ = C.close(lock) }
     mkdirs("${cdir(s.id)}/upper")
-    let hold = param(r, "pause") != "0" && param(r, "pause") != "false" && pid_of(s.id) > 0 && !paused(s.id) && unified()
+    let hold = flag_or(r, "pause", true) && pid_of(s.id) > 0 && !paused(s.id) && unified()
     if hold { freeze(s.id)? }
     let kept_as = try keep_changes(s)
     if hold { thaw(s.id) }
