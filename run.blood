@@ -143,7 +143,7 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
         if bridged(s) {
             blocked = try {
                 let doors = open_ports(s)?
-                let taken = try hand_ports(s.id, doors)
+                let taken = try hand_ports(s.id, pid, doors)
                 // From here on, only the daemon has them.
                 for d in doors { let _ = C.close(d.fd) }
                 taken?
@@ -157,6 +157,8 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     let why = if blocked.is_empty() { read_fd(bad.r).to_str() ?? "" } else { blocked }
     let _ = C.close(bad.r)
     if s.tty { let _ = C.close(out) }
+    // If it was killed before it had these, the daemon has already cleaned up behind it.
+    if !blocked.is_empty() && pid_of(s.id) != pid { let _ = (try C.unlink(z("${dir}/ip"))).ok() }
     if !why.is_empty() { spit("${dir}/failed", "1")? }
     let _ = C.close(go.w)
     if pid <= 0 || !why.is_empty() { fail fault(400, if why.is_empty() { "could not start the container" } else { why }) }

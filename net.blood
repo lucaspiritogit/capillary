@@ -254,6 +254,8 @@ fn tool(argv: Vec<str>, input: str, inside: i32, settings: Vec<(str, str)>) need
 pub fn connect(s: Spec, to: Vec<Endpoint>, pid: i32, new: bool) needs { C, std.sys.Fs } fails { Fault } {
     let lock = lock_nets()?
     defer { let _ = C.close(lock) }
+    // After its end, nobody would take its rules away again.
+    if pid_of(s.id) != pid { fail fault(409, "container ${s.name} was stopped while it started") }
     if !exists(NET_READY) { setup_nets()? }
     for e in to { attach(s, e, pid)? }
     for e in to { if custom(e.net) { serve_names(pid)?; break } }

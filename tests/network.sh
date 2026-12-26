@@ -68,7 +68,8 @@ H4=198.18.7.1; H6=2001:db8:7::1
 if [ $six ]; then v6=--ipv6; else v6=; echo "skipped: IPv6, which this computer has turned off"; fi
 docker network create $v6 capt-a >/dev/null; docker network create $v6 capt-b >/dev/null
 docker network create --internal $v6 capt-in >/dev/null; docker network create capt-4 >/dev/null
-was=$(pgrep -xc capillary)
+still() { local a=; until [ "$a" == "$($1)" ]; do a=$($1); sleep $SLOW; done; echo "$a"; } # waits until it no longer changes
+engines() { pgrep -xc capillary; }; was=$(still engines)
 who capt-1 "80 81 90 91 92" --network capt-a -p 18100:80 -p 18100:80/udp -p 127.0.0.1:18101:81 -p 127.0.0.1:18101:81/udp -p 18110-18112:90-92 -p 18110-18112:90-92/udp -p $H4:18103:80 >/dev/null &
 who capt-2 80 --network capt-b -p 18120-18121:80 >/dev/null &
 who capt-3 80 --network capt-b -p 18120-18121:80 >/dev/null &
@@ -198,6 +199,40 @@ check "a port is free at once"   "free free" "$(python3 -I -c '
 import socket
 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM): s = socket.socket(socket.AF_INET, kind); s.bind(("0.0.0.0", 18100)); print("free")' | xargs)"
 check "its rules are gone"       "0" "$( (iptables-save; ip6tables-save) 2>/dev/null | grep -c -- '--dport 181[01]')"
+
+# ---- Killed while it starts, at any moment: before it has its port, which somebody else holds for a while, or after
+# Those that would end by themselves meanwhile
+t rm -f capt-7 capt-8 capt-9 >/dev/null 2>&1
+t create --name capt-k --network capt-a -p 18190:80 -p 18191-18196:81-86/udp "$IMG" sleep 99 >/dev/null
+rounds=$((SLOW > 1 ? 40 : 100)); fds() { ls "/proc/$pid/fd" | wc -l; }
+had=$(still fds)
+cat >"$d/kill.py" <<'P'
+import http.client, random, socket, sys, threading, time
+def call(what):
+    c = http.client.HTTPConnection("d"); c.sock = socket.socket(socket.AF_UNIX); c.sock.connect("/run/capillary.sock")
+    c.request("POST", "/containers/capt-k/" + what); r = c.getresponse(); r.read(); return r.status
+done = 0
+for _ in range(int(sys.argv[1])):
+    s = socket.socket(); s.setsockopt(1, 2, 1); end = time.time() + 20
+    while True: # the last run may need a moment to let go
+        try: s.bind(("0.0.0.0", 18190)); break
+        except OSError:
+            if time.time() > end: raise
+            time.sleep(.01)
+    s.listen()
+    threading.Timer(random.random() / 5, s.close).start()
+    t = threading.Thread(target=call, args=("start",)); t.start()
+    while call("kill") != 204 and t.is_alive(): pass
+    t.join(); call("kill"); done += call("wait") == 200
+print(done)
+P
+check "killed while it starts"   "$rounds" "$(python3 -I "$d/kill.py" $rounds)"
+file=/var/lib/capillary/containers/$(docker inspect -f '{{.Id}}' capt-k)/ports.json
+check "leaves nothing"           "gone free 0 $had" "$(until_ "[ -e $file ] || echo gone" gone) $(python3 -I -c 'import socket; s = socket.socket(); s.setsockopt(1, 2, 1); s.bind(("0.0.0.0", 18190)); s.listen(); print("free")') $(iptables-save | grep -c 'dport 1819') $(until_ fds "$had")"
+s=$(date +%s%N); t start capt-k >/dev/null
+check "and the next start is quick" "true yes" "$(docker inspect -f '{{.State.Running}}' capt-k) $([ $((($(date +%s%N)-s)/1000000)) -lt $((2000*SLOW)) ] && echo yes)"
+t rm -f capt-k >/dev/null
+
 if [ $six ]; then
   left=$((relayed + 12*SLOW - $(date +%s))); [ $left -gt 0 ] && sleep $left
   check "a relay ends when nobody uses it" "gone 80" "$([ -d "/proc/$relay" ] || echo gone) $(here tcp/::1/18160 | cut -d' ' -f2)"

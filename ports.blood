@@ -129,7 +129,9 @@ pub fn open_ports(s: Spec) -> Vec<Door> needs { C, std.sys.Fs } fails { Fault } 
             let _ = C.usleep(20000)
         }
     }
-    if real.len() > 0 { spit("${cdir(s.id)}/ports.json", std.json.encode<Vec<Port>>(real))? }
+    if real.len() > 0 {
+        if (try spit("${cdir(s.id)}/ports.json", std.json.encode<Vec<Port>>(real))) is .Err(e) { for d in doors { let _ = C.close(d.fd) }; fail fault(e.status, e.msg) }
+    }
     doors
 }
 
@@ -178,11 +180,11 @@ fn listen_on(ip: str, port: u16, udp: bool) -> (i32, u16) needs { C } fails { st
     (fd, port_in(at))
 }
 
-/// Gives the sockets to the daemon.
-pub fn hand_ports(id: str, doors: Vec<Door>) needs { C } fails { Fault } {
+/// Gives the sockets for the run of a container with this first process to the daemon. The last message says that it is that.
+pub fn hand_ports(id: str, pid: i32, doors: Vec<Door>) needs { C } fails { Fault } {
     let i: u64 = 0
     while i < doors.len() {
-        let text = "p${id}"
+        let text = "p${id} ${pid} ${if doors.len() - i <= 4 { "last" } else { "more" }}"
         let fds: Vec<i32> = []
         while i < doors.len() && fds.len() < 4 {
             text.push(" ${doors[i].port}${if doors[i].udp { "u" } else { "t" }}")
@@ -195,13 +197,18 @@ pub fn hand_ports(id: str, doors: Vec<Door>) needs { C } fails { Fault } {
 
 // ---- The daemon's side
 
-/// Takes what `hand_ports` sent.
-pub fn take_ports(mut d: Desk, text: str, fds: Vec<i32>) {
+/// Takes what `hand_ports` sent. If the run was killed in the meantime, `reap` has been here already, and nobody else would let go of
+/// its ports. The next run waits until the file about them is gone, so that goes last.
+pub fn take_ports(mut d: Desk, text: str, fds: Vec<i32>) needs { C } {
     let f = text.split(" ")
+    if f.len() != fds.len() + 3 || "${pid_of(f[0])}" != f[1] {
+        for fd in fds { let _ = C.close(fd) }
+        if f.len() > 2 && f[2] == "last" && !d.doors.any({ o => o.id == f[0] }) { let _ = (try C.unlink(z("${cdir(f[0])}/ports.json"))).ok() }
+        return
+    }
     for i in 0..fds.len() {
-        if i + 1 >= f.len() { break }
-        let n = f[i + 1].len() - 1
-        d.doors.push(Door { id: f[0].clone(), fd: fds[i], port: std.num.parse_u16(sub(f[i + 1], 0, n)) ?? 0, udp: f[i + 1].byte(n) == 117 })
+        let n = f[i + 3].len() - 1
+        d.doors.push(Door { id: f[0].clone(), fd: fds[i], port: std.num.parse_u16(sub(f[i + 3], 0, n)) ?? 0, udp: f[i + 3].byte(n) == 117 })
     }
 }
 
