@@ -864,12 +864,24 @@ pub fn stop(s: Spec, sig: i32, wait: i64) needs { C, std.sys.Fs } {
     thaw(s.id)
     let ino = C.inotify_init(O_CLOEXEC) ?? -1
     defer { let _ = C.close(ino) }
-    if wait_for(ino, s.id, "next-exit", old, if wait < 0 { -1 } else { wait * 1000 }, -1).is_none() {
+    if !over(ino, s.id, pid, old, if wait < 0 { -1 } else { wait * 1000 }) {
         let _ = (try C.kill(pid, 9)).ok()
-        let _ = wait_for(ino, s.id, "next-exit", old, 10000, -1)
+        let _ = over(ino, s.id, pid, old, 10000)
     }
     // So that other programs can have them at once.
     wait_ports(s.id)
+}
+
+/// Waits for the end of a run, and returns false if it did not come in time. Usually the end is on record at once. On a full disk that
+/// can take until somebody makes room, perhaps by removing this very container, so a second is enough then.
+fn over(ino: i32, id: str, pid: i32, old: str, ms: i64) -> bool needs { C, std.sys.Fs } {
+    let end = now_ms() + ms
+    loop {
+        let gone = pid_of(id) != pid
+        let left = if ms < 0 { 1000 } else { std.num.clamp<i64>(end - now_ms(), 0, 1000) }
+        if wait_for(ino, id, "next-exit", old, left, -1).is_some() || gone { return true }
+        if ms >= 0 && now_ms() >= end { return false }
+    }
 }
 
 /// Tells a process apart from a later one that happens to reuse its number.

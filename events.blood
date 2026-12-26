@@ -59,7 +59,13 @@ fn record(claim: str, kind: str, action: str, id: str, about: std.Map<str, str>)
     }
     let path = events_path()
     let fd = C.open(z(path), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384) ?? -1
-    let _ = (try write_all(fd, "${std.json.encode<Event>(e)}\n")).ok()
+    let size = C.lseek(fd, 0, 2)
+    if (try write_all(fd, "${std.json.encode<Event>(e)}\n")).is_err() {
+        // On a full disk, part of a line would spoil the next one too.
+        let _ = (try C.ftruncate(fd, size)).ok()
+        let _ = C.close(fd)
+        return
+    }
     if (try std.sys.Fs.lstat(path)) is .Ok(st) {
         if st.len.to_i64() > FULL {
             let _ = (try std.sys.Fs.rename(path, "${path}.1")).ok()

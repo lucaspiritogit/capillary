@@ -512,7 +512,7 @@ fn finish_source(mut s: Source, now: bool, mut work: std.bytes.Bytes) needs { C,
     put_entry(mut work, 0, END, false, now_ns(), "")
     let was = s.len
     write_log(mut s, work.view_of())
-    if s.len == was && drop_ballast() { write_log(mut s, work.view_of()) }
+    if s.len == was && s.log >= 0 && drop_ballast() { write_log(mut s, work.view_of()) }
     if s.len == was && !now && s.log >= 0 && exists(s.dir) { s.next = now_ms() + 500; return }
     let _ = trim_log(mut s)
     for fd in [s.log, s.input] { if fd >= 0 { let _ = C.close(fd) } }

@@ -65,14 +65,14 @@ kill $web; ip address del $ip/32 dev lo; args=("${args[@]:0:${#args[@]}-2}"); ag
 # A full disk: a small one of its own for a while, in memory and with ext4. What the engine writes then needs the room that it keeps.
 R=/var/lib/capillary; docker save "$IMG" >"$d/image.tar"
 off() { mountpoint -q $R && again TERM umount $R; }
-trap 'off; rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null' EXIT
+trap 'kill $eats 2>/dev/null; off; rm -rf "${d:?}"; ip address del 198.18.9.1/32 dev lo 2>/dev/null' EXIT
 fill() { cat /dev/zero >>$R/fill; dd if=/dev/zero bs=1 count=5000 >>$R/fill; } 2>/dev/null
 fds() { ls "/proc/$pid/fd" | wc -l; }
 ends='trap "exit 3" TERM; while :; do sleep .1; done'
 full() { # kind of file system
 check "$1: there is room to spare" "4194304" "$(stat -c %s $R/ballast)"
 docker load -q <"$d/image.tar" >/dev/null; had=$(fds)
-for i in a b c d; do t run -d --name e2e-$i --network none --restart always "$IMG" sh -c "$ends" >/dev/null; done
+for i in a b c d f g; do t run -d --name e2e-$i --network none --restart always "$IMG" sh -c "$ends" >/dev/null; done
 docker run --rm --network none --name e2e-e "$IMG" sh -c "$ends" & e=$!; until_ 'docker inspect -f "{{.State.Running}}" e2e-e 2>/dev/null' true >/dev/null
 docker wait e2e-a >"$d/wait" & sleep 1; fill
 check "$1: it is full" "1" "$(echo x 2>&1 >$R/more | grep -c 'No space')"
@@ -80,8 +80,17 @@ check "$1: stop"             "e2e-a 3 3" "$(t stop -t 9 e2e-a) $(until_ "cat $d/
 check "$1: kill"             "e2e-b exited 137" "$(t kill e2e-b) $(until_ 'docker inspect -f "{{.State.Status}} {{.State.ExitCode}}" e2e-b' 'exited 137')"
 t kill -s TERM e2e-e >/dev/null; wait $e; check "$1: the end of run" "3" "$?"
 check "$1: rm -f"            "e2e-c gone" "$(t rm -f e2e-c) $([ -z "$(docker ps -aqf name=e2e-c)" ] && echo gone)"
-# Without that room, the end of a container is written down as soon as there is some.
-: >$R/ballast; fill; docker wait e2e-d >"$d/wait" & t kill -s TERM e2e-d >/dev/null; sleep 1; rm $R/fill
+# Without that room, the end of a container is written down as soon as there is some. Somebody takes every byte that gets free, also
+# those of the files that the engine deletes when a container ends.
+: >$R/ballast; fill; python3 -I -c 'import os, sys
+f = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+while True:
+    for n in (4096, 1):
+        try: os.write(f, bytes(n))
+        except OSError: pass' $R/fill & eats=$!; sleep 1; s=$SECONDS
+check "$1: stop and rm -f without that room" "e2e-f e2e-g yes" "$(timeout $((60*SLOW)) docker stop -t 60 e2e-f) $(t rm -f e2e-g) $([ $((SECONDS-s)) -lt $((10*SLOW)) ] && echo yes)"
+docker wait e2e-d >"$d/wait" & t kill -s TERM e2e-d >/dev/null; sleep $((1+SLOW)); check "$1: nobody makes up an end" "" "$(cat "$d/wait")"
+kill $eats; rm $R/fill
 check "$1: an end that had to wait" "3"  "$(until_ "cat $d/wait" 3)"
 t version >/dev/null; check "$1: the room is there again" "4194304" "$(until_ "stat -c %s $R/ballast" 4194304)"
 fill; head -c 9000000 /dev/zero >"$d/much"; printf 'FROM %s\nCOPY much /\n' "$IMG" >"$d/Dockerfile"
