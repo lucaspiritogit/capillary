@@ -240,9 +240,9 @@ check "refused: two hosts, or two lengths" "400 400" "$(raw "GET / HTTP/1.1\r\nH
 check "not from outside"         "-" "$(away tcp/$H4/$D)"
 python3 -I - $D <<'P' &
 import socket, sys, time
-all = [socket.create_connection(("127.0.0.1", int(sys.argv[1])), 20) for _ in range(300)]; time.sleep(3)
+all = [socket.create_connection(("127.0.0.1", int(sys.argv[1])), 20) for _ in range(300)]; time.sleep(60)
 P
-sleep 2; check "no more processes than 256" "yes" "$(n=$(pgrep -xc capillary); [ $n -gt 200 ] && [ $n -lt 290 ] && echo yes)"; wait $!
+until_ '[ $(pgrep -xc capillary) -gt 256 ] && echo yes' yes >/dev/null; sleep 1; check "no more processes than 256" "yes" "$(n=$(pgrep -xc capillary); [ $n -gt 256 ] && [ $n -lt 290 ] && echo yes || echo $n)"; kill $!; wait $! 2>/dev/null
 check "and then it goes on"      "capt-W1 GET / 0 close" "$(at capt-w1)"
 t rm -f capt-W1 capt-w{2..8} >/dev/null 2>&1
 

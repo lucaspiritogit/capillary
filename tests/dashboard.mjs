@@ -10,7 +10,7 @@ const check = (name, wanted, got) => {
   [wanted, got] = [wanted, got].map(v => typeof v == 'string' ? v : JSON.stringify(v))
   if (wanted === got) { pass++; console.log('ok    ' + name) } else { fail++; console.log(`FAIL  ${name}\n  wanted: ${wanted}\n  got:    ${got}`) }
 }
-const docker = (...args) => execFileSync('docker', args, {encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe']}).trim()
+const docker = (...args) => execFileSync('docker', args, {encoding: 'utf8', timeout: 30000 * (process.env.SLOW || 1), stdio: ['ignore', 'pipe', 'pipe']}).trim()
 const is = (what, name) => docker('inspect', '-f', what, name)
 const engines = () => +spawnSync('pgrep', ['-xc', 'capillary'], {encoding: 'utf8'}).stdout
 const web = async () => { try { return (await fetch(`http://127.0.0.1:${WEB}/`)).status } catch { return 0 } }
@@ -67,10 +67,12 @@ const at = (what, s) => Date.parse(is(`{{.State.${what}}}`, `${P}-${s}-1`).repla
 check('stop a project', 'exited exited exited 0', ['web', 'db', 'cache'].map(s => is('{{.State.Status}}', `${P}-${s}-1`)).join(' ') + ' ' + await web())
 check('who needs others stops first', true, at('FinishedAt', 'web') <= at('FinishedAt', 'db') && at('FinishedAt', 'web') <= at('FinishedAt', 'cache'))
 await until(`!${group}.querySelector('button[aria-label="Start project ${P}"]').hidden`)
+const began = Math.floor(Date.now() / 1000)
 await run(`press(${group},'Start project ${P}')`); await until(`said('Started project ${P}')`, 60000)
-const healthy = Date.parse(JSON.parse(is('{{json .State.Health.Log}}', `${P}-db-1`)).find(l => !l.ExitCode)?.Start)
+// Not from the health log, which only has the last five results.
+const happened = what => +docker('events', '--since', `${began}`, '--until', `${Math.floor(Date.now() / 1000) + 1}`, '-f', `event=${what[0]}`, '-f', `container=${P}-${what[1]}-1`, '--format', '{{.TimeNano}}').split('\n')[0]
 check('start a project', 'running healthy', is('{{.State.Status}} ', `${P}-web-1`) + ' ' + is('{{.State.Health.Status}}', `${P}-db-1`))
-check('who needs others starts last', true, at('StartedAt', 'web') > at('StartedAt', 'db') && !(at('StartedAt', 'web') < healthy - 5000))
+check('who needs others starts last', true, happened(['start', 'web']) > happened(['health_status', 'db']) && happened(['health_status', 'db']) > happened(['start', 'db']))
 for (let i = 0; i < 50 && await web() != 200; i++) await nap(100)
 check('and it works again', 200, await web())
 
