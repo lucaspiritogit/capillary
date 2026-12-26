@@ -10,6 +10,8 @@ const EMFILE: i32 = 24
 const UDP: u32 = 65536
 /// How often this looks whether the Mac has slept and whether the guest is still needed, in nanoseconds.
 const LOOK: u64 = 5_000_000_000
+/// How often the guest hears the time in any case.
+const TIME: u64 = 60_000_000_000
 
 /// `port` can have `UDP` in it. Other computers may use one that is `public`.
 @derive(Copy) struct Door { port: u32, fd: i32, public: bool }
@@ -36,6 +38,7 @@ pub fn carry(owner: i32, list: i32, wire: i32, door: i32, eyes: i32, rest: u64) 
     let quiet = C.clock(8)
     let looked = quiet
     let ahead_by = gap()
+    let told = quiet
     let news = std.bytes.Bytes.new()
     let buf: [u8; 262144] = [0; 262144]
     let wait: Vec<PollFd> = []
@@ -104,10 +107,12 @@ pub fn carry(owner: i32, list: i32, wire: i32, door: i32, eyes: i32, rest: u64) 
         looked = now
         for c in mut conns { if c.halved() && gone(c.client) { c.reset(mut w) } }
         tidy(mut flows, [d.fd for d in doors], now)
-        // While the Mac slept, the guest's clock stood still.
+        // While the Mac slept, the guest's clock stood still. It can also be wrong for other reasons.
         let g = gap()
-        if g > ahead_by + 100_000_000 || g + 100_000_000 < ahead_by { let _ = (try C.write(list, "${C.clock(0)}\n")).ok() }
+        if now - told < TIME && g < ahead_by + 100_000_000 && g + 100_000_000 > ahead_by { continue }
+        let _ = (try C.write(list, "${C.clock(0)}\n")).ok()
         ahead_by = g
+        told = now
     }
 }
 

@@ -187,6 +187,8 @@ check "taken port is reported" "2" "$(cat "$d/log" "$HOME/.capillary/vm/problems
 kill $other
 t rm -f taken >/dev/null; sleep 0.5; check "report is taken back" "" "$(cat "$HOME/.capillary/vm/problems")"
 
+same_time() { local off=$(($(t exec web date +%s) - $(date +%s))); [ ${off#-} -le 2 ]; }
+tries=700 until_ok same_time; check "a wrong clock is set right" 0 $?
 t stop -t 1 web >/dev/null; until_ok closed $PORT; check "port closes" "0" "$(listens $LOW; echo $((1 - $?)))"
 t start web >/dev/null; until_ok listens $PORT; check "port opens again" 0 $?
 t run -d --name tidy "$IMG" sh -c 'trap "echo bye; exit 3" TERM; while :; do sleep 0.1; done' >/dev/null

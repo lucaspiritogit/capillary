@@ -4,7 +4,8 @@ namespace guest
 
 const SOCK: str = "/run/capillary.sock"
 /// On vsock, for one connection that stays. The guest sends this now and after every change, with a zero at the end: whether it is
-/// `busy` or `idle`, and a line for every published port. The Mac sends lines with its time after it slept, in nanoseconds since 1970.
+/// `busy` or `idle`, and a line for every published port. The Mac sends lines with its time, in nanoseconds since 1970: every minute, and
+/// after it slept.
 const PORT: u32 = 1024
 /// Has a file for every running container, and the other one for every planned start and check.
 const RUNNING: str = "/var/lib/capillary/pids"
