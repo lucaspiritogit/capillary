@@ -161,6 +161,8 @@ DOCKER_BUILDKIT=1 capillary build -t my-app .
 capillary build -t my-app --secret id=token,src=token.txt .   # an option that only BuildKit has is enough
 ```
 
+`capillary build` also takes BuildKit if there is a file such as `app.Dockerfile.dockerignore` next to the Dockerfile, or if that asks for another syntax. The own builder refuses such a file by name, so nothing that it should keep out gets into an image. `--progress`, `--provenance=false` and `--sbom=false` mean nothing to the own builder, so they are left out, with a note.
+
 The first such build downloads BuildKit (114 MB) and starts it as the container `buildx_buildkit_capillary`. Nothing of it is there before. Idle it takes about 80 MB of memory, so the engine stops it after five minutes without a build. The next build starts it again, which takes about a second, and finds its cache in a volume. BuildKit's container is privileged, as with Docker. To remove it with its cache, run `capillary buildx rm capillary`.
 
 On Linux, this BuildKit gets the certificates that your computer trusts, read-only, and the proxy settings that Capillary itself was started with, such as `https_proxy`. So it also works behind a company's proxy that signs connections again. Both are read again each time BuildKit starts, and no other container gets them. Your `RUN` steps do not get them either: use `--build-arg https_proxy=...` for those, and a secret for the certificates. A proxy at `localhost` or `127.0.0.1` cannot be reached from a container, so BuildKit does without it. Give Capillary an address that containers can reach.

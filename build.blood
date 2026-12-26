@@ -87,6 +87,8 @@ fn run_build(conn: i32, r: Req, id: str, dir: str) needs { C, std.sys.Fs } fails
     let real = std.sys.Fs.resolve("${ctx}/${file}") ?? ""
     let base = std.sys.Fs.resolve(ctx) ?? ""
     if base.is_empty() || !real.starts_with("${base}/") { fail fault(400, "cannot find ${file} in the build context") }
+    // Only BuildKit's client reads it, so files that it names would be in the context, and get into the image.
+    if kind_of("${ctx}/${file}.dockerignore", false).is_some() { fail refer("${file}.dockerignore") }
     let lines = parse_file(slurp(real) ?? "")?
     if lines.is_empty() { fail fault(400, "${file} is empty") }
 

@@ -9,7 +9,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **5. Stop, kill, rm -f and exit codes must work on a full disk**
 - [ ] **6. Protect the engine and its log collector from the OOM killer**
 - [x] **7. Builder: right results after --no-cache, for ARG and defaults, and with a byte order mark**
-- [ ] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
+- [x] **8. `capillary build` picks BuildKit for every BuildKit option, and NAME.dockerignore is honoured**
 - [ ] **9. Images by ID with a list of tags: replaced images stay as <none>, rmi as in Docker**
 - [ ] **10. Repair the network after another program flushes the firewall**
 - [ ] **11. Large port ranges: network setup without the argument limit, and one rule per range**

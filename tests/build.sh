@@ -48,7 +48,7 @@ no "Git repositories" 'ADD https://github.com/moby/moby.git /x'
 no "an address without https" 'ADD http://example.com/ /x'
 no "ONBUILD" 'ONBUILD RUN true'
 no "--cache-from" 'RUN true' --cache-from x
-sed -i '1i # syntax=example.com/other' "$d/Dockerfile"; check "refused: another syntax" "1" "$(own "$d" | grep -c 'DOCKER_BUILDKIT=1 in front')"
+sed -i '1i # syntax=example.com/other' "$d/Dockerfile"; check "refused: another syntax" "1" "$(DOCKER_BUILDKIT=0 own "$d" | grep -c 'DOCKER_BUILDKIT=1 in front')"
 file 'RUN --mount=type=what,target=/x true'; check "refused: unknown mount" "1" "$(own "$d" | grep -c "unsupported mount type 'what'")"
 file 'ADD --checksum=sha256:0000000000000000000000000000000000000000000000000000000000000000 https://raw.githubusercontent.com/moby/moby/v28.0.0/LICENSE /x'
 check "refused: wrong checksum" "1 0" "$(own -t cap-build-bad "$d" | grep -c '^Error.*\|checksum.*') $(docker images -q cap-build-bad | wc -l)"
@@ -66,6 +66,10 @@ docker rmi cap-build-again >/dev/null; three=$(again x)
 check "but never an older one"       "yes"       "$([ -n "$three" ] && [ "$three" != "$one" ] && echo yes)"
 docker rmi cap-build-again cap-build-again:old >/dev/null; docker image prune -f --filter label=capbuild=again >/dev/null; "$CAP" builder prune -af >/dev/null 2>&1
 check "nothing of that stays"        "yes"       "$([ "$(notes)" -le "$notes" ] && echo yes)"
+mkdir "$d/left"; echo x >"$d/left/secret.env"; echo secret.env >"$d/left/app.df.dockerignore"; printf "FROM $IMG\nCOPY . /all\n" >"$d/left/app.df"
+check "refused: app.df.dockerignore" "1" "$(DOCKER_BUILDKIT=0 own -f "$d/left/app.df" "$d/left" | grep -c 'capillary does not support app.df.dockerignore .*DOCKER_BUILDKIT=1')"
+file 'RUN echo loud >/f'
+check "options without a meaning here" "2 loud" "$(own --progress=plain --provenance=false --sbom false -t cap-build-again "$d" | grep -c '^capillary: left out --progress=plain --provenance=false --sbom false,\|^Successfully built') $(run cap-build-again cat /f; docker rmi cap-build-again >/dev/null)"
 printf '\xef\xbb\xbf# a comment\nFROM %s\nRUN echo marked >/f\n' "$IMG" >"$d/Dockerfile"
 check "a file with a byte order mark" "marked" "$(own -t cap-build-again "$d" >/dev/null; run cap-build-again cat /f; docker rmi cap-build-again >/dev/null)"
 file 'ARG X\nENV Y=${X:?we need it}'; check "a variable that must be there" "1" "$(own "$d" | grep -c 'X: we need it')"
@@ -142,6 +146,9 @@ check "and the engine's proxy settings" "$(proxies <"/proc/$(ss -xlpH src unix:/
 check "which no other container gets" "0 0" "$(run -e X=1 $IMG env | grep -ic _proxy=) $(run --name buildx_buildkit_other $IMG grep -c ' /etc/ssl' /proc/mounts)"
 file 'RUN --mount=type=secret,id=token wc -c </run/secrets/token'
 check "capillary sees that --secret needs BuildKit" "$(wc -c <"$d/token")" "$(t "$CAP" build --progress plain --no-cache --secret id=token,src="$d/token" "$d" 2>&1 | awk '$3 ~ /^[0-9]+$/ && NF == 3 {print $3}')"
+check "and with image build and --metadata-file" "$(wc -c <"$d/token") yes" "$(t "$CAP" image build --progress plain --no-cache --secret id=token,src="$d/token" "$d" 2>&1 | awk '$3 ~ /^[0-9]+$/ && NF == 3 {print $3}') $(t "$CAP" build --metadata-file "$d/meta" "$d" --secret id=token,src="$d/token" >/dev/null 2>&1; grep -q containerimage "$d/meta" && echo yes)"
+mkdir "$d/left"; echo x >"$d/left/secret.env"; echo secret.env >"$d/left/app.df.dockerignore"; printf "FROM $IMG\nCOPY . /all\n" >"$d/left/app.df"
+check "app.df.dockerignore keeps files out" "app.df app.df.dockerignore" "$(own -t cap-build-left -f "$d/left/app.df" "$d/left" >"$d/log"; run cap-build-left ls /all | xargs)"
 check "BuildKit's container"  "true $BOX" "$(docker inspect -f '{{.State.Running}} {{slice .Name 1}}' $BOX)"
 cp "$d/token" "$d/inline/"
 cat >"$d/inline/compose.yaml" <<P
@@ -173,7 +180,7 @@ file 'RUN echo plain >/p'
   docker context create capillary --docker host=unix:///run/capillary.sock; docker context use capillary
   t docker build -t cap-build-context "$d" ) >"$d/log" 2>&1
 check "plain docker with the context" "plain" "$(run cap-build-context cat /p)"
-docker rmi cap-build-node cap-build-inline cap-build-context >/dev/null 2>&1
+docker rmi cap-build-node cap-build-inline cap-build-left cap-build-context >/dev/null 2>&1
 }
 
 wire() { # how requests are read, and programs whose client leaves
