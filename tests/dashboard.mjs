@@ -109,7 +109,7 @@ await run("asked=0;{const f=fetch;fetch=(p,...a)=>{if(p=='/system/df')asked++;re
 const only = names => run(`for(const l of $('cl').querySelectorAll('label'))l.firstChild.checked=${JSON.stringify(names)}.some(n=>l.textContent.startsWith(n+' '));ask.draw()`)
 const clean_up = label => run(`press($('dt'),'${label}')`)
 docker('run', '--name', 'capd-gone', IMG, 'dd', 'if=/dev/zero', 'of=/big', 'bs=1M', 'count=3'); docker('create', '--name', 'capd-wake', '--init', IMG, 'sleep', '1000')
-execFileSync('docker', ['build', '-qt', 'capd-image', '-'], {input: `FROM ${IMG} AS a\nRUN head -c 2000000 /dev/urandom >/a\nFROM ${IMG}\nRUN head -c 1000000 /dev/urandom >/b\n`, timeout: 120000, stdio: ['pipe', 'ignore', 'pipe']})
+execFileSync('docker', ['build', '-qt', 'capd-image', '-'], {input: `FROM ${IMG} AS a\nRUN head -c 2000000 /dev/urandom >/a\nFROM ${IMG}\nRUN head -c 1000000 /dev/urandom >/b\n`, timeout: 120000 * (process.env.SLOW || 1), stdio: ['pipe', 'ignore', 'pipe']})
 await until("containers.some(c=>name_of(c)=='capd-wake')&&containers.some(c=>name_of(c)=='capd-gone')")
 await go('disk'); await until("used?.cache&&!measure.busy")
 const seen = await run("Object.fromEntries(Object.entries(used).map(([k,v])=>[k,v.slice(0,2)]))"), df = docker_df()
@@ -162,7 +162,7 @@ const same = () => {
   return JSON.stringify([i.HostConfig, i.Config.Cmd, i.Config.Env, Object.keys(i.NetworkSettings.Networks), i.NetworkSettings.Ports, i.State.Status], sorted)
 }
 const form = same(); docker('rm', '-f', 'capd-form')
-execFileSync('sh', ['-c', shown.replace('capillary', 'docker')], {stdio: 'ignore', timeout: 30000})
+execFileSync('sh', ['-c', shown.replace('capillary', 'docker')], {stdio: 'ignore', timeout: 30000 * (process.env.SLOW || 1)})
 check('the command does the same as the form', form, same())
 check('it runs', true, /"running"/.test(form) && /"MaximumRetryCount":4/.test(form) && /53\/udp/.test(form))
 
