@@ -42,7 +42,7 @@ What Capillary still needs for daily use, for less processor time and memory, an
 - [ ] **38. macvlan networks**
 - [ ] **39. Volumes on block devices and network shares (driver_opts type, o, device)**
 - [ ] **40. Dashboard: browse, download and upload files of containers and volumes**
-- [ ] **41. BuildKit behind a proxy: use this computer's certificates and proxy settings**
+- [x] **41. BuildKit behind a proxy: use this computer's certificates and proxy settings**
 
 ## Later
 

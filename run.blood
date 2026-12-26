@@ -82,6 +82,7 @@ fn launch_once(s: Spec, again: bool, mut born: bool) needs { C, std.sys.Fs } fai
     let shm = shared_memory(s)?
     // Found out here, because the files for it are not there inside the container.
     let known = s.clone()
+    equip(mut known)
     let what = program(s, [])
     known.apparmor = what.apparmor.clone()
     let filter = filter_of(what)?

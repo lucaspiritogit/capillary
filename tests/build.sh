@@ -95,7 +95,8 @@ cat >"$d/app/Dockerfile" <<P
 FROM $NODE AS deps
 WORKDIR /app
 COPY package.json .
-RUN --mount=type=cache,target=/root/.npm npm install --no-audit --no-fund
+ENV NODE_EXTRA_CA_CERTS=/run/secrets/trusted
+RUN --mount=type=cache,target=/root/.npm --mount=type=secret,id=trusted npm install --no-audit --no-fund
 FROM deps AS build
 COPY . .
 RUN npm run build
@@ -107,7 +108,11 @@ echo heredoc >/doc
 EOF
 CMD ["node", "/app/main.js"]
 P
-kit -t cap-build-node --secret id=token,src="$d/token" "$d/app" >"$d/log"; check "a Node project builds with BuildKit" "0" $?
+# Behind a proxy that signs again, npm needs the certificates too. BuildKit itself gets them from the engine.
+local trusted; for trusted in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do [ -s $trusted ] && break; done
+# A step does not get the proxy that BuildKit itself has, as in Docker.
+local proxy=(); case ${https_proxy:-localhost} in *localhost*|*127.*|*::1*) ;; *) proxy=(--build-arg https_proxy);; esac
+kit "${proxy[@]}" -t cap-build-node --secret id=token,src="$d/token" --secret id=trusted,src=$trusted "$d/app" >"$d/log"; check "a Node project builds with BuildKit" "0" $?
 [ -s "$d/log" ] && tail -3 "$d/log" | grep -i error
 check "and runs"              "odd true $(wc -c <"$d/token") heredoc" "$(run cap-build-node) $(run cap-build-node cat /doc)"
 docker save cap-build-node -o "$d/image.tar"; mkdir "$d/image"; tar -xf "$d/image.tar" -C "$d/image"
@@ -115,6 +120,12 @@ hits() { LC_ALL=C grep -aoF "$1" | wc -l; }
 unpacked() { find "$d/image" -type f | while read -r f; do gzip -dcq "$f" 2>/dev/null || cat "$f"; done; } # a layer may be packed
 check "the secret is not in the image" "0 0 yes" "$(docker history --no-trunc cap-build-node | hits very-secret) $(unpacked | hits "$(cat "$d/token")") $([ "$(unpacked | hits is-odd)" -gt 0 ] && echo yes)"
 check "a second build is reused" "yes" "$([ "$(kit -t cap-build-node --secret id=token,src="$d/token" "$d/app" | grep -c CACHED)" -ge 8 ] && echo yes)"
+# The proxy settings of the engine without those that only lead to this computer itself.
+proxies() { tr '\0' '\n' | grep -iE '^(https?|no)_proxy=.' | grep -viE '^https?_proxy=([a-z]*://)?([^/]*@)?(localhost|127\.|\[::1)' | sort | md5sum; }
+theirs() { docker exec $BOX sh -c "$1" 2>/dev/null; }
+check "BuildKit has the certificates of this computer" "$(md5sum <$trusted) read-only" "$(theirs 'cat /etc/ssl/certs/ca-certificates.crt' | md5sum) $(theirs ': >>/etc/ssl/certs/ca-certificates.crt' || echo read-only)"
+check "and the engine's proxy settings" "$(proxies <"/proc/$(ss -xlpH src unix:/run/capillary.sock | grep -o 'pid=[0-9]*' | head -1 | cut -c5-)/environ")" "$(theirs 'cat /proc/1/environ' | proxies)"
+check "which no other container gets" "0 0" "$(run -e X=1 $IMG env | grep -ic _proxy=) $(run --name buildx_buildkit_other $IMG grep -c ' /etc/ssl' /proc/mounts)"
 file 'RUN --mount=type=secret,id=token wc -c </run/secrets/token'
 check "capillary sees that --secret needs BuildKit" "$(wc -c <"$d/token")" "$(t "$CAP" build --progress plain --no-cache --secret id=token,src="$d/token" "$d" 2>&1 | awk '$3 ~ /^[0-9]+$/ && NF == 3 {print $3}')"
 check "BuildKit's container"  "true $BOX" "$(docker inspect -f '{{.State.Running}} {{slice .Name 1}}' $BOX)"
