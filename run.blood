@@ -272,7 +272,8 @@ pub fn hold(binds: Vec<Bind>) -> Vec<i64> needs { C, std.sys.Fs } fails { Fault 
         }
         let tree = if !b.sub.is_empty() { hold_inside(b)? } else { must(try C.open_tree(SYS_OPEN_TREE, -100, z(b.src), 557057), "open folder ${b.src}")? }
         // Since the container was made, somebody can have put a link there that leads to a folder of the VM. The Mac's are on virtiofs.
-        if on_mac() && volume_of(b).is_empty() && b.src != SOCK && !is_on(tree.to_i32(), FUSE) { fail fault(400, "cannot mount ${b.src}: it is not a folder of the Mac any more") }
+        // What is in the engine's own folder is a volume, or comes from a build. A path of the user never leads there.
+        if on_mac() && !b.src.starts_with("${ROOT}/") && b.src != SOCK && !is_on(tree.to_i32(), FUSE) { fail fault(400, "cannot mount ${b.src}: it is not a folder of the Mac any more") }
         held.push(tree)
     }
     held

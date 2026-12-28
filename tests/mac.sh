@@ -210,7 +210,25 @@ t volume create -o type=none -o o=bind -o device="$tmp" there >/dev/null; check 
 for p in "$other/bad" "$other/worse" "$other/worse/x" /private /private/etc /private/var/db /var/tmp / /run /Volumes /opt/capmac /etc /var/lib/x; do
   o=$(run -v "$p:/m" "$IMG" echo ran 2>&1); check "refuses -v $p" "failed, named" "$([ $? = 0 ] || printf 'failed, '; [[ $o == *"$p"* && $o != ran* ]] && echo named)"
 done
+mkdir "$other/swap"; t create --name swap -v "$other/swap:/m" "$IMG" ls /m >/dev/null; rmdir "$other/swap"; ln -s /var/lib/capillary/layers "$other/swap"; sleep 3 # The VM remembers the folder for a moment.
+check "refuses a folder that became a link" 1 "$(t start -a swap 2>&1 | grep -c 'not a folder of the Mac any more')"; t rm swap >/dev/null
 rm -r "$other" "$tmp"
+
+# Capillary's own builder mounts folders that are the VM's
+mkdir "$d/build"; echo context >"$d/build/f"
+cat >"$d/build/Dockerfile" <<D
+FROM $IMG AS one
+RUN echo stage >/s
+FROM $IMG
+RUN --mount=type=bind,source=f,target=/f --mount=type=bind,target=/all,rw --mount=type=bind,from=one,source=s,target=/s cat /f /all/f /s >/out
+RUN --mount=type=cache,target=/c echo cache >/c/x && cat /c/x >>/out
+RUN <<X
+#!/usr/bin/env python3
+open("/out", "a").write("script")
+X
+D
+limit 100 "$BIN" build -t capmac-build "$d/build" >"$d/built" 2>&1 || tail -3 "$d/built"
+check "mounts of a build" "context context stage cache script" "$(run capmac-build cat /out | xargs)"; t rmi capmac-build >/dev/null
 
 # A port that another program has
 python3 -m http.server $((PORT + 1)) >/dev/null 2>&1 & other=$!; disown
